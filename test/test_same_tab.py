@@ -129,6 +129,34 @@ class TerminalReplay(unittest.TestCase):
             self.assertEqual(tab.switch(42, self.locks, MODEL, "交接内容"), reason)
         self.assertEqual(self.sent, [])
 
+    def test_hidden_cursor_at_actual_sidebar_column(self):
+        # 209-column terminal, divider at 36, prompt at 38, caret at 40.
+        error = "■ pirten: 当前会话上下文已接近 250K 上限，请直接新开一个会话继续"
+        rows = [" " * 36 + "│ " + line for line in (error, "", EMPTY)]
+        footer = [" " * 36 + "│", " " * 36 + "│ → " + MODEL,
+                  tab.SIDEBAR_HINT.ljust(36) + "│ ? for shortcuts"]
+        def status(x, history, bottom, expected=None):
+            return tab.composer_status(tab.composer_frame(x, history, bottom, False),
+                                       MODEL, expected, check_error=expected is None)
+
+        self.assertEqual(status(40, rows, footer), 0)
+        self.assertEqual(status(40, rows, footer[:2] + [" " * 36 + "│ ? for shortcuts"]), tab.NOT_FOCUSED)
+        self.assertEqual(status(4, rows, footer), tab.NOT_FOCUSED)
+        self.assertEqual(status(41, rows, footer), tab.NOT_FOCUSED)
+        self.assertEqual(status(40, rows[:-1] + [" " * 36 + "│ › 草稿"], footer), tab.NOT_EMPTY)
+        self.assertEqual(status(40, rows[1:], footer), tab.NO_LIMIT)
+        self.assertEqual(status(44, rows[:-1] + [" " * 36 + "│ › /new"], footer, "/new"), 0)
+        self.assertEqual(status(44, rows[:-1] + [" " * 36 + "│ › /newX"], footer, "/new"), tab.NOT_EMPTY)
+        self.assertEqual(self.sent, [])
+
+    def test_hidden_cursor_without_sidebar_requires_status_and_exact_prompt(self):
+        rows = [ERROR, EMPTY]
+        frame = tab.composer_frame(2, rows, ["", "→ " + MODEL, "? for shortcuts"], False)
+        self.assertTrue(tab.composer_matches(frame, MODEL, check_error=True))
+        self.assertFalse(tab.composer_matches(tab.composer_frame(2, rows, [], False), MODEL, check_error=True))
+        self.assertFalse(tab.composer_matches(tab.composer_frame(2, rows, ["→ wrong/model"], False), MODEL))
+        self.assertEqual(self.sent, [])
+
     def test_branch_question_is_opt_in_and_handoff_waits_for_completion(self):
         self.picker = None
         with patch.object(tab, "queued_handoff", return_value=0) as queue:

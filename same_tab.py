@@ -26,6 +26,7 @@ NO_LIMIT = 23
 CHANGED = 24
 NOT_FOCUSED = 25
 DIVIDERS = "│┃║▏▕"
+SIDEBAR_HINT = "ctrl+x a focus Command Center"
 IO_STAGES = {"output": 1, "geometry": 2, "read": 3, "input": 4, "write": 5, "file": 6, "cursor": 7}
 CONSOLE_ACCESS = 0x80000000 | 0x40000000  # GENERIC_READ | GENERIC_WRITE
 
@@ -161,7 +162,10 @@ def read_rows(handle, left, top, width, bottom):
             suffix = read(top + i, col)
             if not suffix or suffix[0] not in DIVIDERS:
                 break
-            aligned.append((i, " " * col + suffix))
+            # Retain only the Codex shortcut that says focus can move TO
+            # Command Center. Never use a sidebar title as conversation text.
+            hint = SIDEBAR_HINT if row[:col].strip() == SIDEBAR_HINT else ""
+            aligned.append((i, hint.ljust(col) + suffix))
         if len(aligned) >= len(sample):
             for i, row in aligned:
                 rows[i] = row
@@ -193,11 +197,8 @@ def screen():
         if (info.window[:] != after.window[:] or info.cursor.x != after.cursor.x
                 or info.cursor.y != after.cursor.y):
             return -1, [], []
-        # A picker can hide the cursor. Its contents are still useful, but
-        # never treat an invisible cursor as focus in the composer.
         split = info.cursor.y - top + 1 if top <= info.cursor.y <= bottom else 0
-        x = info.cursor.x - left if cursor.visible else -1
-        return x, rows[:split], rows[split:]
+        return composer_frame(info.cursor.x - left, rows[:split], rows[split:], cursor.visible)
     finally:
         kernel.CloseHandle(handle)
 
@@ -230,6 +231,32 @@ def conversation(frame):
     pane.reverse()
     split = max(0, len(pane) - (len(lines) - len(rows)))
     return x - col - 1, pane[:split], pane[split:]
+
+
+def composer_frame(x, rows, footer, visible):
+    """Codex may draw a caret while Windows reports its hardware cursor hidden."""
+    frame = x, rows, footer
+    if visible:
+        return frame
+    pane_x, pane, status = conversation(frame)
+    unfocused = -1, rows, footer
+    if not pane or pane_x < 0:
+        return unfocused
+    divider = x - pane_x - 1
+    if divider >= 0:
+        # Do not accept a stale caret when the user navigates the sidebar.
+        bottom = next((line for line in reversed(footer) if line.strip()), "")
+        if bottom[:divider].strip() != SIDEBAR_HINT:
+            return unfocused
+    else:
+        # With no sidebar, require Codex's own footer or its /new completion.
+        if not any("? for shortcuts" in line or re.match(r"^\s*(?:→\s*)?[\w.-]+/[\w.-]+", line)
+                   for line in status):
+            if pane[-1].strip() != "› /new" or pane_x != pane[-1].index("›") + 6:
+                return unfocused
+    # Only restore the reported position. composer_status still verifies the
+    # exact prompt and column, model, error text or full command before input.
+    return frame
 
 
 def composer_status(frame, model, expected=None, check_error=False):
