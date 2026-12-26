@@ -196,6 +196,8 @@ test('Use current tab by default. Never duplicate an in-progress switch or overw
     return launchHandoff(turn, brief, saved, options, async () => code, separate)
   }
   assert.equal(await transfer(home, request, current(11)), 'busy')
+  assert.equal(await transfer(home, request, current(25)), 'composer-not-focused')
+  assert.equal(await transfer(home, request, current(23)), 'limit-not-visible')
   await assert.rejects(transfer(home, request, current(12)), /same-tab-incomplete/)
   assert.equal(await transfer(home, request, current(0)), 'same-tab')
   assert.equal(await transfer(home, request, current(0)), 'duplicate')
@@ -208,7 +210,7 @@ test('Only explicit new-tab mode can start another terminal after the original c
   const separate = () => { count++ }
   const unexpected = () => assert.fail('unexpected switch')
   assert.equal(await launchHandoff(turn, brief, 'brief.json', {tabMode:'new'}, unexpected, separate), 'new-tab')
-  assert.equal(await launchHandoff(turn, brief, 'brief.json', {tabMode:'same'}, () => 10, separate), 'busy')
+  assert.equal(await launchHandoff(turn, brief, 'brief.json', {tabMode:'same'}, () => 10, separate), 'terminal-unavailable')
   assert.equal(count, 1)
 })
 

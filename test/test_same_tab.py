@@ -27,6 +27,14 @@ PICKER = [
 ]
 
 
+def with_sidebar(frame, width=36, title="Group: Project"):
+    """Model physical console cells, with a one-cell margin after the divider."""
+    x, rows, footer = frame
+    lines = [(title if i % 2 else "  Inactive · master").ljust(width) + "│ " + line
+             for i, line in enumerate(rows + footer)]
+    return x + width + 2 if x >= 0 else -1, lines[:len(rows)], lines[len(rows):]
+
+
 class TerminalReplay(unittest.TestCase):
     def setUp(self):
         # Fail closed if any test tries to access a real console or owner.
@@ -67,7 +75,7 @@ class TerminalReplay(unittest.TestCase):
     def test_delayed_redraw_then_current_worktree(self):
         self.picker = PICKER
         with patch.object(tab, "screen", side_effect=lambda: IDLE if self.time > 4 else (0, [], [])):
-            self.assertTrue(tab.ready_to_switch(42, MODEL, self.rollout, 7))
+            self.assertEqual(tab.wait_for_composer(42, MODEL, self.rollout, 7), 0)
         self.assertEqual(tab.switch(42, self.locks, MODEL, "交接内容"), 0)
         self.assertEqual(self.sent, ["/new", "\r", "\r", "交接内容", "\r"])
 
@@ -75,6 +83,51 @@ class TerminalReplay(unittest.TestCase):
         self.picker = None
         self.assertEqual(tab.switch(42, self.locks, MODEL, "交接内容"), 0)
         self.assertEqual(self.sent, ["/new", "\r", "交接内容", "\r"])
+
+    def test_sidebar_through_new_picker_and_handoff(self):
+        self.picker = PICKER
+        self.frame = (2, ['■ {"message":"pirten: 当前会话已达 100 轮上限，',
+                          '请新开会话继续（前面已完成对话不受影响）"}', "", EMPTY],
+                      ["", "  → " + MODEL + "  Plan", "  ? for shortcuts"])
+
+        def redraw():
+            x, rows, footer = self.frame
+            if rows == PICKER[:1]:
+                x = -1  # picker has no text cursor
+            return with_sidebar((x, rows, footer), 36 if not self.sent else 42)
+
+        with patch.object(tab, "screen", side_effect=redraw):
+            self.assertEqual(tab.wait_for_composer(42, MODEL, self.rollout, 7), 0)
+            self.assertEqual(tab.switch(42, self.locks, MODEL, "交接内容"), 0)
+        self.assertEqual(self.sent, ["/new", "\r", "\r", "交接内容", "\r"])
+
+    def test_sidebar_wrapped_prompt_and_context_limit(self):
+        rows = ["■ 当前会话上下文已接近 250K 上限，", "请直接新开一个会话继续", EMPTY]
+        frame = with_sidebar((2, rows, [MODEL]), width=24)
+        self.assertTrue(tab.composer_matches(frame, MODEL, check_error=True))
+        frame = with_sidebar((6, ["› 请读取交接", "文件继续"], ["", MODEL]))
+        self.assertTrue(tab.composer_matches(frame, MODEL, "请读取交接文件继续"))
+        self.assertFalse(tab.composer_matches(frame, MODEL, "请读取交接文件"))
+
+    def test_sidebar_titles_cannot_supply_the_error_or_picker(self):
+        frame = with_sidebar((2, ["", "", EMPTY], ["", MODEL]), 72, ERROR)
+        self.assertEqual(tab.composer_status(frame, MODEL, check_error=True), tab.NO_LIMIT)
+        wrong = PICKER.copy()
+        wrong[2] = "  1. Use current Git worktree"
+        wrong[3] = "› 2. Create new Git worktree"
+        self.assertFalse(tab.current_worktree_selected(with_sidebar((-1, wrong, []))))
+
+    def test_focus_or_input_changes_before_new_do_not_send_keys(self):
+        x, rows, footer = with_sidebar(IDLE)
+        for self.frame, reason in [
+            ((3, rows, footer), tab.NOT_FOCUSED),
+            ((-1, rows, footer), tab.NOT_FOCUSED),
+            ((x + 1, rows, footer), tab.NOT_FOCUSED),
+            (with_sidebar((2, [ERROR, "› 我的草稿"], [MODEL])), tab.NOT_EMPTY),
+            (with_sidebar((2, [ERROR, EMPTY], ["→ other/model"])), tab.WRONG_MODEL),
+        ]:
+            self.assertEqual(tab.switch(42, self.locks, MODEL, "交接内容"), reason)
+        self.assertEqual(self.sent, [])
 
     def test_branch_question_is_opt_in_and_handoff_waits_for_completion(self):
         self.picker = None
@@ -149,6 +202,7 @@ class TerminalReplay(unittest.TestCase):
     def test_unknown_picker_and_different_selection_are_left_alone(self):
         for index, replacement in [(0, "Choose a project"), (2, "  1. Use current Git worktree"),
                                    (3, "› 2. Create new Git worktree"), (5, "confirm deletion")]:
+            self.frame = IDLE
             self.picker = PICKER.copy()
             self.picker[index] = replacement
             self.sent.clear()
@@ -159,14 +213,17 @@ class TerminalReplay(unittest.TestCase):
         for self.frame in [(5, [ERROR, "› 草稿"], []), (2, [EMPTY], []),
                            (2, [ERROR, EMPTY], ["→ other/model"]), IDLE]:
             version = 6 if self.frame == IDLE else 7
-            self.assertFalse(tab.ready_to_switch(42, MODEL, self.rollout, version))
+            self.assertNotEqual(tab.wait_for_composer(42, MODEL, self.rollout, version), 0)
         self.assertEqual(self.sent, [])
 
     def test_no_repeat_enter_while_picker_still_visible(self):
-        self.picker = PICKER
+        def redraw():
+            if not self.sent:
+                return IDLE
+            return (6, ["› /new"], []) if len(self.sent) == 1 else (0, PICKER, [])
+
         with patch.object(tab, "send", side_effect=lambda pid, text: self.sent.append(text)), \
-                patch.object(tab, "screen", side_effect=lambda: (6, ["› /new"], []) if len(self.sent) == 1
-                             else (0, PICKER, [])):
+                patch.object(tab, "screen", side_effect=redraw):
             self.assertEqual(tab.switch(42, self.locks, MODEL, "交接内容"), tab.INCOMPLETE)
         self.assertEqual(self.sent, ["/new", "\r", "\r"])
 

@@ -72,7 +72,7 @@ export function openTerminal(turn, brief, file, askBranch = false) {
 }
 
 function switchTab(turn, brief, saved, askBranch) {
-  if (!existsSync(python)) return Promise.resolve(11)
+  if (!existsSync(python)) return Promise.resolve(26)
   const args = helperArgs(turn, brief, saved, askBranch)
   return new Promise((resolve, reject) => {
     const child = spawn(python, args, { stdio: 'ignore', windowsHide: true, shell: false })
@@ -81,6 +81,19 @@ function switchTab(turn, brief, saved, askBranch) {
   })
 }
 
+// Only fixed labels leave the helper. Never log terminal rows or drafts.
+const switchFailures = new Map([
+  [10, 'terminal-unavailable'],
+  [20, 'layout-unrecognized'],
+  [21, 'model-mismatch'],
+  [22, 'composer-not-empty'],
+  [23, 'limit-not-visible'],
+  [24, 'session-changed'],
+  [25, 'composer-not-focused'],
+  [26, 'python-missing'],
+  [27, 'terminal-io-error']
+])
+
 export async function launchHandoff(turn, brief, file, options = {}, same = switchTab, separate = openTerminal) {
   const askBranch = options.askBranch === true
   if (options.tabMode !== 'new') {
@@ -88,7 +101,8 @@ export async function launchHandoff(turn, brief, file, options = {}, same = swit
     if (code === 0) return 'same-tab'
     // A closed terminal and a temporarily unavailable one look alike.
     // Only an explicit new-tab preference permits opening another window.
-    if (code === 10 || code === 11) return 'busy'
+    if (code === 11) return 'busy'
+    if (switchFailures.has(code)) return switchFailures.get(code)
     throw new Error('same-tab-incomplete')
   }
   await separate(turn, brief, file, askBranch)
@@ -121,7 +135,7 @@ export async function transfer(home, request, launch = launchHandoff) {
       return 'continued'
     }
     const status = await launch(turn, brief, saved, { tabMode: request.tabMode, askBranch: request.askBranch === true })
-    if (status === 'busy') await unlink(lock)
+    if (status === 'busy' || [...switchFailures.values()].includes(status)) await unlink(lock)
     return status ?? 'launched'
   } catch (error) {
     await unlink(lock)

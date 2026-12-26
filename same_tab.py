@@ -17,6 +17,15 @@ UUID = re.compile(r"[a-f0-9]{8}-[a-f0-9]{4}-7[a-f0-9]{3}-[a-f0-9]{4}-[a-f0-9]{12
 UNAVAILABLE = 10
 BUSY = 11
 INCOMPLETE = 12
+# Non-sensitive helper exit codes. Keep in sync with launch.mjs.
+LAYOUT = 20
+WRONG_MODEL = 21
+NOT_EMPTY = 22
+NO_LIMIT = 23
+CHANGED = 24
+NOT_FOCUSED = 25
+TERMINAL_IO_ERROR = 27
+TRAILING_CELL = 0x0200  # COMMON_LVB_TRAILING_BYTE
 
 
 class UniqueProcess(ct.Structure):
@@ -61,6 +70,18 @@ class ScreenInfo(ct.Structure):
     ]
 
 
+class Cell(ct.Structure):
+    _fields_ = [("char", w.WCHAR), ("attrs", w.WORD)]
+
+
+class Region(ct.Structure):
+    _fields_ = [(name, w.SHORT) for name in ("left", "top", "right", "bottom")]
+
+
+class CursorInfo(ct.Structure):
+    _fields_ = [("size", w.DWORD), ("visible", w.BOOL)]
+
+
 class Key(ct.Structure):
     _fields_ = [
         ("type", w.WORD), ("pressed", w.BOOL), ("repeat", w.WORD),
@@ -80,48 +101,102 @@ def screen():
         info = ScreenInfo()
         if not kernel.GetConsoleScreenBufferInfo(handle, ct.byref(info)):
             raise ct.WinError(ct.get_last_error())
-        width = info.size.x
-        buf = ct.create_unicode_buffer(width + 2)
-        n = w.DWORD()
+        cursor = CursorInfo()
+        if not kernel.GetConsoleCursorInfo(handle, ct.byref(cursor)):
+            raise ct.WinError(ct.get_last_error())
+        # Read physical cells, not string offsets. Chinese sidebar titles can
+        # take two columns per character, and change on every row.
+        left, top, right, bottom = info.window
+        top = max(top, bottom - 36)
+        width, height = right - left + 1, bottom - top + 1
+        area = Region(left, top, right, bottom)
+        cells = (Cell * (width * height))()
+        if not kernel.ReadConsoleOutputW(handle, cells, Coord(width, height), Coord(), ct.byref(area)):
+            raise ct.WinError(ct.get_last_error())
+        if (area.left, area.top, area.right, area.bottom) != (left, top, right, bottom):
+            return -1, [], []  # resized while reading
         rows = []
-        # A picker hides the cursor and can leave it above or below the menu.
-        top = max(info.window[1], info.window[3] - 36)
-        for y in range(top, info.window[3] + 1):
-            if not kernel.ReadConsoleOutputCharacterW(handle, buf, width, Coord(0, y), ct.byref(n)):
-                raise ct.WinError(ct.get_last_error())
-            rows.append(buf[:n.value].rstrip())
-        split = max(0, info.cursor.y - top + 1)
-        return info.cursor.x, rows[:split], rows[split:]
+        for offset in range(0, len(cells), width):
+            rows.append("".join(
+                " " if c.attrs & TRAILING_CELL or c.char == "\0" else c.char
+                for c in cells[offset:offset + width]
+            ).rstrip())
+        # A picker can hide the cursor. Its contents are still useful, but
+        # never treat an invisible cursor as focus in the composer.
+        split = info.cursor.y - top + 1 if top <= info.cursor.y <= bottom else 0
+        x = info.cursor.x - left if cursor.visible else -1
+        return x, rows[:split], rows[split:]
     finally:
         kernel.CloseHandle(handle)
 
 
-def composer_matches(frame, model, expected=None, check_error=False):
+def conversation(frame):
+    """Remove only a consistent vertical divider, never an arbitrary prompt prefix."""
     x, rows, footer = frame
+    lines = rows + footer
+    # Unused rows below the footer may not have a divider.
+    while len(lines) > len(rows) and not lines[-1].strip():
+        lines.pop()
+    if len(lines) < 3:
+        return frame
+    # The Command Center gutter crosses the composer, status and history.
+    # Require aligned cells across several rows, not a bar in a message.
+    sample = lines[-8:]
+    dividers = "│┃║▏▕"
+    columns = [i for i, c in enumerate(sample[-1]) if c in dividers and i >= 8
+               and all(len(line) > i and line[i] in dividers for line in sample)]
+    if not columns:
+        return frame
+    if len(columns) != 1:
+        return -1, [], []
+    col = columns[0]
+    # A partial redraw must never splice sidebar text into an error or menu.
+    pane = []
+    for line in reversed(lines):
+        if len(line) <= col or line[col] not in dividers:
+            break
+        pane.append(line[col + 1:])
+    pane.reverse()
+    split = max(0, len(pane) - (len(lines) - len(rows)))
+    return x - col - 1, pane[:split], pane[split:]
+
+
+def composer_status(frame, model, expected=None, check_error=False):
+    x, rows, footer = conversation(frame)
     # Only a model label at the start of a status row identifies the model.
     # Quota text, shortcuts and directory names may also contain slashes.
     if not rows or any(line.strip() for line in footer[4:]):
-        return False
+        return LAYOUT
+    if x < 0:
+        return NOT_FOCUSED
     for line in footer:
         label = re.match(r"^\s*(?:→\s*)?([\w.-]+(?:/[\w.-]+)+)(?=\s|$)", line)
         if label and label[1] != model and not re.fullmatch(r"\d+/\d+", label[1]):
-            return False
+            return WRONG_MODEL
     if expected is None:
-        if x != 2 or rows[-1].strip() != "› Ask Codex to do anything":
-            return False
+        prompt = rows[-1]
+        if prompt.strip() != "› Ask Codex to do anything":
+            return NOT_EMPTY
+        if x != prompt.index("›") + 2:
+            return NOT_FOCUSED
         if check_error:
             history = "".join("".join(rows[-19:-1]).split()).replace("，", ",").upper()
-            return any(error in history for error in (
+            if not any(error in history for error in (
                 "本会话累计调用已达100次上限,请新开会话继续",
                 "当前会话已达100轮上限,请新开会话继续",
                 "当前会话上下文已接近250K上限,请直接新开一个会话继续",
-            ))
-        return True
-    start = next((i for i in reversed(range(len(rows))) if rows[i].startswith("› ")), None)
+            )):
+                return NO_LIMIT
+        return 0
+    start = next((i for i in reversed(range(len(rows))) if rows[i].lstrip().startswith("› ")), None)
     if start is None:
-        return False
-    rendered = "".join(rows[start:])[2:]
-    return "".join(rendered.split()) == "".join(expected.split())
+        return LAYOUT
+    rendered = rows[start].lstrip()[2:] + "".join(rows[start + 1:])
+    return 0 if "".join(rendered.split()) == "".join(expected.split()) else NOT_EMPTY
+
+
+def composer_matches(frame, model, expected=None, check_error=False):
+    return composer_status(frame, model, expected, check_error) == 0
 
 
 def composer(pid, model, expected=None):
@@ -130,7 +205,9 @@ def composer(pid, model, expected=None):
 
 def current_worktree_selected(frame):
     """Only confirm the specific /new picker with the current directory highlighted."""
-    _, rows, footer = frame
+    x, rows, footer = conversation(frame)
+    if frame[0] >= 0 and x < 0:
+        return False
     lines = [" ".join(row.split()) for row in (rows + footer)[-14:] if row.strip()]
     if len(lines) < 4 or not re.fullmatch(r"enter\s*select\s*[·•]?\s*esc\s*back", lines[-1], re.I):
         return False
@@ -145,20 +222,25 @@ def current_worktree_selected(frame):
     )
 
 
-def ready_to_switch(pid, model, rollout, version):
+def wait_for_composer(pid, model, rollout, version):
     # A background terminal can lag behind the completed Codex log entry.
     # Recheck the same error without submitting any message or retrying the API.
     deadline = time.monotonic() + 30
-    stable = False
+    previous = None
+    reason = LAYOUT
     while time.monotonic() < deadline:
-        if not attached(pid) or rollout.stat().st_mtime_ns != version:
-            return False
-        ready = composer_matches(screen(), model, check_error=True)
-        if ready and stable:
-            return True
-        stable = ready
+        if not attached(pid):
+            return UNAVAILABLE
+        if rollout.stat().st_mtime_ns != version:
+            return CHANGED
+        frame = screen()
+        status = composer_status(frame, model, check_error=True)
+        if status == 0 and previous == frame[0]:
+            return 0
+        previous = frame[0] if status == 0 else None
+        reason = status or LAYOUT
         time.sleep(0.2)
-    return False
+    return reason
 
 
 def send(pid, text):
@@ -273,8 +355,14 @@ def switch(pid, locks, model, prompt, still_current=lambda: True, *, question=No
     before = set(locks.glob("*.lock"))
     if not still_current():
         return BUSY
+    # Resolving the writer can take time. The user may have focused the
+    # sidebar or started a draft since the last stable frame.
+    status = composer_status(screen(), model, check_error=True)
+    if status:
+        return status
     send(pid, "/new")
-    if not wait_for(lambda: composer(pid, model, "/new"), 5) or not still_current():
+    if (not wait_for(lambda: composer(pid, model, "/new"), 5)
+            or not still_current() or not composer(pid, model, "/new")):
         return INCOMPLETE
     send(pid, "\r")
     confirmed = False
@@ -360,8 +448,9 @@ def main(saved, model, prompt, question=None, command=()):
     if not kernel.AttachConsole(pid):
         return UNAVAILABLE
     try:
-        if not ready_to_switch(pid, model, rollout, version):
-            return BUSY
+        reason = wait_for_composer(pid, model, rollout, version)
+        if reason:
+            return reason
 
         def still_current():
             return (
@@ -371,6 +460,8 @@ def main(saved, model, prompt, question=None, command=()):
             )
 
         return switch(pid, locks, model, prompt, still_current, question=question)
+    except OSError:
+        return TERMINAL_IO_ERROR
     finally:
         kernel.FreeConsole()
 
