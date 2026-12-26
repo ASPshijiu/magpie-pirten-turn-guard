@@ -27,6 +27,7 @@ CHANGED = 24
 NOT_FOCUSED = 25
 DIVIDERS = "│┃║▏▕"
 IO_STAGES = {"output": 1, "geometry": 2, "read": 3, "input": 4, "write": 5, "file": 6, "cursor": 7}
+CONSOLE_ACCESS = 0x80000000 | 0x40000000  # GENERIC_READ | GENERIC_WRITE
 
 
 class UniqueProcess(ct.Structure):
@@ -106,6 +107,17 @@ def checked(stage, function, *args):
     return result
 
 
+def io_failure(stage, code):
+    # Bun exposes only the low byte of a child's status. Keep the operation
+    # in that byte and send the Win32 number separately, with no user text.
+    if sys.stderr and not sys.stderr.isatty():
+        try:
+            print("pirten-win32=" + str(code & 0xffffffff), file=sys.stderr, flush=True)
+        except OSError:
+            pass
+    return 30 + IO_STAGES[stage]
+
+
 def attached(pid):
     ids = (w.DWORD * 64)()
     count = kernel.GetConsoleProcessList(ids, len(ids))
@@ -158,7 +170,9 @@ def read_rows(handle, left, top, width, bottom):
 
 
 def screen():
-    handle = w.HANDLE(checked("output", kernel.CreateFileW, "CONOUT$", 0x80000000, 3, None, 3, 0, None))
+    # On this console host a read-only handle allows geometry queries but
+    # GetConsoleCursorInfo fails with ERROR_ACCESS_DENIED. Keep the focus check.
+    handle = w.HANDLE(checked("output", kernel.CreateFileW, "CONOUT$", CONSOLE_ACCESS, 3, None, 3, 0, None))
     try:
         info = ScreenInfo()
         checked("geometry", kernel.GetConsoleScreenBufferInfo, handle, ct.byref(info))
@@ -309,7 +323,7 @@ def wait_for_composer(pid, model, rollout, version):
 
 def send(pid, text):
     # The attached console handles the input even when another tab has focus.
-    handle = w.HANDLE(checked("input", kernel.CreateFileW, "CONIN$", 0xC0000000, 3, None, 3, 0, None))
+    handle = w.HANDLE(checked("input", kernel.CreateFileW, "CONIN$", CONSOLE_ACCESS, 3, None, 3, 0, None))
     try:
         events = []
         for char in text:
@@ -523,15 +537,16 @@ def main(saved, model, prompt, question=None, command=()):
             )
 
         return switch(pid, locks, model, prompt, still_current, question=question)
-    except ConsoleError as exc:
-        # Windows process exit status carries only the stage and Win32 code.
-        return (IO_STAGES[exc.stage] << 16) | (exc.code & 0xffff)
-    except OSError as exc:
-        return (IO_STAGES["file"] << 16) | ((getattr(exc, "winerror", None) or 0) & 0xffff)
     finally:
         kernel.FreeConsole()
 
 
 if __name__ == "__main__":
     question = sys.argv[4] if len(sys.argv) > 4 else None
-    sys.exit(main(Path(sys.argv[1]), sys.argv[2], sys.argv[3], question, sys.argv[5:]))
+    try:
+        status = main(Path(sys.argv[1]), sys.argv[2], sys.argv[3], question, sys.argv[5:])
+    except ConsoleError as exc:
+        status = io_failure(exc.stage, exc.code)
+    except OSError as exc:
+        status = io_failure("file", getattr(exc, "winerror", None) or 0)
+    sys.exit(status)

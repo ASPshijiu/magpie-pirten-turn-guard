@@ -5,7 +5,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { branchPrompt, candidate, cleanupReadBrief, promptFor } from '../handoff.mjs'
 import { followUsage } from '../pirten.hooks.mjs'
-import { launchHandoff, terminalArgs, transfer } from '../launch.mjs'
+import { helperResult, launchHandoff, terminalArgs, transfer } from '../launch.mjs'
 
 const time = new Date(2026, 0, 1, 12)
 const stamp = time.getTime().toString(16).padStart(12, '0')
@@ -198,8 +198,11 @@ test('Use current tab by default. Never duplicate an in-progress switch or overw
   assert.equal(await transfer(home, request, current(11)), 'busy')
   assert.equal(await transfer(home, request, current(25)), 'composer-not-focused')
   assert.equal(await transfer(home, request, current(23)), 'limit-not-visible')
-  assert.equal(await transfer(home, request, current((3 << 16) | 6)), 'terminal-io-read-6')
-  assert.equal(await transfer(home, request, current((5 << 16) | 5)), 'terminal-io-write-5')
+  assert.equal(await transfer(home, request, current(helperResult(33, 'pirten-win32=6'))), 'terminal-io-read-6')
+  assert.equal(await transfer(home, request, current(helperResult(35, 'pirten-win32=5'))), 'terminal-io-write-5')
+  assert.equal(await transfer(home, request, current(helperResult(37, 'pirten-win32=5\r\n'))), 'terminal-io-cursor-5')
+  assert.equal(helperResult(37, 'unexpected diagnostic'), 'terminal-io-cursor')
+  assert.equal(await transfer(home, request, current(1)), 'helper-exit-1')
   await assert.rejects(transfer(home, request, current(12)), /same-tab-incomplete/)
   assert.equal(await transfer(home, request, current(0)), 'same-tab')
   assert.equal(await transfer(home, request, current(0)), 'duplicate')

@@ -207,6 +207,25 @@ class TerminalReplay(unittest.TestCase):
         frame = (width + 4, rows[:3], rows[3:])
         self.assertEqual(tab.composer_status(frame, MODEL, check_error=True), 0)
 
+    def test_cursor_visibility_query_must_have_read_write_access(self):
+        fake = Mock()
+        fake.CreateFileW.return_value = 42
+        fake.GetConsoleScreenBufferInfo.return_value = 1
+
+        def cursor(handle, info):
+            if fake.CreateFileW.call_args.args[1] != 0xC0000000:
+                raise PermissionError(5, "GetConsoleCursorInfo")
+            info._obj.visible = False
+            return 1
+
+        fake.GetConsoleCursorInfo.side_effect = cursor
+        with patch.object(tab, "kernel", fake), patch.object(tab, "read_rows", return_value=[EMPTY]):
+            frame = tab.screen()
+        self.assertEqual(tab.composer_status(frame, MODEL), tab.NOT_FOCUSED)
+        fake.GetConsoleCursorInfo.assert_called_once()
+        fake.CloseHandle.assert_called_once()
+        fake.WriteConsoleInputW.assert_not_called()
+
     def test_selected_provider_limit_with_wrapped_notice(self):
         rows = ["■ alternate: 本会话累计调用已达 100 次上限,", "请新开会话继续", EMPTY]
         self.assertTrue(tab.composer_matches((2, rows, ["group/coding"]), "group/coding", check_error=True))

@@ -75,10 +75,24 @@ function switchTab(turn, brief, saved, askBranch) {
   if (!existsSync(python)) return Promise.resolve(26)
   const args = helperArgs(turn, brief, saved, askBranch)
   return new Promise((resolve, reject) => {
-    const child = spawn(python, args, { stdio: 'ignore', windowsHide: true, shell: false })
+    const child = spawn(python, args, { stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true, shell: false })
+    let diagnostic = ''
+    child.stderr.on('data', chunk => {
+      if (diagnostic.length < 64) diagnostic += chunk.subarray(0, 64).toString('ascii')
+    })
     child.once('error', reject)
-    child.once('exit', resolve)
+    child.once('close', code => resolve(helperResult(code, diagnostic)))
   })
+}
+
+// Only the low byte of the process exit status reaches us on Bun for
+// Windows. Accept one numeric diagnostic only, never print raw stderr.
+const ioStages = ['open-output', 'geometry', 'read', 'open-input', 'write', 'file', 'cursor']
+export function helperResult(code, diagnostic) {
+  const stage = ioStages[code - 31]
+  if (!stage) return code
+  const number = /^pirten-win32=(\d{1,10})$/.exec(diagnostic.trim())
+  return 'terminal-io-' + stage + (number ? '-' + number[1] : '')
 }
 
 // Only fixed labels leave the helper. Never log terminal rows or drafts.
@@ -94,10 +108,6 @@ const switchFailures = new Map([
   [27, 'terminal-io-error']
 ])
 
-// Windows preserves the helper's full exit status. The upper word
-// identifies the operation, the lower word is a numeric Win32 error.
-const ioStages = [null, 'open-output', 'geometry', 'read', 'open-input', 'write', 'file', 'cursor']
-
 export async function launchHandoff(turn, brief, file, options = {}, same = switchTab, separate = openTerminal) {
   const askBranch = options.askBranch === true
   if (options.tabMode !== 'new') {
@@ -107,9 +117,9 @@ export async function launchHandoff(turn, brief, file, options = {}, same = swit
     // Only an explicit new-tab preference permits opening another window.
     if (code === 11) return 'busy'
     if (switchFailures.has(code)) return switchFailures.get(code)
-    const stage = ioStages[code >>> 16]
-    if (stage) return 'terminal-io-' + stage + '-' + (code & 0xffff)
-    throw new Error('same-tab-incomplete')
+    if (typeof code === 'string' && code.startsWith('terminal-io-')) return code
+    if (code === 12) throw new Error('same-tab-incomplete')
+    return Number.isInteger(code) ? 'helper-exit-' + code : 'helper-stopped'
   }
   await separate(turn, brief, file, askBranch)
   return 'new-tab'
@@ -141,8 +151,8 @@ export async function transfer(home, request, launch = launchHandoff) {
       return 'continued'
     }
     const status = await launch(turn, brief, saved, { tabMode: request.tabMode, askBranch: request.askBranch === true })
-    const ioFailure = typeof status === 'string' && status.startsWith('terminal-io-')
-    if (status === 'busy' || ioFailure || [...switchFailures.values()].includes(status)) {
+    const helperFailure = typeof status === 'string' && /^(?:terminal-io-|helper-)/.test(status)
+    if (status === 'busy' || helperFailure || [...switchFailures.values()].includes(status)) {
       await unlink(lock)
     }
     return status ?? 'launched'
