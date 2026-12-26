@@ -180,6 +180,33 @@ class TerminalReplay(unittest.TestCase):
         self.assertTrue(tab.current_worktree_selected((0, PICKER, [])))
         self.assertFalse(tab.current_worktree_selected((0, PICKER + [EMPTY], [])))
 
+    def test_background_quota_does_not_replace_the_main_turn_model(self):
+        meter = "→ workbuddy-ai/aux workbuddy-ai Credits 0% Extra credits 27% Total credits 23%"
+        rows = ["■ 当前会话上下文已接近 250K 上限，请直接新开一个会话继续", "", EMPTY]
+        idle = (2, rows, ["", meter, "? for shortcuts"])
+        for frame in (idle, with_sidebar(idle)):
+            self.assertEqual(tab.composer_status(frame, MODEL, check_error=True), 0)
+        for footer in ([meter, "→ other/model"], ["→ workbuddy-ai/aux"], ["→ other/model Credits 0%"]):
+            self.assertEqual(tab.composer_status((2, rows, footer), MODEL, check_error=True), tab.WRONG_MODEL)
+
+    def test_row_reader_uses_cell_offsets_even_with_chinese_titles(self):
+        titles = ["项目", "已结束", "当前对话", "会话"]
+        right = [ERROR, "", EMPTY, MODEL]
+        width = 22
+        display = [s + " " * (width - 2 * len(s)) + "│ " + text for s, text in zip(titles, right)]
+
+        def read(handle, buf, size, pos, n):
+            row = display[pos.y]
+            start = pos.x - len(titles[pos.y]) if pos.x else 0
+            buf.value = row[start:start + size]
+            n._obj.value = len(buf.value)
+            return 1
+
+        with patch.object(tab, "kernel", SimpleNamespace(ReadConsoleOutputCharacterW=read)):
+            rows = tab.read_rows(None, 0, 0, 140, 3)
+        frame = (width + 4, rows[:3], rows[3:])
+        self.assertEqual(tab.composer_status(frame, MODEL, check_error=True), 0)
+
     def test_selected_provider_limit_with_wrapped_notice(self):
         rows = ["■ alternate: 本会话累计调用已达 100 次上限,", "请新开会话继续", EMPTY]
         self.assertTrue(tab.composer_matches((2, rows, ["group/coding"]), "group/coding", check_error=True))

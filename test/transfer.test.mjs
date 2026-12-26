@@ -198,6 +198,8 @@ test('Use current tab by default. Never duplicate an in-progress switch or overw
   assert.equal(await transfer(home, request, current(11)), 'busy')
   assert.equal(await transfer(home, request, current(25)), 'composer-not-focused')
   assert.equal(await transfer(home, request, current(23)), 'limit-not-visible')
+  assert.equal(await transfer(home, request, current((3 << 16) | 6)), 'terminal-io-read-6')
+  assert.equal(await transfer(home, request, current((5 << 16) | 5)), 'terminal-io-write-5')
   await assert.rejects(transfer(home, request, current(12)), /same-tab-incomplete/)
   assert.equal(await transfer(home, request, current(0)), 'same-tab')
   assert.equal(await transfer(home, request, current(0)), 'duplicate')

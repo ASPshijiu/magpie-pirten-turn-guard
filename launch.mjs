@@ -94,6 +94,10 @@ const switchFailures = new Map([
   [27, 'terminal-io-error']
 ])
 
+// Windows preserves the helper's full exit status. The upper word
+// identifies the operation, the lower word is a numeric Win32 error.
+const ioStages = [null, 'open-output', 'geometry', 'read', 'open-input', 'write', 'file', 'cursor']
+
 export async function launchHandoff(turn, brief, file, options = {}, same = switchTab, separate = openTerminal) {
   const askBranch = options.askBranch === true
   if (options.tabMode !== 'new') {
@@ -103,6 +107,8 @@ export async function launchHandoff(turn, brief, file, options = {}, same = swit
     // Only an explicit new-tab preference permits opening another window.
     if (code === 11) return 'busy'
     if (switchFailures.has(code)) return switchFailures.get(code)
+    const stage = ioStages[code >>> 16]
+    if (stage) return 'terminal-io-' + stage + '-' + (code & 0xffff)
     throw new Error('same-tab-incomplete')
   }
   await separate(turn, brief, file, askBranch)
@@ -135,7 +141,10 @@ export async function transfer(home, request, launch = launchHandoff) {
       return 'continued'
     }
     const status = await launch(turn, brief, saved, { tabMode: request.tabMode, askBranch: request.askBranch === true })
-    if (status === 'busy' || [...switchFailures.values()].includes(status)) await unlink(lock)
+    const ioFailure = typeof status === 'string' && status.startsWith('terminal-io-')
+    if (status === 'busy' || ioFailure || [...switchFailures.values()].includes(status)) {
+      await unlink(lock)
+    }
     return status ?? 'launched'
   } catch (error) {
     await unlink(lock)

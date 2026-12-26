@@ -7,6 +7,7 @@ import re
 import subprocess
 import sys
 import time
+import unicodedata
 from ctypes import wintypes as w
 from pathlib import Path
 
@@ -24,8 +25,8 @@ NOT_EMPTY = 22
 NO_LIMIT = 23
 CHANGED = 24
 NOT_FOCUSED = 25
-TERMINAL_IO_ERROR = 27
-TRAILING_CELL = 0x0200  # COMMON_LVB_TRAILING_BYTE
+DIVIDERS = "│┃║▏▕"
+IO_STAGES = {"output": 1, "geometry": 2, "read": 3, "input": 4, "write": 5, "file": 6, "cursor": 7}
 
 
 class UniqueProcess(ct.Structure):
@@ -70,14 +71,6 @@ class ScreenInfo(ct.Structure):
     ]
 
 
-class Cell(ct.Structure):
-    _fields_ = [("char", w.WCHAR), ("attrs", w.WORD)]
-
-
-class Region(ct.Structure):
-    _fields_ = [(name, w.SHORT) for name in ("left", "top", "right", "bottom")]
-
-
 class CursorInfo(ct.Structure):
     _fields_ = [("size", w.DWORD), ("visible", w.BOOL)]
 
@@ -89,38 +82,103 @@ class Key(ct.Structure):
     ]
 
 
+kernel.CreateFileW.argtypes = (w.LPCWSTR, w.DWORD, w.DWORD, w.LPVOID, w.DWORD, w.DWORD, w.HANDLE)
+kernel.ReadConsoleOutputCharacterW.argtypes = (w.HANDLE, w.LPWSTR, w.DWORD, Coord, ct.POINTER(w.DWORD))
+kernel.GetConsoleScreenBufferInfo.argtypes = (w.HANDLE, ct.POINTER(ScreenInfo))
+kernel.GetConsoleCursorInfo.argtypes = (w.HANDLE, ct.POINTER(CursorInfo))
+kernel.WriteConsoleInputW.argtypes = (w.HANDLE, ct.POINTER(Key), w.DWORD, ct.POINTER(w.DWORD))
+
+
+class ConsoleError(OSError):
+    def __init__(self, stage, code):
+        super().__init__(code, stage)
+        self.stage = stage
+        self.code = code
+
+
+def checked(stage, function, *args):
+    try:
+        result = function(*args)
+    except OSError as exc:
+        raise ConsoleError(stage, getattr(exc, "winerror", None) or 0) from exc
+    if not result or result == w.HANDLE(-1).value:
+        raise ConsoleError(stage, ct.get_last_error())
+    return result
+
+
 def attached(pid):
     ids = (w.DWORD * 64)()
     count = kernel.GetConsoleProcessList(ids, len(ids))
     return 0 < count <= len(ids) and pid in ids[:count]
 
 
+def read_rows(handle, left, top, width, bottom):
+    # Use the same row reader as 1.7.0. Never request the entire viewport
+    # in one CHAR_INFO buffer. A failed read never authorizes a keypress.
+    buf = ct.create_unicode_buffer(width + 2)
+    count = w.DWORD()
+
+    def read(y, offset=0):
+        checked("read", kernel.ReadConsoleOutputCharacterW, handle, buf, width - offset,
+                Coord(left + offset, y), ct.byref(count))
+        return buf[:count.value].rstrip()
+
+    rows = [read(y) for y in range(top, bottom + 1)]
+    # ReadConsoleOutputCharacterW can collapse wide cells. Anchor the
+    # divider on a physical column, then re-read only from that column on
+    # rows where a wide title has shortened the prefix.
+    sample = [row for row in rows[-8:] if row.strip()]
+    if len(sample) < 3 or not all(any(c in DIVIDERS for c in row) for row in sample):
+        return rows
+    candidates = set()
+    for row in sample:
+        offset = 0
+        for i, c in enumerate(row):
+            if c in DIVIDERS:
+                candidates.update(col for col in (i, offset) if 8 <= col < width)
+                break
+            offset += 2 if unicodedata.east_asian_width(c) in ("W", "F") else 1
+    for col in sorted(candidates, reverse=True):
+        aligned = []
+        for i in range(len(rows) - 1, -1, -1):
+            row = rows[i]
+            if not row and not aligned:
+                continue
+            if not any(c in DIVIDERS for c in row):
+                break
+            suffix = read(top + i, col)
+            if not suffix or suffix[0] not in DIVIDERS:
+                break
+            aligned.append((i, " " * col + suffix))
+        if len(aligned) >= len(sample):
+            for i, row in aligned:
+                rows[i] = row
+            break
+    return rows
+
+
 def screen():
-    handle = w.HANDLE(kernel.CreateFileW("CONOUT$", 0x80000000, 3, None, 3, 0, None))
+    handle = w.HANDLE(checked("output", kernel.CreateFileW, "CONOUT$", 0x80000000, 3, None, 3, 0, None))
     try:
         info = ScreenInfo()
-        if not kernel.GetConsoleScreenBufferInfo(handle, ct.byref(info)):
-            raise ct.WinError(ct.get_last_error())
+        checked("geometry", kernel.GetConsoleScreenBufferInfo, handle, ct.byref(info))
         cursor = CursorInfo()
-        if not kernel.GetConsoleCursorInfo(handle, ct.byref(cursor)):
-            raise ct.WinError(ct.get_last_error())
-        # Read physical cells, not string offsets. Chinese sidebar titles can
-        # take two columns per character, and change on every row.
+        try:
+            checked("cursor", kernel.GetConsoleCursorInfo, handle, ct.byref(cursor))
+        except ConsoleError as exc:
+            # Hosts without cursor visibility reporting still supply cursor
+            # coordinates. Keep all location, draft and owner checks.
+            if exc.code not in (1, 50, 120):  # invalid function, unsupported, not implemented
+                raise
+            cursor.visible = True
         left, top, right, bottom = info.window
         top = max(top, bottom - 36)
-        width, height = right - left + 1, bottom - top + 1
-        area = Region(left, top, right, bottom)
-        cells = (Cell * (width * height))()
-        if not kernel.ReadConsoleOutputW(handle, cells, Coord(width, height), Coord(), ct.byref(area)):
-            raise ct.WinError(ct.get_last_error())
-        if (area.left, area.top, area.right, area.bottom) != (left, top, right, bottom):
-            return -1, [], []  # resized while reading
-        rows = []
-        for offset in range(0, len(cells), width):
-            rows.append("".join(
-                " " if c.attrs & TRAILING_CELL or c.char == "\0" else c.char
-                for c in cells[offset:offset + width]
-            ).rstrip())
+        rows = read_rows(handle, left, top, right - left + 1, bottom)
+        after = ScreenInfo()
+        checked("geometry", kernel.GetConsoleScreenBufferInfo, handle, ct.byref(after))
+        if (info.window[:] != after.window[:] or info.cursor.x != after.cursor.x
+                or info.cursor.y != after.cursor.y):
+            return -1, [], []
         # A picker can hide the cursor. Its contents are still useful, but
         # never treat an invisible cursor as focus in the composer.
         split = info.cursor.y - top + 1 if top <= info.cursor.y <= bottom else 0
@@ -142,9 +200,8 @@ def conversation(frame):
     # The Command Center gutter crosses the composer, status and history.
     # Require aligned cells across several rows, not a bar in a message.
     sample = lines[-8:]
-    dividers = "│┃║▏▕"
-    columns = [i for i, c in enumerate(sample[-1]) if c in dividers and i >= 8
-               and all(len(line) > i and line[i] in dividers for line in sample)]
+    columns = [i for i, c in enumerate(sample[-1]) if c in DIVIDERS and i >= 8
+               and all(len(line) > i and line[i] in DIVIDERS for line in sample)]
     if not columns:
         return frame
     if len(columns) != 1:
@@ -153,7 +210,7 @@ def conversation(frame):
     # A partial redraw must never splice sidebar text into an error or menu.
     pane = []
     for line in reversed(lines):
-        if len(line) <= col or line[col] not in dividers:
+        if len(line) <= col or line[col] not in DIVIDERS:
             break
         pane.append(line[col + 1:])
     pane.reverse()
@@ -172,6 +229,13 @@ def composer_status(frame, model, expected=None, check_error=False):
     for line in footer:
         label = re.match(r"^\s*(?:→\s*)?([\w.-]+(?:/[\w.-]+)+)(?=\s|$)", line)
         if label and label[1] != model and not re.fullmatch(r"\d+/\d+", label[1]):
+            # quota_line can report a background memory job in the same
+            # session. Only ignore its distinctive credits meter, never a
+            # separate model label. readHandoff already checked turn.model.
+            meter = line[label.end():].strip()
+            if (meter.startswith(label[1].split("/", 1)[0] + " ")
+                    and re.search(r"\bCredits\s+\d+(?:\.\d+)?%\s+Extra credits\s+\d+(?:\.\d+)?%", meter, re.I)):
+                continue
             return WRONG_MODEL
     if expected is None:
         prompt = rows[-1]
@@ -245,7 +309,7 @@ def wait_for_composer(pid, model, rollout, version):
 
 def send(pid, text):
     # The attached console handles the input even when another tab has focus.
-    handle = w.HANDLE(kernel.CreateFileW("CONIN$", 0xC0000000, 3, None, 3, 0, None))
+    handle = w.HANDLE(checked("input", kernel.CreateFileW, "CONIN$", 0xC0000000, 3, None, 3, 0, None))
     try:
         events = []
         for char in text:
@@ -255,8 +319,7 @@ def send(pid, text):
         written = w.DWORD()
         if not attached(pid):
             raise RuntimeError("codex-closed")
-        if not kernel.WriteConsoleInputW(handle, records, len(events), ct.byref(written)):
-            raise ct.WinError(ct.get_last_error())
+        checked("write", kernel.WriteConsoleInputW, handle, records, len(events), ct.byref(written))
         if written.value != len(events):
             raise RuntimeError("short-input")
     finally:
@@ -460,8 +523,11 @@ def main(saved, model, prompt, question=None, command=()):
             )
 
         return switch(pid, locks, model, prompt, still_current, question=question)
-    except OSError:
-        return TERMINAL_IO_ERROR
+    except ConsoleError as exc:
+        # Windows process exit status carries only the stage and Win32 code.
+        return (IO_STAGES[exc.stage] << 16) | (exc.code & 0xffff)
+    except OSError as exc:
+        return (IO_STAGES["file"] << 16) | ((getattr(exc, "winerror", None) or 0) & 0xffff)
     finally:
         kernel.FreeConsole()
 
