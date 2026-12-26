@@ -1,6 +1,6 @@
 {
   "name": "magpie-pirten-turn-guard",
-  "version": "1.7.5",
+  "version": "1.7.6",
   "private": true,
   "type": "module",
   "description": "Pirten百轮守护 · Codex CLI 百次调用和 250K 上下文上限自动接续。",

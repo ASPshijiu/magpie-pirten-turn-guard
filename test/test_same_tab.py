@@ -4,6 +4,7 @@ import io
 import json
 import sys
 import unittest
+from itertools import product
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -86,6 +87,55 @@ class TerminalReplay(unittest.TestCase):
         self.picker = None
         self.assertEqual(tab.switch(42, self.locks, MODEL, "交接内容"), 0)
         self.assertEqual(self.sent, ["/new", "\r", "交接内容", "\r"])
+
+    def test_classic_layout_full_handoff(self):
+        limits = ([ERROR], ["■ 当前会话已达 100 轮上限，", "请新开会话继续"],
+                  ["■ 当前会话上下文已接近 250K 上限，", "请直接新开一个会话继续"])
+        menus = ([], ["› /new  start a new chat during a conversation", ""],
+                 ["› /new  start a new chat", ""])
+        footers = (["", MODEL], ["", "? for shortcuts"],
+                   ["", "  workbuddy Credits 100/200"], ["", "  workbuddy Credits 100% Extra credits 25%"])
+        prompt = "【Pirten 自动接续】请用 UTF-8 读取交接文件，保留修改，继续任务"
+
+        def redraw(expected=None):
+            x, rows, footer = self.frame
+            if self.frame == IDLE:
+                rows = [*limit, "", EMPTY]
+            if rows[-1] == EMPTY:
+                footer = idle_footer
+            elif self.sent == ["/new"]:
+                rows = [*limit, *menu, "› /new"]
+                footer = []
+            elif self.sent and self.sent[-1] == prompt:
+                rows = ["› " + prompt[:12], "  " + prompt[12:]]
+                footer = []
+            return tab.composer_frame(x, rows, footer, visible, expected)
+
+        for limit, menu, idle_footer, visible, picker in product(
+                limits, menus, footers, (False, True), (None, PICKER)):
+            with self.subTest(limit=limit, menu=menu, footer=idle_footer, visible=visible, picker=bool(picker)):
+                self.sent.clear()
+                self.frame = IDLE
+                self.picker = picker
+                self.locks.glob.return_value = []
+                with patch.object(tab, "screen", side_effect=redraw):
+                    self.assertEqual(tab.wait_for_composer(42, MODEL, self.rollout, 7), 0)
+                    self.assertEqual(tab.switch(42, self.locks, MODEL, prompt), 0)
+                self.assertEqual(self.sent, ["/new", "\r"] + (["\r"] if picker else []) + [prompt, "\r"])
+
+    def test_classic_layout_protects_user_input_and_other_commands(self):
+        for text, menu, x in [("/new draft", "/new", 6), ("/new", "/newer", 6),
+                              ("/new", "/resume", 6), ("/new", "/new", 3)]:
+            rows = ["› " + menu + "  start a new chat", "", "› " + text]
+            frame = tab.composer_frame(x, rows, [], False, "/new")
+            self.assertFalse(tab.composer_matches(frame, MODEL, "/new"))
+        for prompt in ("› draft", "› /new", "› Ask Codex to do anything!"):
+            frame = tab.composer_frame(2, [ERROR, prompt], ["workbuddy Credits 100/200"], False)
+            self.assertFalse(tab.composer_matches(frame, MODEL, check_error=True))
+        for footer in (["workbuddy Credits"], ["workbuddy Credits 100/200", "→ other/model"]):
+            frame = tab.composer_frame(2, [ERROR, EMPTY], footer, False)
+            self.assertFalse(tab.composer_matches(frame, MODEL, check_error=True))
+        self.assertEqual(self.sent, [])
 
     def test_sidebar_through_new_picker_and_handoff(self):
         self.picker = PICKER

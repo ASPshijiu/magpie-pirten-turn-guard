@@ -246,8 +246,18 @@ def new_command_status(x, rows, require_menu=False):
         return NOT_FOCUSED
     previous = next((line.strip() for line in reversed(rows[-4:-1]) if line.strip()), "")
     if re.match(r"^›\s*/", previous):
-        return 0 if re.fullmatch(r"›\s+/new\s+start a new chat during a conversation", previous, re.I) else NOT_EMPTY
+        # The help text varies across CLI versions and terminal widths. Match
+        # the selected command token, with an independent exact echo above.
+        return 0 if re.match(r"^›\s*/new(?=\s|$)", previous) else NOT_EMPTY
     return NOT_FOCUSED if require_menu else 0
+
+
+def classic_footer(line):
+    # The classic quota extension can replace the entire shortcuts row.
+    if "? for shortcuts" in line or re.match(r"^\s*(?:→\s*)?[\w.-]+/[\w.-]+", line):
+        return True
+    return re.match(r"^\s*(?:→\s*)?workbuddy(?:-ai)?\s+(?:.*?\s+)?credits\s+"
+                    r"\d+(?:\.\d+)?(?:%|/\d+)(?:\s|$)", line, re.I) is not None
 
 
 def composer_frame(x, rows, footer, visible, expected=None):
@@ -274,8 +284,7 @@ def composer_frame(x, rows, footer, visible, expected=None):
             return unfocused
     else:
         # With no sidebar, require Codex's own footer or its /new completion.
-        if not any("? for shortcuts" in line or re.match(r"^\s*(?:→\s*)?[\w.-]+/[\w.-]+", line)
-                   for line in status):
+        if not any(classic_footer(line) for line in status):
             if pane[-1].strip() != "› /new" or pane_x != pane[-1].index("›") + 6:
                 return unfocused
     # Only restore the reported position. composer_status still verifies the
