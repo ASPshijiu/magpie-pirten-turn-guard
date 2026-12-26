@@ -98,6 +98,11 @@ export function helperResult(code, diagnostic) {
 // Only fixed labels leave the helper. Never log terminal rows or drafts.
 const switchFailures = new Map([
   [10, 'terminal-unavailable'],
+  [13, 'new-command-not-recognized'],
+  [14, 'new-command-changed'],
+  [15, 'new-thread-not-found'],
+  [16, 'new-composer-not-ready'],
+  [17, 'handoff-text-unconfirmed'],
   [20, 'layout-unrecognized'],
   [21, 'model-mismatch'],
   [22, 'composer-not-empty'],

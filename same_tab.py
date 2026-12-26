@@ -17,7 +17,11 @@ rm = ct.WinDLL("rstrtmgr")
 UUID = re.compile(r"[a-f0-9]{8}-[a-f0-9]{4}-7[a-f0-9]{3}-[a-f0-9]{4}-[a-f0-9]{12}")
 UNAVAILABLE = 10
 BUSY = 11
-INCOMPLETE = 12
+NEW_ECHO_TIMEOUT = 13
+NEW_ECHO_CHANGED = 14
+NEW_THREAD_TIMEOUT = 15
+NEW_COMPOSER_TIMEOUT = 16
+HANDOFF_UNCONFIRMED = 17
 # Non-sensitive helper exit codes. Keep in sync with launch.mjs.
 LAYOUT = 20
 WRONG_MODEL = 21
@@ -173,7 +177,7 @@ def read_rows(handle, left, top, width, bottom):
     return rows
 
 
-def screen():
+def screen(expected=None):
     # On this console host a read-only handle allows geometry queries but
     # GetConsoleCursorInfo fails with ERROR_ACCESS_DENIED. Keep the focus check.
     handle = w.HANDLE(checked("output", kernel.CreateFileW, "CONOUT$", CONSOLE_ACCESS, 3, None, 3, 0, None))
@@ -198,7 +202,7 @@ def screen():
                 or info.cursor.y != after.cursor.y):
             return -1, [], []
         split = info.cursor.y - top + 1 if top <= info.cursor.y <= bottom else 0
-        return composer_frame(info.cursor.x - left, rows[:split], rows[split:], cursor.visible)
+        return composer_frame(info.cursor.x - left, rows[:split], rows[split:], cursor.visible, expected)
     finally:
         kernel.CloseHandle(handle)
 
@@ -233,7 +237,20 @@ def conversation(frame):
     return x - col - 1, pane[:split], pane[split:]
 
 
-def composer_frame(x, rows, footer, visible):
+def new_command_status(x, rows, require_menu=False):
+    # Codex draws the highlighted suggestion ABOVE a separate /new input.
+    # A suggestion on its own is never a command we can confirm.
+    if not rows or rows[-1].strip() != "› /new":
+        return NOT_EMPTY
+    if x != rows[-1].index("›") + 6:
+        return NOT_FOCUSED
+    previous = next((line.strip() for line in reversed(rows[-4:-1]) if line.strip()), "")
+    if re.match(r"^›\s*/", previous):
+        return 0 if re.fullmatch(r"›\s+/new\s+start a new chat during a conversation", previous, re.I) else NOT_EMPTY
+    return NOT_FOCUSED if require_menu else 0
+
+
+def composer_frame(x, rows, footer, visible, expected=None):
     """Codex may draw a caret while Windows reports its hardware cursor hidden."""
     frame = x, rows, footer
     if visible:
@@ -242,6 +259,13 @@ def composer_frame(x, rows, footer, visible):
     unfocused = -1, rows, footer
     if not pane or pane_x < 0:
         return unfocused
+    # Only after this helper typed something. The slash menu and a filled
+    # composer hide the idle sidebar shortcut. Keep the strict idle checks
+    # before typing; never use this path to accept an existing draft.
+    if expected == "/new" and new_command_status(pane_x, pane, require_menu=True) == 0:
+        return frame
+    if expected and expected != "/new" and matches_echo(pane, expected):
+        return frame
     divider = x - pane_x - 1
     if divider >= 0:
         # Do not accept a stale caret when the user navigates the sidebar.
@@ -257,6 +281,14 @@ def composer_frame(x, rows, footer, visible):
     # Only restore the reported position. composer_status still verifies the
     # exact prompt and column, model, error text or full command before input.
     return frame
+
+
+def matches_echo(rows, expected):
+    start = next((i for i in reversed(range(len(rows))) if rows[i].lstrip().startswith("› ")), None)
+    if start is None:
+        return False
+    rendered = rows[start].lstrip()[2:] + "".join(rows[start + 1:])
+    return "".join(rendered.split()) == "".join(expected.split())
 
 
 def composer_status(frame, model, expected=None, check_error=False):
@@ -293,11 +325,9 @@ def composer_status(frame, model, expected=None, check_error=False):
             )):
                 return NO_LIMIT
         return 0
-    start = next((i for i in reversed(range(len(rows))) if rows[i].lstrip().startswith("› ")), None)
-    if start is None:
-        return LAYOUT
-    rendered = rows[start].lstrip()[2:] + "".join(rows[start + 1:])
-    return 0 if "".join(rendered.split()) == "".join(expected.split()) else NOT_EMPTY
+    if expected == "/new":
+        return new_command_status(x, rows)
+    return 0 if matches_echo(rows, expected) else NOT_EMPTY
 
 
 def composer_matches(frame, model, expected=None, check_error=False):
@@ -305,7 +335,7 @@ def composer_matches(frame, model, expected=None, check_error=False):
 
 
 def composer(pid, model, expected=None):
-    return attached(pid) and composer_matches(screen(), model, expected)
+    return attached(pid) and composer_matches(screen(expected), model, expected)
 
 
 def current_worktree_selected(frame):
@@ -465,9 +495,10 @@ def switch(pid, locks, model, prompt, still_current=lambda: True, *, question=No
     if status:
         return status
     send(pid, "/new")
-    if (not wait_for(lambda: composer(pid, model, "/new"), 5)
-            or not still_current() or not composer(pid, model, "/new")):
-        return INCOMPLETE
+    if not wait_for(lambda: composer(pid, model, "/new"), 5):
+        return NEW_ECHO_TIMEOUT
+    if not still_current() or not composer(pid, model, "/new"):
+        return NEW_ECHO_CHANGED
     send(pid, "\r")
     confirmed = False
 
@@ -487,10 +518,12 @@ def switch(pid, locks, model, prompt, still_current=lambda: True, *, question=No
         return None
 
     new_lock = wait_for(new_thread, 20)
-    if not new_lock or not wait_for(lambda: composer(pid, model), 10):
-        return INCOMPLETE
+    if not new_lock:
+        return NEW_THREAD_TIMEOUT
+    if not wait_for(lambda: composer(pid, model), 10):
+        return NEW_COMPOSER_TIMEOUT
     if not submit(pid, new_lock, model, question or prompt):
-        return INCOMPLETE
+        return HANDOFF_UNCONFIRMED
     if not question:
         return 0
     return queued_handoff(pid, new_lock, model, question, prompt)

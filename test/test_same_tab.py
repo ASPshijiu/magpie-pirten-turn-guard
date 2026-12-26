@@ -12,6 +12,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import same_tab as tab
 
 
+# Exercise the real reader only with a fake kernel and fake rows; setUp
+# replaces tab.screen itself for the higher level keyboard replays.
+read_screen = tab.screen
 MODEL = "pirten/example"
 QUESTION = "查询当前git分支"
 ERROR = "■ pirten: 本会话累计调用已达 100 次上限，请新开会话继续（前面已合格记录不受影响）"
@@ -53,7 +56,7 @@ class TerminalReplay(unittest.TestCase):
         patches = patch.multiple(
             tab, time=SimpleNamespace(monotonic=lambda: self.time, sleep=self.advance),
             attached=lambda pid: pid == 42, codex_owner=lambda file: 42,
-            screen=lambda: self.frame, send=self.send,
+            screen=lambda expected=None: self.frame, send=self.send,
         )
         patches.start()
         self.addCleanup(patches.stop)
@@ -90,7 +93,7 @@ class TerminalReplay(unittest.TestCase):
                           '请新开会话继续（前面已完成对话不受影响）"}', "", EMPTY],
                       ["", "  → " + MODEL + "  Plan", "  ? for shortcuts"])
 
-        def redraw():
+        def redraw(expected=None):
             x, rows, footer = self.frame
             if rows == PICKER[:1]:
                 x = -1  # picker has no text cursor
@@ -108,6 +111,51 @@ class TerminalReplay(unittest.TestCase):
         frame = with_sidebar((6, ["› 请读取交接", "文件继续"], ["", MODEL]))
         self.assertTrue(tab.composer_matches(frame, MODEL, "请读取交接文件继续"))
         self.assertFalse(tab.composer_matches(frame, MODEL, "请读取交接文件"))
+
+    def test_hidden_cursor_full_handoff_when_slash_menu_replaces_shortcut(self):
+        limit = "■ pirten: 当前会话上下文已接近 250K 上限，请直接新开一个会话继续"
+        menu = "› /new  start a new chat during a conversation"
+        meter = "→ workbuddy-ai/kimi-k3.2-flash workbuddy-ai Credits 0% Extra credits 39% Total credits 34%"
+        prompt = "【Pirten 自动接续】请用 UTF-8 读取交接文件，并继续原任务"
+
+        def redraw(expected=None):
+            x, rows, footer = self.frame
+            idle = rows[-1] == EMPTY
+            if self.frame == IDLE:
+                rows = [limit, "", EMPTY]
+            if self.sent == ["/new"]:
+                rows = [limit, menu, "", "› /new"]
+                footer = ["", meter, ""]
+            if self.sent and self.sent[-1] == prompt:
+                rows = ["› " + prompt[:15], "  " + prompt[15:]]
+                footer = ["", MODEL, ""]
+            x, rows, footer = with_sidebar((x, rows, footer))
+            if idle:
+                footer[-1] = tab.SIDEBAR_HINT.ljust(36) + "│ ? for shortcuts"
+            return tab.composer_frame(x, rows, footer, False, expected)
+
+        for self.picker in (None, PICKER):
+            self.sent.clear()
+            self.frame = IDLE
+            self.locks.glob.return_value = []
+            with patch.object(tab, "screen", side_effect=redraw):
+                self.assertEqual(tab.wait_for_composer(42, MODEL, self.rollout, 7), 0)
+                self.assertEqual(tab.switch(42, self.locks, MODEL, prompt), 0)
+            self.assertEqual(self.sent, ["/new", "\r"] + (["\r"] if self.picker else []) + [prompt, "\r"])
+
+    def test_new_confirmation_rejects_draft_menu_change_and_cursor_movement(self):
+        menu = "› /new  start a new chat during a conversation"
+        for selection, text, x in [(menu, "/new draft", 6), (menu, "/new", 3),
+                                    ("› /resume  resume", "/new", 6), (menu, "/newer", 8)]:
+            def redraw(expected=None):
+                if not self.sent:
+                    return IDLE
+                frame = with_sidebar((x, [selection, "", "› " + text], ["", MODEL, ""]))
+                return tab.composer_frame(*frame, False, expected)
+            self.sent.clear()
+            with patch.object(tab, "screen", side_effect=redraw):
+                self.assertEqual(tab.switch(42, self.locks, MODEL, "交接内容"), tab.NEW_ECHO_TIMEOUT)
+            self.assertEqual(self.sent, ["/new"])
 
     def test_sidebar_titles_cannot_supply_the_error_or_picker(self):
         frame = with_sidebar((2, ["", "", EMPTY], ["", MODEL]), 72, ERROR)
@@ -189,7 +237,7 @@ class TerminalReplay(unittest.TestCase):
         self.assertEqual(tab.switch(42, self.locks, MODEL, "交接内容", lambda: False), tab.BUSY)
         self.assertEqual(self.sent, [])
         current = Mock(side_effect=[True, False])
-        self.assertEqual(tab.switch(42, self.locks, MODEL, "交接内容", current), tab.INCOMPLETE)
+        self.assertEqual(tab.switch(42, self.locks, MODEL, "交接内容", current), tab.NEW_ECHO_CHANGED)
         self.assertEqual(self.sent, ["/new"])
 
     def test_alternate_limit_message(self):
@@ -248,7 +296,7 @@ class TerminalReplay(unittest.TestCase):
 
         fake.GetConsoleCursorInfo.side_effect = cursor
         with patch.object(tab, "kernel", fake), patch.object(tab, "read_rows", return_value=[EMPTY]):
-            frame = tab.screen()
+            frame = read_screen()
         self.assertEqual(tab.composer_status(frame, MODEL), tab.NOT_FOCUSED)
         fake.GetConsoleCursorInfo.assert_called_once()
         fake.CloseHandle.assert_called_once()
@@ -265,12 +313,12 @@ class TerminalReplay(unittest.TestCase):
         changed[2] = "  1. Use current Git worktree"
         changed[3] = "› 2. Create new Git worktree"
         self.picker = PICKER
-        def redraw():
+        def redraw(expected=None):
             if len(self.sent) == 2 and self.time > 0:
                 return (0, changed, [])
             return self.frame
         with patch.object(tab, "screen", side_effect=redraw):
-            self.assertEqual(tab.switch(42, self.locks, MODEL, "交接内容"), tab.INCOMPLETE)
+            self.assertEqual(tab.switch(42, self.locks, MODEL, "交接内容"), tab.NEW_THREAD_TIMEOUT)
         self.assertEqual(self.sent, ["/new", "\r"])
 
     def test_unknown_picker_and_different_selection_are_left_alone(self):
@@ -280,7 +328,7 @@ class TerminalReplay(unittest.TestCase):
             self.picker = PICKER.copy()
             self.picker[index] = replacement
             self.sent.clear()
-            self.assertEqual(tab.switch(42, self.locks, MODEL, "交接内容"), tab.INCOMPLETE)
+            self.assertEqual(tab.switch(42, self.locks, MODEL, "交接内容"), tab.NEW_THREAD_TIMEOUT)
             self.assertEqual(self.sent, ["/new", "\r"])
 
     def test_draft_new_activity_or_other_model_cancels(self):
@@ -291,14 +339,14 @@ class TerminalReplay(unittest.TestCase):
         self.assertEqual(self.sent, [])
 
     def test_no_repeat_enter_while_picker_still_visible(self):
-        def redraw():
+        def redraw(expected=None):
             if not self.sent:
                 return IDLE
             return (6, ["› /new"], []) if len(self.sent) == 1 else (0, PICKER, [])
 
         with patch.object(tab, "send", side_effect=lambda pid, text: self.sent.append(text)), \
                 patch.object(tab, "screen", side_effect=redraw):
-            self.assertEqual(tab.switch(42, self.locks, MODEL, "交接内容"), tab.INCOMPLETE)
+            self.assertEqual(tab.switch(42, self.locks, MODEL, "交接内容"), tab.NEW_THREAD_TIMEOUT)
         self.assertEqual(self.sent, ["/new", "\r", "\r"])
 
 
