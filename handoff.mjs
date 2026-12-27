@@ -74,10 +74,7 @@ function clip(text, max) {
 
 // A complete copy in the receiving session's existing tool result can be used
 // for the next handoff. Keep only its digest in the duplicate-launch guard.
-function recordedBrief(item, source) {
-  if (!['custom_tool_call_output', 'function_call_output'].includes(item.type)) return
-  const text = Array.isArray(item.output) ? messageText({content: item.output}) : item.output
-  if (typeof text !== 'string') return
+function briefBody(text, source) {
   const output = text.replaceAll('\r\n', '\n')
   const start = output.indexOf('{\n  "source": "' + source + '"')
   if (start < 0) return
@@ -93,6 +90,30 @@ function recordedBrief(item, source) {
   }
 }
 
+// exec can return the entire result object as one text part, with the file
+// inside its escaped output field. Keep the original bytes for the receipt.
+function collectBriefs(item, source, copies) {
+  if (!['custom_tool_call_output', 'function_call_output'].includes(item.type)) return
+  const parts = Array.isArray(item.output) ? item.output : [{type: 'text', text: item.output}]
+  const lines = []
+  for (const part of parts) {
+    if (!['input_text', 'output_text', 'text'].includes(part?.type)) continue
+    let text = part.text
+    if (typeof text !== 'string') continue
+    if (text.trimStart().startsWith('{') && text.includes('"output"')) {
+      try {
+        const result = JSON.parse(text)
+        if (typeof result.output === 'string') text = result.output
+      } catch { /* A normal tool result can also have text after the JSON. */ }
+    }
+    lines.push(text)
+  }
+  const text = lines.join('\n')
+  if (!text.includes(source)) return
+  const body = briefBody(text, source)
+  if (body) copies.add(body)
+}
+
 function digest(text) {
   return createHash('sha256').update(text).digest('hex')
 }
@@ -104,10 +125,11 @@ async function previousBrief(home, id, cwd, reader, recorded) {
   try {
     body = await readFile(path.join(folder, 'brief.json'), 'utf8')
   } catch (error) {
-    if (error.code !== 'ENOENT' || !recorded) throw error
+    if (error.code !== 'ENOENT' || !recorded.size) throw error
     const receipt = JSON.parse(await readFile(path.join(folder, 'launch.lock'), 'utf8'))
-    if (receipt.reader !== reader || receipt.digest !== digest(recorded)) return
-    body = recorded
+    if (receipt.reader !== reader) return
+    body = [...recorded].find(copy => digest(copy) === receipt.digest)
+    if (!body) return
   }
   const prior = JSON.parse(body)
   if (prior.source === id && prior.cwd === cwd) return prior
@@ -118,7 +140,8 @@ async function previousBrief(home, id, cwd, reader, recorded) {
 export async function cleanupReadBrief(home, reader) {
   const file = await findRollout(home, reader)
   if (!file) return 'waiting'
-  let meta, parent, recorded
+  let meta, parent
+  const recorded = new Set()
   let first = true
   const lines = createInterface({ input: createReadStream(file), crlfDelay: Infinity })
   for await (const raw of lines) {
@@ -130,17 +153,20 @@ export async function cleanupReadBrief(home, reader) {
       meta = p
       if (!isCli(meta, reader)) return 'unrelated'
     }
-    if (recorded && record.type === 'token_usage_record') {
+    if (recorded.size && record.type === 'token_usage_record') {
       const folder = path.join(home, 'pirten-handoff', parent)
       const saved = path.join(folder, 'brief.json')
       const lock = path.join(folder, 'launch.lock')
-      const brief = JSON.parse(recorded)
-      if (brief.source !== parent || brief.cwd !== meta.cwd) return 'unrelated'
       try {
         if (!(await lstat(path.dirname(folder))).isDirectory() || !(await lstat(folder)).isDirectory() ||
             !(await lstat(lock)).isFile() || !(await lstat(saved)).isFile()) return 'unrelated'
-        if ((await readFile(saved, 'utf8')).trim() !== recorded) return 'waiting'
-        await writeFile(lock, JSON.stringify({reader, digest: digest(recorded)}))
+        const body = (await readFile(saved, 'utf8')).trim()
+        if (!recorded.has(body)) {
+          recorded.clear()
+          continue
+        }
+        if (JSON.parse(body).cwd !== meta.cwd) return 'unrelated'
+        await writeFile(lock, JSON.stringify({reader, digest: digest(body)}))
         await unlink(saved)
       } catch (error) {
         if (error.code === 'ENOENT') return 'absent'
@@ -159,7 +185,7 @@ export async function cleanupReadBrief(home, reader) {
       parent = text.match(handoffTag)?.[1]
       if (!meta || !sessionId.test(parent) || parent === reader) return 'unrelated'
     }
-    if (parent && !recorded) recorded = recordedBrief(p, parent)
+    if (parent) collectBriefs(p, parent, recorded)
   }
   return 'waiting'
 }
@@ -168,8 +194,10 @@ export async function cleanupReadBrief(home, reader) {
 export async function readHandoff(home, file, request) {
   const version = await stat(file)
   const lines = createInterface({ input: createReadStream(file), crlfDelay: Infinity })
-  let meta, turn, started, end, parent, recorded, line = 0
-  const user = [], progress = [], files = new Set()
+  let meta, turn, started, end, parent, line = 0
+  const recorded = new Set()
+  const user = [], progress = [], proposed = new Set()
+  let changedFiles
   let lastTool, lastCommand
   for await (const raw of lines) {
     line++
@@ -189,11 +217,23 @@ export async function readHandoff(home, file, request) {
       if (p.type === 'item_completed' && p.item?.type === 'CommandExecution' &&
           p.turn_id === started && Number.isInteger(p.item.exit_code)) {
         lastCommand = { exitCode: p.item.exit_code, at: record.timestamp }
+        // An outstanding command can exit after task_complete. Only the
+        // very same turn may append this bookkeeping without cancelling.
+        if (end && end.payload.turn_id === p.turn_id) continue
+      }
+      if (p.type === 'item_completed' && p.item?.type === 'FileChange') {
+        changedFiles ??= new Set()
+        if (p.item.status === 'completed') {
+          for (const [name, change] of Object.entries(p.item.changes || {})) {
+            changedFiles.add(name)
+            if (typeof change?.move_path === 'string' && change.move_path) changedFiles.add(change.move_path)
+          }
+        }
       }
     }
     end = record.type === 'event_msg' && p.type === 'task_complete' ? record : undefined
     if (record.type !== 'response_item') continue
-    if (parent && !recorded) recorded = recordedBrief(p, parent)
+    if (parent) collectBriefs(p, parent, recorded)
     if (p.type === 'message' && p.role === 'user') {
       const text = userText(p)
       const match = text.match(handoffTag)
@@ -204,7 +244,8 @@ export async function readHandoff(home, file, request) {
         if (prefixed) {
           user.length = 0
           progress.length = 0
-          files.clear()
+          proposed.clear()
+          changedFiles = undefined
           lastTool = undefined
           lastCommand = undefined
         }
@@ -219,10 +260,10 @@ export async function readHandoff(home, file, request) {
     }
     if (['custom_tool_call', 'function_call'].includes(p.type)) {
       lastTool = { name: p.name, line, resultLine: null, id: p.call_id }
-      // These are paths mentioned in edits, not a claim that a patch succeeded.
+      // Older logs may have patch text but no structured FileChange events.
       const input = typeof p.input === 'string' ? p.input : ''
       for (const match of input.matchAll(/^\*\*\* (?:Add|Delete|Update) File: (.{1,320})$/gm)) {
-        files.add(match[1])
+        proposed.add(match[1])
       }
     }
     if (lastTool && p.call_id === lastTool.id && p.type.endsWith('_output')) lastTool.resultLine = line
@@ -235,6 +276,7 @@ export async function readHandoff(home, file, request) {
       Math.abs(Date.parse(end.timestamp) - request.ended) > 10 * seconds) return
 
   const cwd = turn.cwd || meta.cwd
+  const files = changedFiles ?? proposed
   const prior = parent && await previousBrief(home, parent, cwd, meta.id, recorded)
   if (parent && !prior) return
   if (prior) {

@@ -150,6 +150,9 @@ export async function launchPending(turn, brief, saved, options, launch = launch
   for (;;) {
     if (!await options.current()) return 'session-changed'
     const status = await launch(turn, brief, saved, options)
+    // The helper reports session-changed only before sending any keys.
+    // A late command exit can change the file during its console wait.
+    if (status === 'session-changed' && now() < deadline && await options.refresh?.()) continue
     if (!retryable.has(status) && !/^terminal-io-before-/.test(status)) return status
     if (now() + delay >= deadline) return status
     await pause(delay)
@@ -163,7 +166,8 @@ export async function transfer(home, request, launch = launchPending) {
   if (!file) return 'missing'
   const result = await readHandoff(home, file, request)
   if (!result) return 'skipped'
-  const { turn, brief, version } = result
+  const { turn, brief } = result
+  let { version } = result
   if (!(await stat(brief.cwd)).isDirectory()) return 'missing-directory'
   const folder = path.join(home, 'pirten-handoff', brief.source)
   await mkdir(folder, { recursive: true, mode: 0o700 })
@@ -183,10 +187,26 @@ export async function transfer(home, request, launch = launchPending) {
   }
   try {
     brief.gitBranch = await currentBranch(brief.cwd)
-    brief.sourceBytes = version.size
-    await writeFile(saved, JSON.stringify(brief, null, 2), { mode: 0o600 })
+    async function saveBrief() {
+      brief.sourceBytes = version.size
+      await writeFile(saved, JSON.stringify(brief, null, 2), { mode: 0o600 })
+    }
+    await saveBrief()
+    async function refresh() {
+      if (request.active && !request.active()) return false
+      const latest = await readHandoff(home, file, request)
+      if (!latest || latest.version.size <= version.size || latest.turn.turn_id !== turn.turn_id ||
+          latest.brief.stoppedAt !== brief.stoppedAt || await readFile(lock, 'utf8') !== owner) return false
+      version = latest.version
+      brief.lastCommand = latest.brief.lastCommand
+      await saveBrief()
+      const info = await stat(file)
+      return info.size === version.size && info.mtimeMs === version.mtimeMs &&
+        (!request.active || request.active())
+    }
     async function current() {
       const info = await stat(file)
+      if (info.size > version.size) return refresh()
       return info.size === version.size && info.mtimeMs === version.mtimeMs &&
         (!request.active || request.active())
     }
@@ -204,7 +224,7 @@ export async function transfer(home, request, launch = launchPending) {
       return 'continued'
     }
     const status = await launch(turn, brief, saved, { tabMode: request.tabMode, askBranch: request.askBranch === true,
-      current, backgroundCurrent })
+      current, refresh, backgroundCurrent })
     const helperFailure = typeof status === 'string' && /^(?:terminal-io-|helper-)/.test(status)
     if (status === 'busy' || helperFailure || [...switchFailures.values()].includes(status)) {
       await release()

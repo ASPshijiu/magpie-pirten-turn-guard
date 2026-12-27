@@ -401,25 +401,12 @@ def shared_process(pid, locks, sid):
                for p in locks.glob("*.lock"))
 
 
-def shows_source(frame, brief):
-    # A matching model and the standard limit text alone cannot distinguish
-    # two failed sessions. Compare only recent text from this exact thread.
-    _, rows, _ = conversation(frame)
-    history = "".join("".join(rows[:-1]).split())
-    for item in reversed(brief.get("progress", [])):
-        if item.get("source") == brief["source"]:
-            text = "".join(item.get("text", "").split())
-            if len(text) >= 24:
-                return text[:64] in history
-    return False
-
-
-def target_status(frame, model, brief, shared, timed_out):
+def target_status(frame, model, shared, timed_out):
     status = composer_status(frame, model, check_error=True)
     if status == 0:
-        if shared and not shows_source(frame, brief):
-            return BACKGROUND
-        return 0
+        # The visible thread can change between /new and the first message.
+        # A matching progress line does not bind console input to a thread.
+        return BACKGROUND if shared else 0
     if not timed_out or status not in (NO_LIMIT, WRONG_MODEL):
         return status
     # Do not type into the visible conversation. Only an empty, idle pane
@@ -441,12 +428,12 @@ def prepare_handoff(pid, locks, model, rollout, version, brief, current):
     shared = shared_process(pid, locks, brief["source"])
     if not current():
         return CHANGED
-    status = target_status(screen(), model, brief, shared, reason != 0)
+    status = target_status(screen(), model, shared, reason != 0)
     if status == BACKGROUND:
         time.sleep(0.2)
         if not current():
             return CHANGED
-        if target_status(screen(), model, brief, shared, reason != 0) != BACKGROUND:
+        if target_status(screen(), model, shared, reason != 0) != BACKGROUND:
             return LAYOUT
     return status
 
@@ -480,15 +467,19 @@ def wait_for(check, seconds):
     return None
 
 
-def submit(pid, lock, model, text, current=lambda: True):
-    if codex_owner(lock) != pid or not composer(pid, model) or not current():
+def submit(pid, locks, lock, model, text, current=lambda: True):
+    def ready(expected=None):
+        return (codex_owner(lock) == pid and not shared_process(pid, locks, lock.stem)
+                and current() and composer(pid, model, expected))
+
+    if not ready():
         return False
     send(pid, text)
     if not wait_for(lambda: composer(pid, model, text), 6):
         return False
     # Let Codex finish detecting a paste before sending Enter.
     time.sleep(0.25)
-    if codex_owner(lock) != pid or not composer(pid, model, text) or not current():
+    if not ready(text):
         return False
     send(pid, "\r")
     return True
@@ -556,7 +547,7 @@ def queued_handoff(pid, lock, model, question, prompt):
                 def current():
                     return branch_state(file, sid, model, question) == "ready"
 
-                return 0 if submit(pid, lock, model, prompt, current) else BUSY
+                return 0 if submit(pid, lock.parent, lock, model, prompt, current) else BUSY
         time.sleep(0.2)
     return BUSY
 
@@ -564,18 +555,20 @@ def queued_handoff(pid, lock, model, question, prompt):
 def switch(pid, locks, model, prompt, still_current=lambda: True, *, question=None, brief=None):
     before = set(locks.glob("*.lock"))
     if not still_current():
-        return BUSY
+        return CHANGED
     # Resolving the writer can take time. The user may have focused the
     # sidebar or started a draft since the last stable frame.
     shared = brief is not None and shared_process(pid, locks, brief["source"])
-    if shared and not still_current():
+    if brief is not None and not still_current():
         return CHANGED
-    status = target_status(screen(), model, brief, shared, False)
+    status = target_status(screen(), model, shared, False)
     if status:
         return status
     send(pid, "/new")
     if not wait_for(lambda: composer(pid, model, "/new"), 5):
         return NEW_ECHO_TIMEOUT
+    if brief is not None and shared_process(pid, locks, brief["source"]):
+        return NEW_ECHO_CHANGED
     if not still_current() or not composer(pid, model, "/new"):
         return NEW_ECHO_CHANGED
     send(pid, "\r")
@@ -591,6 +584,8 @@ def switch(pid, locks, model, prompt, still_current=lambda: True, *, question=No
             return owned[0] if len(owned) == 1 else None
         if not confirmed and current_worktree_selected(screen()):
             time.sleep(0.15)
+            if brief is not None and shared_process(pid, locks, brief["source"]):
+                return None
             if attached(pid) and current_worktree_selected(screen()):
                 send(pid, "\r")
                 confirmed = True
@@ -599,9 +594,11 @@ def switch(pid, locks, model, prompt, still_current=lambda: True, *, question=No
     new_lock = wait_for(new_thread, 20)
     if not new_lock:
         return NEW_THREAD_TIMEOUT
-    if not wait_for(lambda: composer(pid, model), 10):
+    # The original writer can take a moment to close after /new. Wait for
+    # the replacement to be the only writer before entering either message.
+    if not wait_for(lambda: composer(pid, model) and not shared_process(pid, locks, new_lock.stem), 10):
         return NEW_COMPOSER_TIMEOUT
-    if not submit(pid, new_lock, model, question or prompt):
+    if not submit(pid, locks, new_lock, model, question or prompt):
         return HANDOFF_UNCONFIRMED
     if not question:
         return 0

@@ -331,7 +331,7 @@ class TerminalReplay(unittest.TestCase):
             self.assertEqual(tab.branch_state(file, self.new.stem, MODEL, QUESTION), expected)
 
     def test_user_input_takes_priority_during_handoff(self):
-        self.assertEqual(tab.switch(42, self.locks, MODEL, "交接内容", lambda: False), tab.BUSY)
+        self.assertEqual(tab.switch(42, self.locks, MODEL, "交接内容", lambda: False), tab.CHANGED)
         self.assertEqual(self.sent, [])
         current = Mock(side_effect=[True, False])
         self.assertEqual(tab.switch(42, self.locks, MODEL, "交接内容", current), tab.NEW_ECHO_CHANGED)
@@ -460,16 +460,55 @@ class TerminalReplay(unittest.TestCase):
             self.assertIn(self.prepare(), (tab.NOT_EMPTY, tab.NOT_FOCUSED, tab.LAYOUT))
         self.assertEqual(self.sent, [])
 
-    def test_two_matching_errors_require_evidence_from_this_thread(self):
+    def test_shared_process_uses_isolated_tab_even_when_progress_matches(self):
         self.locks.glob.return_value = [self.new]
         progress = "Last update for the current handoff about the completed work."
         brief = {"source": "old", "progress": [{"text": progress, "source": "old"}]}
         self.assertEqual(self.prepare(brief=brief), tab.BACKGROUND)
         self.frame = (2, [progress[:32], progress[32:], ERROR, EMPTY], [MODEL])
-        self.assertEqual(self.prepare(brief=brief), 0)
-        brief["progress"][0]["source"] = "parent"
         self.assertEqual(self.prepare(brief=brief), tab.BACKGROUND)
+        self.assertEqual(tab.switch(42, self.locks, MODEL, "交接内容", brief=brief), tab.BACKGROUND)
         self.assertEqual(self.sent, [])
+
+    def test_another_thread_in_same_process_after_new_never_receives_text(self):
+        self.picker = None
+        other = Path("01234567-89ab-7000-8000-000000000004.lock")
+        self.locks.glob.return_value = [other]
+
+        def change_thread(pid, text):
+            self.send(pid, text)
+            if self.sent == ["/new", "\r"]:
+                self.locks.glob.return_value = [other, self.new]
+                self.frame = with_sidebar((2, ["other project", EMPTY], [MODEL]))
+
+        with patch.object(tab, "send", side_effect=change_thread):
+            result = tab.switch(42, self.locks, MODEL, "交接内容")
+        self.assertNotEqual(result, 0)
+        self.assertEqual(self.sent, ["/new", "\r"])
+
+    def test_second_writer_appears_after_paste_cancels_enter(self):
+        self.picker = None
+        other = Path("01234567-89ab-7000-8000-000000000004.lock")
+
+        def change_thread(pid, text):
+            self.send(pid, text)
+            if text == QUESTION:
+                self.locks.glob.return_value = [self.new, other]
+
+        with patch.object(tab, "send", side_effect=change_thread):
+            result = tab.switch(42, self.locks, MODEL, "交接内容", question=QUESTION)
+        self.assertEqual(result, tab.HANDOFF_UNCONFIRMED)
+        self.assertEqual(self.sent, ["/new", "\r", QUESTION])
+
+    def test_branch_queue_rechecks_exclusive_owner_even_with_a_ready_answer(self):
+        other = Path("01234567-89ab-7000-8000-000000000004.lock")
+        self.locks.glob.return_value = [self.new, other]
+        self.frame = (2, ["branch answer", EMPTY], [MODEL])
+        self.assertFalse(tab.submit(42, self.locks, self.new, MODEL, "交接内容", lambda: True))
+        self.assertEqual(self.sent, [])
+        with patch.object(tab, "codex_owner", side_effect=lambda path: 99 if path == other else 42):
+            self.assertTrue(tab.submit(42, self.locks, self.new, MODEL, "交接内容", lambda: True))
+        self.assertEqual(self.sent, ["交接内容", "\r"])
 
     def test_no_repeat_enter_while_picker_still_visible(self):
         def redraw(expected=None):

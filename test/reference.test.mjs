@@ -60,3 +60,25 @@ test('Handoff points to the brief and avoids a raw session log read', () => {
   assert.match(prompt, /local\/brief\.json/)
   assert.match(prompt, /不要为接续读取或输出旧会话原始日志/)
 })
+
+test('Inline authentication headers in source and wrapped tool output are redacted locally', () => {
+  const code = '    headers={"Authorization": "Bearer " + sampleVariable},'
+  const content = [code, '45: headers = { authorization: "Basic demoValue" }',
+    'const authorizationStatus = true', 'Authorization policies'].join('\r\n')
+  const wrapped = JSON.stringify({exit_code:0, output:content})
+  const body = {input:[
+    {type:'function_call_output', output:content},
+    {type:'custom_tool_call_output', output:[{type:'input_text', text:wrapped}]},
+    {type:'custom_tool_call', input:code}
+  ]}
+  const original = structuredClone(body)
+  assert.equal(onProvider(body, {...context, options:{...context.options, protectTools:false}}), undefined)
+  assert.deepEqual(body, original)
+  const result = onProvider(body, context)
+  const masked = result.input[0].output
+  assert.doesNotMatch(masked, /Bearer|Basic|sampleVariable|demoValue/)
+  assert.match(masked, /const authorizationStatus = true\r\nAuthorization policies/)
+  assert.deepEqual(JSON.parse(result.input[1].output[0].text), {exit_code:0, output:masked})
+  assert.equal(result.input[2].input, code)
+  assert.equal(onProvider(result, context), undefined)
+})

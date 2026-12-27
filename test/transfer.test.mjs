@@ -153,6 +153,67 @@ test('Ordinary failure, interruption, later activity, other model and subagent d
   }
 })
 
+const lateCommand = (turn_id = 'task', exit_code = 0) => record('event_msg', {
+  type:'item_completed', turn_id, item:{type:'CommandExecution', status:'completed', exit_code}
+})
+
+test('Only a delayed command completion from the failed turn may follow the limit', async t => {
+  const {home, file, log} = await fixture(t)
+  const before = log + ended(limit) + lateCommand()
+  for (const extra of [lateCommand('other'), started, user('继续'), record('event_msg', {type:'turn_aborted'}),
+    record('event_msg', {type:'item_completed', turn_id:'task', item:{type:'UserMessage'}})]) {
+    await writeFile(file, before + extra + lateCommand())
+    assert.equal(await transfer(home, request, () => assert.fail('new activity')), 'skipped')
+  }
+  await writeFile(file, before + lateCommand('task', 1))
+  assert.equal(await transfer(home, request, (turn, brief) => {
+    assert.equal(brief.lastCommand.exitCode, 1)
+  }), 'launched')
+})
+
+test('A command finishing during the console wait refreshes the pending brief once', async t => {
+  const {home, file} = await fixture(t)
+  let attempts = 0
+  const run = (turn, brief, saved, options) => launchPending(turn, brief, saved, options, async () => {
+    if (++attempts === 1) {
+      await appendFile(file, lateCommand('task', -1))
+      return 'session-changed'
+    }
+    assert.equal(JSON.parse(await readFile(saved, 'utf8')).lastCommand.exitCode, -1)
+    return 'same-tab'
+  }, async () => {})
+  assert.equal(await transfer(home, request, run), 'same-tab')
+  assert.equal(attempts, 2)
+})
+
+test('A new user turn during the console wait cancels even if another command finishes', async t => {
+  const {home, file} = await fixture(t)
+  let attempts = 0
+  const run = (turn, brief, saved, options) => launchPending(turn, brief, saved, options, async () => {
+    attempts++
+    await appendFile(file, started + lateCommand())
+    return 'session-changed'
+  }, async () => {})
+  assert.equal(await transfer(home, request, run), 'session-changed')
+  assert.equal(attempts, 1)
+})
+
+test('Completed file changes include escaped patches and renames, excluding failed proposals', async t => {
+  const {home, file, log} = await fixture(t)
+  const edit = (status, changes) => record('event_msg', {
+    type:'item_completed', turn_id:'task', item:{type:'FileChange', status, changes}
+  })
+  const from = path.join(home,'old.js'), to = path.join(home,'new.js')
+  const patch = record('response_item', {type:'custom_tool_call', call_id:'patch', name:'exec',
+    input:JSON.stringify('*** Begin Patch\n*** Update File: old.js\n*** End Patch')})
+  await writeFile(file, log + patch + edit('failed', {'main.ts':{type:'update'}}) +
+    edit('completed', {[from]:{type:'update', move_path:to, unified_diff:'private diff'}}) +
+    edit('completed', {[to]:{type:'update'}, 'gone.js':{type:'delete'}}) + ended(limit))
+  assert.equal(await transfer(home, request, (turn, brief) => {
+    assert.deepEqual(brief.files, [from, to, 'gone.js'])
+  }), 'launched')
+})
+
 test('Failed launch releases lock and the next handoff carries forward user requirements', async t => {
   const {home, file, log} = await fixture(t)
   await assert.rejects(transfer(home, request, () => {throw new Error('launch-failed')}), /launch-failed/)
@@ -414,4 +475,28 @@ test('An unrelated conversation or a changed brief cannot trigger cleanup', asyn
   await writeFile(saved, replacement)
   assert.equal(await cleanupReadBrief(home, reader), 'waiting')
   assert.equal(await readFile(saved, 'utf8'), replacement)
+})
+
+test('Wrapped exec output requires an exact read and a later response, then survives another handoff', async t => {
+  const {home, file, log} = await fixture(t)
+  let saved
+  await transfer(home, request, (turn, brief, path) => { saved = path })
+  const body = await readFile(saved, 'utf8')
+  const reader = id.slice(0,-1) + '4'
+  const next = file.replace(id, reader)
+  const start = log.replace(id, reader).replace(user('继续检查，不要推送'), user(promptFor(id, saved)))
+  const wrapped = value => record('response_item', {type:'custom_tool_call_output', output:[
+    {type:'input_text', text:'Script completed'},
+    {type:'input_text', text:JSON.stringify({exit_code:0, output:value.replaceAll('\n','\r\n') + '\r\n'})}
+  ]})
+  const reply = record('token_usage_record', {})
+  await writeFile(next, start + wrapped(body.slice(0,-5)) + wrapped(body.replace('继续检查','错误内容')) + reply)
+  assert.equal(await cleanupReadBrief(home, reader), 'waiting')
+  await appendFile(next, wrapped(body))
+  assert.equal(await cleanupReadBrief(home, reader), 'waiting')
+  await appendFile(next, reply + user('核对进度') + ended(limit))
+  assert.equal(await cleanupReadBrief(home, reader), 'removed')
+  assert.equal(await transfer(home, {...request, id:reader}, (turn, brief) => {
+    assert.deepEqual(brief.user.map(item => item.text), ['继续检查，不要推送', '核对进度'])
+  }), 'launched')
 })

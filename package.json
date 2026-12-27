@@ -1,6 +1,6 @@
 {
   "name": "magpie-pirten-turn-guard",
-  "version": "1.8.1",
+  "version": "1.8.2",
   "private": true,
   "type": "module",
   "description": "Pirten百轮守护 · Codex CLI 百次调用和 250K 上下文上限自动接续。",
@@ -27,8 +27,9 @@
     }
   },
   "scripts": {
-    "test": "npm run test:unit && npm run test:history",
+    "test": "npm run test:unit && npm run test:terminal && npm run test:history",
     "test:unit": "node --test test/*.test.mjs",
+    "test:terminal": "py -3 -B test/test_same_tab.py",
     "test:history": "node --test test/history-replay.local.mjs",
     "test:all": "npm test"
   }

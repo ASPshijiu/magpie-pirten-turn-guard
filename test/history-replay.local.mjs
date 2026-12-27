@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { candidate, findRollout, readHandoff } from '../handoff.mjs'
@@ -24,116 +24,117 @@ async function usageRows() {
     .split('\n').filter(Boolean).map(line => JSON.parse(line))
 }
 
-function requestFor(row) {
-  return candidate(row, Date.parse(row.t) + Number(row.ms), row.provider)
+// Classify expected outcomes from the gateway, before invoking plugin code.
+// Replaying today's EOF would hide old limits when the user later continued.
+const failures = (await usageRows()).filter(row =>
+  ['pirten', 'p2'].includes(row.provider) && row.agent === 'codex' && !row.kind &&
+  row.status === 400 && row.upstream_status === 400 && row.ep === '/v1/responses' &&
+  /^[a-f0-9]{8}-[a-f0-9]{4}-7/i.test(row.session) && (!row.native_session || row.native_session === row.session) &&
+  (!row.client_ip || ['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(row.client_ip)))
+
+async function historyFor(row) {
+  const file = await findRollout(codexHome, row.session)
+  assert.ok(file, '找不到本机会话 ' + row.session.slice(0, 8))
+  const records = (await requireLocalFile(file, 'rollout')).split('\n').filter(Boolean).map(line => JSON.parse(line))
+  return {file, records}
 }
 
-async function replayableRows(predicate, expected) {
-  const rows = []
-  for (const row of await usageRows()) {
-    if (!predicate(row)) continue
-    const request = requestFor(row)
-    if (!request) continue
-    const file = await findRollout(codexHome, request.id)
-    if (!file) continue
-    const result = await readHandoff(codexHome, file, request)
-    if (Boolean(result) === expected) rows.push({row, request, file})
-  }
-  assert.ok(rows.length, `没有找到能复现的${expected ? '有效' : '无效'}历史会话`)
-  return rows
-}
-
-async function copyRollout(source, root) {
-  const destination = path.join(root, path.relative(codexHome, source))
-  await mkdir(path.dirname(destination), {recursive: true})
-  const records = (await readFile(source, 'utf8')).split('\n').filter(Boolean).map(line => JSON.parse(line))
-  for (const record of records) {
-    if (record.type === 'session_meta' || record.type === 'turn_context') record.payload.cwd = root
-  }
-  await writeFile(destination, records.map(record => JSON.stringify(record)).join('\n') + '\n')
-  return destination
-}
-
-async function replayTransfer(sample, callback) {
-  const root = await mkdtemp(path.join(os.tmpdir(), 'pirten-history-replay-'))
-  try {
-    await copyRollout(sample.file, root)
-    return await callback(root, sample.request)
-  } finally {
-    await rm(root, {recursive: true, force: true})
-  }
-}
-
-test('replays a real 250K rejection through usage, rollout, brief and launch', async () => {
-  const [sample] = await replayableRows(row => row.provider === 'p2' && row.err?.includes('250K') &&
-    row.status === 400 && row.upstream_status === 400 && !row.kind, true)
-  let captured
-  const status = await replayTransfer(sample, (root, request) => transfer(root, request,
-    async (turn, brief, saved) => {
-      captured = {turn, brief, saved: JSON.parse(await readFile(saved, 'utf8'))}
-      return 'launched'
-    }))
-  assert.equal(status, 'launched')
-  assert.equal(captured.turn.model, sample.request.model)
-  assert.equal(captured.brief.source, sample.request.id)
-  assert.equal(captured.brief.rollout, undefined)
-  assert.equal(Object.hasOwn(captured.saved, 'rollout'), false)
-  assert.equal(Object.hasOwn(captured.saved, 'sourceLog'), false)
-})
-
-test('replays a real 100-call rejection and a real historical-reference rejection separately', async () => {
-  const [limit] = await replayableRows(row => row.provider === 'pirten' &&
-    /100\s*(?:次|轮)/.test(row.err || '') && row.status === 400 && row.upstream_status === 400 && !row.kind, true)
-  assert.equal(await replayTransfer(limit, (root, request) => transfer(root, request, () => 'launched')),
-    'launched')
-
-  const [invalid] = await replayableRows(row => row.provider === 'p2' && row.err?.includes('历史') &&
-    row.status === 400 && row.upstream_status === 400 && !row.kind, false)
-  assert.equal(await replayTransfer(invalid, (root, request) => transfer(root, request, () => {
-    assert.fail('历史引用无效不应启动交接')
-  })), 'skipped')
-})
-
-test('replays repeated real 400 rows and keeps the duplicate launch guard', async () => {
-  const rows = await usageRows()
-  const groups = new Map()
-  for (const row of rows) {
-    if (!['pirten', 'p2'].includes(row.provider) || row.status !== 400 || row.upstream_status !== 400 || row.kind) continue
-    const request = requestFor(row)
-    if (!request) continue
-    const list = groups.get(request.id) || []
-    list.push({row, request})
-    groups.set(request.id, list)
-  }
-  let sample
-  for (const list of groups.values()) {
-    if (list.length < 2) continue
-    const file = await findRollout(codexHome, list[0].request.id)
-    if (!file) continue
-    const result = await readHandoff(codexHome, file, list[0].request)
-    if (result) {
-      sample = {file, request: list[0].request}
-      break
+function snapshot(records, ended, label) {
+  let nearest = -1
+  let distance = 10001
+  for (const [index, record] of records.entries()) {
+    if (record.type !== 'event_msg' || record.payload.type !== 'task_complete' || !record.payload.error) continue
+    const delta = Math.abs(Date.parse(record.timestamp) - ended)
+    if (delta < distance) {
+      nearest = index
+      distance = delta
     }
   }
-  assert.ok(sample, '没有找到重复真实 400 的可交接会话')
-  await replayTransfer(sample, async (root, request) => {
-    let launches = 0
-    const launch = async () => { launches++; return 'launched' }
-    assert.equal(await transfer(root, request, launch), 'launched')
-    assert.equal(await transfer(root, request, launch), 'duplicate')
-    assert.equal(launches, 1)
-  })
-})
+  assert.notEqual(nearest, -1, label + ' 未找到对应的失败轮次')
+  // Include command bookkeeping which can arrive even a minute later.
+  let end = nearest + 1
+  while (records[end]?.payload?.type === 'item_completed' &&
+         records[end].payload.item?.type === 'CommandExecution' &&
+         records[end].payload.turn_id === records[nearest].payload.turn_id) end++
+  return records.slice(0, end)
+}
 
-async function localRollouts(dir) {
-  const result = []
-  for (const entry of await readdir(dir, {withFileTypes: true})) {
-    const file = path.join(dir, entry.name)
-    if (entry.isDirectory()) result.push(...await localRollouts(file))
-    else if (entry.name.startsWith('rollout-') && entry.name.endsWith('.jsonl')) result.push(file)
+function serialize(records) {
+  return records.map(record => JSON.stringify(record)).join('\n') + '\n'
+}
+
+async function replay(row, expected, checkDuplicate) {
+  const label = row.session.slice(0, 8) + ' ' + row.t
+  const ended = Date.parse(row.t) + Number(row.ms)
+  const request = candidate(row, ended, row.provider)
+  assert.ok(request, label + ' 未识别本机网关记录')
+  const history = await historyFor(row)
+  const records = snapshot(history.records, ended, label)
+  const parent = records.filter(r => r.type === 'response_item' && r.payload.role === 'user')
+    .flatMap(r => r.payload.content).map(p => p.text?.match(/^【Pirten 自动接续 ([a-f0-9-]+)】/)?.[1]).find(Boolean)
+  const root = await mkdtemp(path.join(os.tmpdir(), 'pirten-history-replay-'))
+  try {
+    const file = path.join(root, path.relative(codexHome, history.file))
+    await mkdir(path.dirname(file), {recursive:true})
+    await writeFile(file, serialize(records))
+    // Validate chains against their original read-only receipts before moving
+    // the working directory into the isolated terminal simulation.
+    const result = await readHandoff(codexHome, file, request)
+    assert.equal(Boolean(result), expected, label)
+    if (expected) {
+      assert.equal(result.brief.parent, parent, label)
+      const edits = records.filter(r => r.type === 'event_msg' && r.payload.type === 'item_completed' &&
+        r.payload.item?.type === 'FileChange' && r.payload.item.status === 'completed')
+      const paths = new Set(edits.flatMap(r => Object.keys(r.payload.item.changes)))
+      if (paths.size <= 80) {
+        for (const name of paths) assert.ok(result.brief.files.includes(name), label + ' 摘要遗漏成功修改的文件')
+      }
+    }
+    // A receipt is bound to the original cwd. Only standalone launches can
+    // be moved to an empty directory without changing their chain of trust.
+    if (parent && expected) return false
+    for (const record of records) {
+      if (record.type === 'session_meta' || record.type === 'turn_context') record.payload.cwd = root
+    }
+    await writeFile(file, serialize(records))
+    let launches = 0
+    const launch = async (turn, brief, saved) => {
+      launches++
+      assert.equal(turn.model, request.model)
+      assert.equal(brief.source, request.id)
+      const stored = JSON.parse(await readFile(saved, 'utf8'))
+      assert.equal(Object.hasOwn(stored, 'rollout'), false)
+      assert.equal(Object.hasOwn(stored, 'sourceLog'), false)
+      return 'launched'
+    }
+    assert.equal(await transfer(root, request, launch), expected ? 'launched' : 'skipped', label)
+    if (checkDuplicate) assert.equal(await transfer(root, request, launch), 'duplicate', label)
+    assert.equal(launches, expected ? 1 : 0, label)
+    return true
+  } finally {
+    await rm(root, {recursive:true, force:true})
   }
-  return result
+}
+
+for (const [title, pattern, expected] of [
+  ['100-call', /100\s*(?:次|轮)上限/, true],
+  ['250K', /250\s*K\s*上限/i, true],
+  ['invalid history reference', /历史上下文引用无效/, false]
+]) {
+  test('replays all local ' + title + ' failures at the original turn', async t => {
+    const rows = failures.filter(row => pattern.test(row.err || ''))
+    assert.ok(rows.length, '缺少本机历史 ' + title)
+    const seen = new Set()
+    let duplicateChecks = 0
+    for (const row of rows) {
+      const repeated = expected && seen.has(row.session)
+      const simulated = await replay(row, expected, repeated)
+      if (repeated && simulated) duplicateChecks++
+      seen.add(row.session)
+    }
+    if (title === '100-call') assert.ok(duplicateChecks > 0, '缺少重复的真实 400 回放')
+    t.diagnostic(title + ' rows=' + rows.length + ' duplicate checks=' + duplicateChecks)
+  })
 }
 
 function referenceCount(text) {
@@ -144,12 +145,12 @@ function referenceCount(text) {
 }
 
 test('replays real tool outputs and removes only copied supplier references', async () => {
-  const files = await localRollouts(path.join(codexHome, 'sessions'))
+  const rows = failures.filter(row => /历史上下文引用无效/.test(row.err || ''))
+  const sessions = new Map(rows.map(row => [row.session, row]))
   let outputCount = 0
   let referenceCountTotal = 0
-  for (const file of files) {
-    let records
-    try { records = (await readFile(file, 'utf8')).split('\n').filter(Boolean).map(line => JSON.parse(line)) } catch { continue }
+  for (const row of sessions.values()) {
+    const {records} = await historyFor(row)
     for (const record of records) {
       const item = record.payload
       if (record.type !== 'response_item' || item?.type !== 'custom_tool_call_output') continue
@@ -166,7 +167,7 @@ test('replays real tool outputs and removes only copied supplier references', as
         options: {enabled: true, providers: ['p2'], protectTools: true}
       })
       assert.equal(referenceCount(JSON.stringify(result?.input?.[1]?.output ?? body.input[1].output)), 0,
-        `工具输出仍保留历史引用: ${path.basename(file)}`)
+        `工具输出仍保留历史引用: ${row.session.slice(0, 8)}`)
       assert.equal(referenceCount(result?.input?.[0]?.encrypted_content || ''), 1,
         '活动推理字段被错误改写')
 
@@ -186,4 +187,23 @@ test('replays real tool outputs and removes only copied supplier references', as
   }
   assert.ok(outputCount > 0, '本机历史没有找到真实工具输出引用')
   assert.ok(referenceCountTotal >= outputCount)
+})
+
+test('replays inline header redaction on the original tool outputs', async () => {
+  const header = /\bauthorization["']?\s*[:=]\s*["']?bearer\b/i
+  let hits = 0
+  for (const row of failures.filter(row => row.err?.includes('接口认证头代码'))) {
+    const {records} = await historyFor(row)
+    for (const record of snapshot(records, Date.parse(row.t) + row.ms, row.t)) {
+      const item = record.payload
+      if (record.type !== 'response_item' || !['custom_tool_call_output','function_call_output'].includes(item.type)) continue
+      const text = () => Array.isArray(item.output) ? item.output.map(p => p.text).join('\n') : item.output
+      if (!header.test(text())) continue
+      hits++
+      onProvider({input:[item]}, {agent:'codex', protocol:'responses', provider:{id:row.provider},
+        options:{providers:[row.provider], protectTools:true}})
+      assert.equal(header.test(text()), false, '工具输出中的行内认证头没有被处理')
+    }
+  }
+  assert.ok(hits > 0, '缺少行内认证头的真实工具输出')
 })

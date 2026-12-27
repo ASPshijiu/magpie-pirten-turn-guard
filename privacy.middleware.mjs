@@ -21,12 +21,35 @@ function maskAssignment(line, prefix, value) {
 // These are plain text copies, not the active reasoning.encrypted_content.
 // Keep the reference prefix out of the replacement as well.
 const copiedReference = /pirten_ref:v[0-9]+:[A-Za-z0-9_-]+={0,2}/g
+// Source listings often put the header inside a dict, after a line number,
+// or concatenate the scheme with a variable. Redact the value expression.
+const inlineAuth = /(\b(?:proxy-)?authorization["'\x60]?[ \t]*[:=][ \t]*)(?:[frb]{1,2})?(["'\x60])?(?:bearer|basic)\b[^\r\n,}]*/gi
+
+function maskHeaders(text) {
+  if (!/authorization/i.test(text)) return text
+  // Keep the exec result envelope valid and preserve the other output lines.
+  if (text.trimStart().startsWith('{') && text.includes('"output"')) {
+    try {
+      const result = JSON.parse(text)
+      if (typeof result.output === 'string') {
+        const output = redactHeaderValues(result.output)
+        if (output !== result.output) return JSON.stringify({...result, output})
+      }
+    } catch { /* Plain text starting with a brace is still a source listing. */ }
+  }
+  return redactHeaderValues(text)
+}
+
+function redactHeaderValues(text) {
+  return text.replace(inlineAuth, (_, prefix, quote = '') => prefix + quote + hidden + quote)
+}
 
 function protect(text, maskSecrets) {
   if (typeof text !== 'string' || !text) return text
   if (text.includes('pirten_ref:')) text = text.replace(copiedReference, '[已移除历史引用]')
   if (!maskSecrets) return text
   let out = text.includes('PRIVATE KEY') ? text.replace(privateKey, hidden) : text
+  out = maskHeaders(out)
   out = out.replace(assignment, maskAssignment)
   if (out.includes('@')) out = out.replace(sshTarget, '$1' + hidden)
   if (out.includes('(fetch)') || out.includes('(push)')) out = out.replace(remote, '$1' + hidden + '$3')
