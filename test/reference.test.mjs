@@ -1,0 +1,62 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { onProvider } from '../privacy.middleware.mjs'
+import { promptFor } from '../handoff.mjs'
+
+const reference = 'pirten_ref:' + 'v1:' + 'a-B_7'.repeat(10)
+const own = 'pirten_ref:' + 'v1:' + 'q'.repeat(50)
+const line = JSON.stringify({type: 'reasoning', encrypted_content: reference})
+const context = {
+  agent: 'codex', protocol: 'responses', provider: {id: 'p2'},
+  options: {enabled: true, providers: ['p2', 'pirten'], protectTools: true}
+}
+
+test('Replayed tool output loses its copied references, never the live reasoning item', () => {
+  const control = [
+    {type: 'reasoning', id: 'rs_local', encrypted_content: own},
+    {type: 'message', role: 'user', content: [{type: 'input_text', text: '继续'}]},
+    {type: 'custom_tool_call', input: 'read', call_id: 'a'}
+  ]
+  const body = {input: [...structuredClone(control), {
+    type: 'custom_tool_call_output', call_id: 'a', output: [
+      {type: 'input_text', text: 'Script completed'},
+      {type: 'input_text', text: [line, line, line].join('\r\n')},
+      {type: 'input_image', image_url: 'data:image/png;base64,AAA='}
+    ]
+  }]}
+  const result = onProvider(body, context)
+  assert.deepEqual(result.input.slice(0, 3), control)
+  const tool = result.input[3]
+  assert.equal(tool.call_id, 'a')
+  assert.equal(tool.output[0].text, 'Script completed')
+  assert.equal(tool.output[2].image_url, 'data:image/png;base64,AAA=')
+  assert.equal(tool.output[1].text.includes(reference), false)
+  assert.equal(tool.output[1].text.split('\r\n').length, 3)
+  for (const row of tool.output[1].text.split('\r\n')) {
+    assert.equal(JSON.parse(row).encrypted_content, '[已移除历史引用]')
+  }
+  assert.equal(onProvider(result, context), undefined)
+})
+
+test('Selected Codex providers only, including old tool output replayed on later requests', () => {
+  const body = () => ({input: [
+    {type: 'function_call_output', output: 'before ' + reference + ' after'},
+    {type: 'message', role: 'user', content: [{type: 'input_text', text: '再检查一下'}]}
+  ]})
+  for (const patch of [{agent:'other'}, {protocol:'chat'}, {provider:{id:'other'}},
+    {options:{...context.options, enabled:false, protectTools:false}}]) {
+    const original = body()
+    assert.equal(onProvider(original, {...context, ...patch}), undefined)
+    assert.deepEqual(original, body())
+  }
+  for (const id of ['pirten','p2']) {
+    const result = onProvider(body(), {...context, provider:{id}, options:{...context.options, protectTools:false}})
+    assert.equal(result.input[0].output, 'before [已移除历史引用] after')
+  }
+})
+
+test('Handoff points to the brief and avoids a raw session log read', () => {
+  const prompt = promptFor('example', 'local/brief.json')
+  assert.match(prompt, /local\/brief\.json/)
+  assert.match(prompt, /不要为接续读取或输出旧会话原始日志/)
+})

@@ -638,6 +638,16 @@ def new_tab(command, locks, model, question, prompt):
     return child.returncode
 
 
+def source_rollout(home, sid):
+    """Locate the writer locally without publishing the raw log path in brief.json."""
+    if not UUID.fullmatch(sid):
+        return None
+    created = datetime.fromtimestamp(int(sid.replace("-", "")[:12], 16) / 1000)
+    folder = home / "sessions" / created.strftime("%Y/%m/%d")
+    paths = list(folder.glob("rollout-*-" + sid + ".jsonl"))
+    return paths[0] if len(paths) == 1 else None
+
+
 def main(saved, model, prompt, question=None, command=()):
     sid = saved.parent.name
     if not UUID.fullmatch(sid) or saved.name != "brief.json" or saved.parents[1].name != "pirten-handoff":
@@ -647,12 +657,14 @@ def main(saved, model, prompt, question=None, command=()):
     if question is not None and question != "查询当前git分支":
         return BUSY
     brief = json.loads(saved.read_text(encoding="utf-8"))
-    rollout = Path(brief["rollout"])
-    if brief["source"] != sid or not rollout.name.endswith("-" + sid + ".jsonl"):
+    if brief["source"] != sid:
         return BUSY
     locks = saved.parents[2] / "thread-writer-locks"
     if command:
         return new_tab(command, locks, model, question, prompt)
+    rollout = source_rollout(saved.parents[2], sid)
+    if not rollout:
+        return UNAVAILABLE
     version = rollout_version(rollout)
     if brief.get("sourceBytes", version[0]) != version[0]:
         return CHANGED

@@ -67,9 +67,9 @@ function userText(item) {
   return messageText({ content: item.content.filter(part => !context.test(part.text?.trimStart() || '')) })
 }
 
-function clip(text, max, line) {
+function clip(text, max) {
   if (text.length <= max) return text
-  return text.slice(0, max / 2) + '\n…中间内容见原记录第 ' + line + ' 行…\n' + text.slice(-max / 2)
+  return text.slice(0, max / 2) + '\n…中间内容已省略…\n' + text.slice(-max / 2)
 }
 
 // A complete copy in the receiving session's existing tool result can be used
@@ -205,10 +205,10 @@ export async function readHandoff(home, file, request) {
         continue
       }
       const images = p.content.some(part => part.type === 'input_image')
-      if (text || images) user.push({ line, text: clip(text, 16000, line), images })
+      if (text || images) user.push({ line, text: clip(text, 16000), images })
     }
     if (p.type === 'message' && p.role === 'assistant' && ['commentary', 'final_answer'].includes(p.phase)) {
-      progress.push({ line, text: clip(messageText(p), 2000, line) })
+      progress.push({ line, text: clip(messageText(p), 2000) })
     }
     if (['custom_tool_call', 'function_call'].includes(p.type)) {
       lastTool = { name: p.name, line, resultLine: null, id: p.call_id }
@@ -236,9 +236,14 @@ export async function readHandoff(home, file, request) {
     for (const name of prior.files) files.add(name)
   }
   if (!user.length) return
-  for (const item of [...user, ...progress]) item.source ??= meta.id
+  for (const item of [...user, ...progress]) {
+    item.source ??= meta.id
+    if (typeof item.text === 'string') {
+      item.text = item.text.replace(/pirten_ref:v[0-9]+:[A-Za-z0-9_-]+={0,2}/g, '[已移除历史引用]')
+    }
+  }
   const brief = {
-    source: meta.id, cwd, rollout: file, parent, stoppedAt: end.timestamp,
+    source: meta.id, cwd, parent, stoppedAt: end.timestamp,
     user: user.length > 24 ? [user[0], ...user.slice(-23)] : user,
     omittedMessages: (prior?.omittedMessages || 0) + Math.max(0, user.length - 24),
     progress: progress.slice(-12), files: [...files].slice(0, 80), lastTool
@@ -248,6 +253,7 @@ export async function readHandoff(home, file, request) {
 
 export function promptFor(id, briefFile) {
   return '【Pirten 自动接续 ' + id + '】请用 UTF-8 读取「' + briefFile +
-    '」，核对工作区、分支和最后操作结果，按 user 中的要求和最新修正继续。' +
+    '」。按 user 的要求和最新修正继续，用工作区文件及 Git 状态核对进度。' +
+    '不要为接续读取或输出旧会话原始日志。' +
     '保留已有修改，遵守原授权，避免重复提交、发送或部署。已完成则直接报告。'
 }

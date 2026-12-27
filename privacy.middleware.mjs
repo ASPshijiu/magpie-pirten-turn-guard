@@ -17,8 +17,15 @@ function maskAssignment(line, prefix, value) {
   return prefix + hidden
 }
 
-function protect(text) {
+// Tool text can contain a verbatim copy of a different thread's JSONL.
+// These are plain text copies, not the active reasoning.encrypted_content.
+// Keep the reference prefix out of the replacement as well.
+const copiedReference = /pirten_ref:v[0-9]+:[A-Za-z0-9_-]+={0,2}/g
+
+function protect(text, maskSecrets) {
   if (typeof text !== 'string' || !text) return text
+  if (text.includes('pirten_ref:')) text = text.replace(copiedReference, '[已移除历史引用]')
+  if (!maskSecrets) return text
   let out = text.includes('PRIVATE KEY') ? text.replace(privateKey, hidden) : text
   out = out.replace(assignment, maskAssignment)
   if (out.includes('@')) out = out.replace(sshTarget, '$1' + hidden)
@@ -28,7 +35,9 @@ function protect(text) {
 
 export function onProvider(body, ctx) {
   const options = ctx.options || {}
-  if (options.protectTools === false || ctx.protocol !== 'responses' || ctx.agent !== 'codex') return
+  if (ctx.protocol !== 'responses' || ctx.agent !== 'codex') return
+  const maskSecrets = options.protectTools !== false
+  if (!maskSecrets && options.enabled === false) return
   const ids = Array.isArray(options.providers) ? options.providers : [options.provider]
   const id = ctx.provider && ctx.provider.id
   if (!id || !ids.includes(id) || !body || !Array.isArray(body.input)) return
@@ -36,15 +45,15 @@ export function onProvider(body, ctx) {
   for (const item of body.input) {
     if (!item || (item.type !== 'function_call_output' && item.type !== 'custom_tool_call_output')) continue
     if (typeof item.output === 'string') {
-      const next = protect(item.output)
+      const next = protect(item.output, maskSecrets)
       if (next !== item.output) {
         item.output = next
         changed = true
       }
     } else if (Array.isArray(item.output)) {
       for (const part of item.output) {
-        if (!part || (part.type !== 'input_text' && part.type !== 'text')) continue
-        const next = protect(part.text)
+        if (!part || (part.type !== 'input_text' && part.type !== 'text' && part.type !== 'output_text')) continue
+        const next = protect(part.text, maskSecrets)
         if (next !== part.text) {
           part.text = next
           changed = true
