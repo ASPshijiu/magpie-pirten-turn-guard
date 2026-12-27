@@ -202,7 +202,8 @@ test('replays inline header redaction on the original tool outputs', async () =>
       hits++
       onProvider({input:[item]}, {agent:'codex', protocol:'responses', provider:{id:row.provider},
         options:{providers:[row.provider], protectTools:true}})
-      assert.equal(header.test(text()), false, '工具输出中的行内认证头没有被处理')
+      assert.equal(/\bauthorization["']?\s*[:=]/i.test(text()), false, '工具输出中仍有认证头定义')
+      assert.equal(/\bbearer\b/i.test(text()), false, '工具输出中仍有认证方式或拼接代码')
     }
   }
   assert.ok(hits > 0, '缺少行内认证头的真实工具输出')

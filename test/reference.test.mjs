@@ -77,8 +77,45 @@ test('Inline authentication headers in source and wrapped tool output are redact
   const result = onProvider(body, context)
   const masked = result.input[0].output
   assert.doesNotMatch(masked, /Bearer|Basic|sampleVariable|demoValue/)
+  assert.doesNotMatch(masked.split('\r\n').slice(0, 2).join('\n'), /authorization|headers\s*=/i)
   assert.match(masked, /const authorizationStatus = true\r\nAuthorization policies/)
   assert.deepEqual(JSON.parse(result.input[1].output[0].text), {exit_code:0, output:masked})
   assert.equal(result.input[2].input, code)
   assert.equal(onProvider(result, context), undefined)
+})
+
+test('Header assignments and setters omit the full definition, including continued values', () => {
+  const snippets = [
+    'headers["Authorization"] = sessionValue',
+    'headers.Authorization = buildValue()',
+    'headers.set("Authorization", sessionValue)',
+    'request.addHeader("Proxy-Authorization",\n  sessionValue)',
+    '  "Authorization":\r\n    "Bearer " +\r\n    sessionValue,',
+    'curl -H "authorization: Bearer $sessionValue"',
+    'Authorization: ' + 'Basic demoValue' + '==',
+    '82: headers={"Authorization": f"Bearer {sessionValue}"},'
+  ]
+  for (const snippet of snippets) {
+    const output = 'start\n' + snippet + '\nend'
+    const body = {input:[{type:'function_call_output', output}]}
+    const masked = onProvider(body, context)?.input[0].output
+    assert.match(masked, /^start\n[\s\S]*\nend$/)
+    assert.doesNotMatch(masked, /authorization|sessionValue|buildValue|bearer|demoValue/i)
+    assert.equal(onProvider(body, context), undefined)
+  }
+})
+
+test('Removing auth from JSON preserves nested output, nearby fields and ordinary text', () => {
+  const sibling = 'sibling-demo-value'
+  const output = JSON.stringify({status:200, headers:{Authorization:'Bearer demo', Accept:'application/json'},
+    result:{output:'first\nheaders.Authorization = buildValue()\nlast'}, note:'Authorization policies',
+    token:sibling}, null, 2)
+  const body = {input:[{type:'custom_tool_call_output', output}]}
+  const changed = JSON.parse(onProvider(body, context).input[0].output)
+  assert.deepEqual(changed.headers, {Accept:'application/json'})
+  assert.equal(changed.status, 200)
+  assert.equal(changed.note, 'Authorization policies')
+  assert.notEqual(changed.token, sibling)
+  assert.match(changed.result.output, /^first\n[^\n]+\nlast$/)
+  assert.doesNotMatch(changed.result.output, /authorization|buildValue/i)
 })

@@ -21,27 +21,51 @@ function maskAssignment(line, prefix, value) {
 // These are plain text copies, not the active reasoning.encrypted_content.
 // Keep the reference prefix out of the replacement as well.
 const copiedReference = /pirten_ref:v[0-9]+:[A-Za-z0-9_-]+={0,2}/g
-// Source listings often put the header inside a dict, after a line number,
-// or concatenate the scheme with a variable. Redact the value expression.
-const inlineAuth = /(\b(?:proxy-)?authorization["'\x60]?[ \t]*[:=][ \t]*)(?:[frb]{1,2})?(["'\x60])?(?:bearer|basic)\b[^\r\n,}]*/gi
+// Drop the complete header definition. Keeping the key and trying to parse
+// just the secret leaves parts of interpolations and multiline expressions.
+const headerKey = /^(?:proxy-)?authorization$/i
+const headerAssignment = /\b(?:proxy-)?authorization\b(?:\\?["'\x60])?(?:\s*\])?\s*[:=：]/i
+const headerSetter = /\b(?:(?:set|add|append)(?:request)?(?:header)?|header)\s*\(\s*(?:\\?["'\x60]|HttpHeaders\.)(?:proxy-)?authorization(?:\\?["'\x60])?\s*,/i
+
+function redactHeaderLines(text) {
+  let continued = false
+  return text.replace(/[^\r\n]+/g, line => {
+    if (!line.trim()) return line
+    const field = headerAssignment.exec(line) || headerSetter.exec(line)
+    if (!continued && !field) return line
+    const value = field ? line.slice(field.index + field[0].length) : line
+    continued = !value.trim() || /[+\\(]\s*$/.test(value)
+    return hidden
+  })
+}
 
 function maskHeaders(text) {
   if (!/authorization/i.test(text)) return text
-  // Keep the exec result envelope valid and preserve the other output lines.
-  if (text.trimStart().startsWith('{') && text.includes('"output"')) {
+  // Preserve structured results, including exec envelopes with nested output.
+  if (/^\s*[\[{]/.test(text)) {
+    let changed = false
     try {
-      const result = JSON.parse(text)
-      if (typeof result.output === 'string') {
-        const output = redactHeaderValues(result.output)
-        if (output !== result.output) return JSON.stringify({...result, output})
-      }
-    } catch { /* Plain text starting with a brace is still a source listing. */ }
+      const result = JSON.parse(text, (key, value) => {
+        if (headerKey.test(key)) {
+          changed = true
+          return undefined
+        }
+        if (typeof value !== 'string') return value
+        // Compacting pretty-printed JSON must not hide a sibling credential
+        // from the line-oriented assignment rule applied below.
+        if (key && (key + '=' + value).search(assignment) === 0 && maskAssignment(value, '', value) !== value) {
+          changed = true
+          return hidden
+        }
+        if (!/authorization/i.test(value)) return value
+        const masked = redactHeaderLines(value)
+        if (masked !== value) changed = true
+        return masked
+      })
+      return changed ? JSON.stringify(result) : text
+    } catch { /* A code fragment or a partial tool result can start with a brace. */ }
   }
-  return redactHeaderValues(text)
-}
-
-function redactHeaderValues(text) {
-  return text.replace(inlineAuth, (_, prefix, quote = '') => prefix + quote + hidden + quote)
+  return redactHeaderLines(text)
 }
 
 function protect(text, maskSecrets) {
