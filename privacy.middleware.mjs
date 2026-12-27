@@ -9,12 +9,15 @@ const remote = /^([ \t]*[\w.-]+[ \t]+)(\S+)([ \t]+\((?:fetch|push)\)[ \t]*\r?$)/
 const privateKey = /-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?(?:-----END (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----|$)/g
 
 function maskAssignment(line, prefix, value) {
-  const trimmed = value.trim()
+  // A comparison at the start of a source line also looks like an assignment.
+  if (/\bauthorization\s*=$/i.test(prefix) && /^[=>]/.test(value)) return line
+  const jsonString = /^\s*"[^"]+"\s*:\s*$/.test(prefix) && /^("(?:[^"\\]|\\.)*")(\s*,?\s*)$/.exec(value)
+  const trimmed = jsonString ? jsonString[1] : value.trim()
   const plain = trimmed.replace(/^[\x60"']|[\x60"']$/g, '')
   if (!plain || nativeValue.test(plain) || variable.test(plain) || plain === hidden) return line
   // Keep source references and declarations usable, including common env lookups.
   if (/^(?:(?:process\.env|import\.meta\.env|os\.environ)(?:\.\w+|\[["']\w+["']\])|(?:os\.getenv|System\.getenv)\(["']\w+["']\)|string|boolean|number|null|undefined|true|false)[,;]?$/i.test(plain)) return line
-  return prefix + hidden
+  return prefix + (jsonString ? JSON.stringify(hidden) + jsonString[2] : hidden)
 }
 
 // Tool text can contain a verbatim copy of a different thread's JSONL.
@@ -24,13 +27,21 @@ const copiedReference = /pirten_ref:v[0-9]+:[A-Za-z0-9_-]+={0,2}/g
 // Drop the complete header definition. Keeping the key and trying to parse
 // just the secret leaves parts of interpolations and multiline expressions.
 const headerKey = /^(?:proxy-)?authorization$/i
-const headerAssignment = /\b(?:proxy-)?authorization\b(?:\\?["'\x60])?(?:\s*\])?\s*[:=：]/i
+const headerAssignment = /\b(?:proxy-)?authorization\b(?:\\?["'\x60])?(?:\s*\])?\s*(?:[:：]|=(?![=>]))(?![ \t]*(?:string|boolean|number|true|false|null|undefined)[ \t]*(?:[,;}]|$))/i
 const headerSetter = /\b(?:(?:set|add|append)(?:request)?(?:header)?|header)\s*\(\s*(?:\\?["'\x60]|HttpHeaders\.)(?:proxy-)?authorization(?:\\?["'\x60])?\s*,/i
 
-function redactHeaderLines(text) {
+function maskHeaders(text) {
+  if (!/authorization/i.test(text)) return text
+  const result = maskHeaderJson(text)
+  if (result !== undefined) return result
+
   let continued = false
   return text.replace(/[^\r\n]+/g, line => {
     if (!line.trim()) return line
+    if (!continued && line !== text && /authorization/i.test(line)) {
+      const row = maskHeaderJson(line)
+      if (row !== undefined) return row
+    }
     const field = headerAssignment.exec(line) || headerSetter.exec(line)
     if (!continued && !field) return line
     const value = field ? line.slice(field.index + field[0].length) : line
@@ -39,33 +50,32 @@ function redactHeaderLines(text) {
   })
 }
 
-function maskHeaders(text) {
-  if (!/authorization/i.test(text)) return text
-  // Preserve structured results, including exec envelopes with nested output.
-  if (/^\s*[\[{]/.test(text)) {
-    let changed = false
-    try {
-      const result = JSON.parse(text, (key, value) => {
-        if (headerKey.test(key)) {
-          changed = true
-          return undefined
-        }
-        if (typeof value !== 'string') return value
-        // Compacting pretty-printed JSON must not hide a sibling credential
-        // from the line-oriented assignment rule applied below.
-        if (key && (key + '=' + value).search(assignment) === 0 && maskAssignment(value, '', value) !== value) {
-          changed = true
-          return hidden
-        }
-        if (!/authorization/i.test(value)) return value
-        const masked = redactHeaderLines(value)
-        if (masked !== value) changed = true
-        return masked
-      })
-      return changed ? JSON.stringify(result) : text
-    } catch { /* A code fragment or a partial tool result can start with a brace. */ }
-  }
-  return redactHeaderLines(text)
+// Only a complete JSON result can be handled separately from surrounding log lines.
+function maskHeaderJson(text) {
+  if (!/^\s*[\[{]/.test(text)) return
+  let changed = false
+  try {
+    const result = JSON.parse(text, (key, value, context) => {
+      if (headerKey.test(key) && value !== null && typeof value !== 'boolean') {
+        changed = true
+        return undefined
+      }
+      // Preserve IDs and decimal amounts verbatim across the JSON round trip.
+      if (typeof value === 'number' && context?.source && typeof JSON.rawJSON === 'function') {
+        return JSON.rawJSON(context.source)
+      }
+      if (typeof value !== 'string') return value
+      // Compacting JSON must not hide a sibling credential from the assignment rule below.
+      if (key && (key + '=' + value).search(assignment) === 0 && maskAssignment(value, '', value) !== value) {
+        changed = true
+        return hidden
+      }
+      const masked = maskHeaders(value)
+      if (masked !== value) changed = true
+      return masked
+    })
+    return changed ? JSON.stringify(result) : text
+  } catch { /* A partial result stays in the multiline header scan. */ }
 }
 
 function protect(text, maskSecrets) {

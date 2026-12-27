@@ -90,6 +90,8 @@ test('Header assignments and setters omit the full definition, including continu
     'headers.Authorization = buildValue()',
     'headers.set("Authorization", sessionValue)',
     'request.addHeader("Proxy-Authorization",\n  sessionValue)',
+    '{"Authorization":\n  sessionValue}',
+    '[log] headers.Authorization =\n  sessionValue',
     '  "Authorization":\r\n    "Bearer " +\r\n    sessionValue,',
     'curl -H "authorization: Bearer $sessionValue"',
     'Authorization: ' + 'Basic demoValue' + '==',
@@ -118,4 +120,53 @@ test('Removing auth from JSON preserves nested output, nearby fields and ordinar
   assert.notEqual(changed.token, sibling)
   assert.match(changed.result.output, /^first\n[^\n]+\nlast$/)
   assert.doesNotMatch(changed.result.output, /authorization|buildValue/i)
+})
+
+test('Permission comparisons, type declarations and flags are ordinary tool output', () => {
+  const source = [
+    'if (state.authorization === false) showLogin()',
+    'const allowed = user.authorization == null',
+    'authorization === true && openPanel()',
+    'const check = authorization => Boolean(authorization)',
+    'type Session = { authorization: boolean; roles: string[] }',
+    '  authorization: string;',
+    'const flags = { authorization: false, enabled: true }'
+  ].join('\n')
+  for (const output of [source, JSON.stringify({authorization:false, state:{authorization:null}})]) {
+    const body = {input:[{type:'function_call_output', output}]}
+    assert.equal(onProvider(body, context), undefined)
+    assert.equal(body.input[0].output, output)
+  }
+})
+
+test('Structured redaction preserves the exact numeric text of nearby IDs and amounts', () => {
+  const row = '{"headers":{"Authorization":"Bearer demo"},"id":1234567890123456789,"amount":15.2300}'
+  const expected = '{"headers":{},"id":1234567890123456789,"amount":15.2300}'
+  const item = {type:'function_call_output', output:row}
+  onProvider({input:[item]}, context)
+  assert.equal(item.output, expected)
+})
+
+test('Masking credentials on individual JSON lines keeps quotes, commas and adjacent values', () => {
+  const sample = 'local sample'
+  const output = JSON.stringify({token:sample, status:200, cookie:sample}, null, 2)
+  const item = {type:'function_call_output', output}
+  onProvider({input:[item]}, context)
+  const masked = JSON.parse(item.output)
+  assert.equal(masked.status, 200)
+  assert.equal(typeof masked.token, 'string')
+  assert.equal(typeof masked.cookie, 'string')
+  assert.ok(!item.output.includes(sample))
+  assert.equal(onProvider({input:[item]}, context), undefined)
+})
+
+test('A JSON result in a command log keeps the rest of the row after redaction', () => {
+  const row = '{"Authorization":"Bearer demo","id":1234567890123456789,"status":200}'
+  const expected = '{"id":1234567890123456789,"status":200}'
+  for (const [source, masked] of [[row, expected], ['first\r\n' + row + '\r\nlast', 'first\r\n' + expected + '\r\nlast']]) {
+    const item = {type:'function_call_output', output:JSON.stringify({exit_code:0, output:source})}
+    onProvider({input:[item]}, context)
+    assert.deepEqual(JSON.parse(item.output), {exit_code:0, output:masked})
+    assert.equal(onProvider({input:[item]}, context), undefined)
+  }
 })
