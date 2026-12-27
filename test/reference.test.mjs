@@ -1,5 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { readFile } from 'node:fs/promises'
 import { onProvider } from '../privacy.middleware.mjs'
 import { promptFor } from '../handoff.mjs'
 
@@ -169,4 +170,94 @@ test('A JSON result in a command log keeps the rest of the row after redaction',
     assert.deepEqual(JSON.parse(item.output), {exit_code:0, output:masked})
     assert.equal(onProvider({input:[item]}, context), undefined)
   }
+})
+
+// Stand-ins for two values already masked by Magpie, before the provider middleware runs.
+const first = '{{' + 'LOCAL_SAMPLE_a2b3c4d5' + '}}'
+const second = '{{' + 'SAMPLE_67abcdef' + '}}'
+
+function checkPlaceholders(source, expected) {
+  const item = {type:'function_call_output', output:source}
+  const body = {input:[item]}
+  onProvider(body, context)
+  assert.doesNotMatch(item.output, /authorization|bearer|basic|rawSample|invalid_marker/i)
+  assert.deepEqual(item.output.match(/\{\{[^{}]+\}\}/g) || [], expected)
+  assert.equal(onProvider(body, context), undefined)
+  return item.output
+}
+
+test('Headers retain only native placeholders, including repeated and continued values', () => {
+  const source = [
+    'before',
+    'Authorization: ' + first,
+    'headers.set("Proxy-Authorization",',
+    '  "Bearer " + ' + second + ' +',
+    '  rawSample + ' + first + ')',
+    'curl -H "Authorization: Basic ' + first + ' rawSample ' + second + '"',
+    'Authorization: {{invalid_marker}} {{INVALID_012389AB}} rawSample',
+    'after'
+  ].join('\r\n')
+  const output = checkPlaceholders(source, [first, second, first, first, second])
+  const lines = output.split('\r\n')
+  assert.equal(lines.length, 8)
+  assert.equal(lines[0], 'before')
+  assert.equal(lines[7], 'after')
+  assert.equal(lines[1], first)
+  assert.equal(lines[3].trim(), second)
+  assert.equal(lines[4].trim(), first)
+})
+
+test('Nested JSON keeps native placeholders with their record and leaves siblings intact', () => {
+  const label = checkPlaceholders('Authorization: rawSample', [])
+  const headers = {Authorization:'Bearer ' + first, [label + '1']:'existing', Accept:'text/plain',
+    'Proxy-Authorization':['rawSample', second], Cookie:'rawSample ' + first}
+  const row = JSON.stringify({headers, id:42, token:second})
+  const input = JSON.stringify({output:'start\n' + row + '\nend', status:200})
+  const result = JSON.parse(checkPlaceholders(input, [first, second, first, second]))
+  assert.equal(result.status, 200)
+  const record = JSON.parse(result.output.split('\n')[1])
+  assert.equal(record.id, 42)
+  assert.equal(record.headers.Accept, 'text/plain')
+  assert.equal(record.headers[label + '1'], 'existing')
+  assert.equal(record.headers.Cookie, first)
+  assert.equal(record.token, second)
+  assert.ok(Object.values(record.headers).includes(second))
+})
+
+// The gateway scans tool calls too. Only build the dummy block inside the test.
+function boundary(tag) {
+  const edge = '-'.repeat(5)
+  return edge + tag + ' PRIVATE KEY' + edge
+}
+
+test('Reading the test source cannot trigger the native private key rule', async () => {
+  const source = await readFile(new URL(import.meta.url), 'utf8')
+  assert.equal(source.includes(boundary('BEGIN')), false)
+})
+
+test('Other masking rules keep the native markers without forwarding unmasked fragments', () => {
+  const source = [
+    'token=rawSample-' + first + '-' + second,
+    'origin\t' + first + ' (fetch)',
+    'origin\trawSample/' + second + ' (push)',
+    boundary('BEGIN'), first, 'rawSample', boundary('END')
+  ].join('\n')
+  const output = checkPlaceholders(source, [first, second, first, second, first])
+  assert.ok(output.includes('origin\t' + first + ' (fetch)'))
+  const record = JSON.stringify({cookie: first + ' rawSample', id:12}, null, 2)
+  assert.deepEqual(JSON.parse(checkPlaceholders(record, [first])), {cookie:first, id:12})
+})
+
+test('Text parts preserve the exact identifiers needed for a local reply round trip', () => {
+  const output = [{type:'input_text', text:'Authorization: Bearer ' + second},
+    {type:'text', text:'Authorization: ' + first}, {type:'output_text', text:'cookie=' + second}]
+  const body = {input:[{type:'custom_tool_call_output', output}]}
+  const original = structuredClone(body)
+  assert.equal(onProvider(body, {...context, options:{...context.options, protectTools:false}}), undefined)
+  assert.deepEqual(body, original)
+  onProvider(body, context)
+  const lookup = new Map([[first, 'local-one'], [second, 'local-two']])
+  const reply = output.map(part => part.text).join('\n')
+  assert.equal(reply.replace(/\{\{[^{}]+\}\}/g, key => lookup.get(key)), 'local-two\nlocal-one\ncookie=local-two')
+  assert.equal(onProvider(body, context), undefined)
 })

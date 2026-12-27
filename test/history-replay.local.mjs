@@ -200,8 +200,15 @@ test('replays inline header redaction on the original tool outputs', async () =>
       const text = () => Array.isArray(item.output) ? item.output.map(p => p.text).join('\n') : item.output
       if (!header.test(text())) continue
       hits++
-      onProvider({input:[item]}, {agent:'codex', protocol:'responses', provider:{id:row.provider},
-        options:{providers:[row.provider], protectTools:true}})
+      const context = {agent:'codex', protocol:'responses', provider:{id:row.provider},
+        options:{providers:[row.provider], protectTools:true}}
+      // The local rollout precedes Magpie's native masking. Exercise both stages of the same sample.
+      const marker = '{{' + 'SAMPLE_abcd2345' + '}}'
+      const masked = {type:item.type, output:text().replace(header, match => match + ' ' + marker)}
+      onProvider({input:[masked]}, context)
+      assert.equal(masked.output.split(marker).length, 2, '原生占位符丢失或重复')
+      assert.equal(header.test(masked.output), false, '含占位符的认证头仍出现在工具输出中')
+      onProvider({input:[item]}, context)
       assert.equal(/\bauthorization["']?\s*[:=]/i.test(text()), false, '工具输出中仍有认证头定义')
       assert.equal(/\bbearer\b/i.test(text()), false, '工具输出中仍有认证方式或拼接代码')
     }

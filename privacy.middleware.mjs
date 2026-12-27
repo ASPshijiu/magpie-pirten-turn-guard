@@ -1,12 +1,19 @@
 // Magpie calls this after native masking, once for each upstream attempt.
 // Never store values or try to undo native placeholders.
 const hidden = '[已隐藏敏感值]'
-const nativeValue = /^\{\{[A-Z][A-Z0-9_]*_[A-Za-z0-9]{8}\}\}$/
+// Match Magpie's lowercase base32 suffix, not arbitrary template variables.
+const nativeMarker = /\{\{[A-Z][A-Z0-9_]*_[a-z2-7]{8}\}\}/g
 const variable = /^(?:\$\{[\w.:-]+\}|\$(?:env:)?[A-Z_][A-Z0-9_]*|%\w+%|[*•]+)$/
 const assignment = /^([ \t]*(?:[-*+|>][ \t]+)?(?:export[ \t]+|set[ \t]+)?["']?(?:[a-z0-9_.-]+[_.-])?(?:secret|passphrase|passwd|password|pwd|token|api[_-]?key|private[_-]?key|client[_-]?secret|access[_-]?key(?:[_-]?(?:id|secret))?|connection[_-]?string|database[_-]?url|db[_-]?(?:host|user|username|url)|ssh[_-]?(?:host|user)|redis[_-]?(?:host|url)|authorization|cookie|x-api-key|x-auth-token|登录口令|登录密码|数据库密码|数据库用户|服务器账号|运维账号|访问密钥|管理后台地址|服务器地址|内网地址|堡垒机地址|生产环境地址|测试环境地址)["']?[ \t]*(?:[:=：]|\|)[ \t]*)([^\r\n]+)/gim
 const sshTarget = /(\b(?:ssh|scp|sftp|rsync)[ \t]+[^\r\n|;&]{0,240}?\b)([a-z0-9_.-]+@[a-z0-9_.-]+)(?=[:\s'"]|$)/gi
 const remote = /^([ \t]*[\w.-]+[ \t]+)(\S+)([ \t]+\((?:fetch|push)\)[ \t]*\r?$)/gim
 const privateKey = /-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?(?:-----END (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----|$)/g
+
+// Only Magpie has the mapping for these markers. Keep each occurrence in order.
+function maskValue(value) {
+  const markers = value.match(nativeMarker)
+  return markers ? markers.join(' ') : hidden
+}
 
 function maskAssignment(line, prefix, value) {
   // A comparison at the start of a source line also looks like an assignment.
@@ -14,10 +21,12 @@ function maskAssignment(line, prefix, value) {
   const jsonString = /^\s*"[^"]+"\s*:\s*$/.test(prefix) && /^("(?:[^"\\]|\\.)*")(\s*,?\s*)$/.exec(value)
   const trimmed = jsonString ? jsonString[1] : value.trim()
   const plain = trimmed.replace(/^[\x60"']|[\x60"']$/g, '')
-  if (!plain || nativeValue.test(plain) || variable.test(plain) || plain === hidden) return line
+  if (!plain || variable.test(plain) || plain === hidden) return line
   // Keep source references and declarations usable, including common env lookups.
   if (/^(?:(?:process\.env|import\.meta\.env|os\.environ)(?:\.\w+|\[["']\w+["']\])|(?:os\.getenv|System\.getenv)\(["']\w+["']\)|string|boolean|number|null|undefined|true|false)[,;]?$/i.test(plain)) return line
-  return prefix + (jsonString ? JSON.stringify(hidden) + jsonString[2] : hidden)
+  const masked = maskValue(plain)
+  if (masked === plain) return line
+  return prefix + (jsonString ? JSON.stringify(masked) + jsonString[2] : masked)
 }
 
 // Tool text can contain a verbatim copy of a different thread's JSONL.
@@ -46,8 +55,35 @@ function maskHeaders(text) {
     if (!continued && !field) return line
     const value = field ? line.slice(field.index + field[0].length) : line
     continued = !value.trim() || /[+\\(]\s*$/.test(value)
-    return hidden
+    return maskValue(line)
   })
+}
+
+// Remove the header name too. Keep markers on their original record, even
+// when the record already has a field named like the redaction label.
+function maskHeaderFields(record) {
+  const keys = Object.keys(record)
+  const sensitive = key => headerKey.test(key) && record[key] !== null && typeof record[key] !== 'boolean'
+  if (!keys.some(sensitive)) return record
+
+  const cleaned = Object.create(null)
+  let index = 0
+  for (const key of keys) {
+    const value = record[key]
+    if (!sensitive(key)) {
+      cleaned[key] = value
+      continue
+    }
+    const masked = maskValue(typeof value === 'string' ? value : JSON.stringify(value))
+    if (masked === hidden) continue
+    let label
+    do {
+      index++
+      label = hidden + index
+    } while (Object.prototype.hasOwnProperty.call(record, label))
+    cleaned[label] = masked
+  }
+  return cleaned
 }
 
 // Only a complete JSON result can be handled separately from surrounding log lines.
@@ -56,19 +92,23 @@ function maskHeaderJson(text) {
   let changed = false
   try {
     const result = JSON.parse(text, (key, value, context) => {
-      if (headerKey.test(key) && value !== null && typeof value !== 'boolean') {
-        changed = true
-        return undefined
+      if (value && typeof value === 'object' && !Array.isArray(value)) {
+        const masked = maskHeaderFields(value)
+        if (masked !== value) changed = true
+        return masked
       }
       // Preserve IDs and decimal amounts verbatim across the JSON round trip.
       if (typeof value === 'number' && context?.source && typeof JSON.rawJSON === 'function') {
         return JSON.rawJSON(context.source)
       }
-      if (typeof value !== 'string') return value
+      if (typeof value !== 'string' || headerKey.test(key)) return value
       // Compacting JSON must not hide a sibling credential from the assignment rule below.
-      if (key && (key + '=' + value).search(assignment) === 0 && maskAssignment(value, '', value) !== value) {
-        changed = true
-        return hidden
+      if (key && (key + '=' + value).search(assignment) === 0) {
+        const masked = maskAssignment(value, '', value)
+        if (masked !== value) {
+          changed = true
+          return masked
+        }
       }
       const masked = maskHeaders(value)
       if (masked !== value) changed = true
@@ -82,11 +122,13 @@ function protect(text, maskSecrets) {
   if (typeof text !== 'string' || !text) return text
   if (text.includes('pirten_ref:')) text = text.replace(copiedReference, '[已移除历史引用]')
   if (!maskSecrets) return text
-  let out = text.includes('PRIVATE KEY') ? text.replace(privateKey, hidden) : text
+  let out = text.includes('PRIVATE KEY') ? text.replace(privateKey, maskValue) : text
   out = maskHeaders(out)
   out = out.replace(assignment, maskAssignment)
   if (out.includes('@')) out = out.replace(sshTarget, '$1' + hidden)
-  if (out.includes('(fetch)') || out.includes('(push)')) out = out.replace(remote, '$1' + hidden + '$3')
+  if (out.includes('(fetch)') || out.includes('(push)')) {
+    out = out.replace(remote, (_, prefix, url, suffix) => prefix + maskValue(url) + suffix)
+  }
   return out
 }
 
