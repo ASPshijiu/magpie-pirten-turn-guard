@@ -52,7 +52,7 @@ magpie plugin add github:jliushi/magpie-pirten-turn-guard
 
 ## 交接内容
 
-插件从本机读取 Magpie 的 `usage.jsonl` 和对应的 Codex 会话记录，在 Codex 数据目录的 `pirten-handoff/<会话编号>/brief.json` 保存原任务、后续要求、最近进度、编辑涉及的路径和末次操作所在行。新会话按提示读取这份文件，再用工作区文件和 Git 状态核对进度。长对话会节选。插件在本地定位原始记录，交接文件不再提供原始日志路径。
+插件从本机读取 Magpie 的 `usage.jsonl` 和对应的 Codex 会话记录，在 Codex 数据目录的 `pirten-handoff/<会话编号>/brief.json` 保存原任务、后续要求、最近进度和编辑涉及的路径。长对话会节选。若 Codex 记录了命令退出码，`lastCommand` 会列出最近一条有退出码的命令的完成时间和退出码。新会话读取摘要后，用工作区文件和 Git 状态核对进度。插件在本机定位原始记录，交接摘要省去原始日志路径和工具输出。
 
 在所选供应商上开启自动接续或加强脱敏时，插件会从 Codex 工具返回的文本中去掉复制来的 Pirten 历史引用，避免读取旧日志时把这些引用发进新会话。当前会话的结构化推理字段和本地日志保持原样。
 

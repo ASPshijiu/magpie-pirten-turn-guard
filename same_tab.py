@@ -521,8 +521,11 @@ def branch_state(file, sid, model, question):
                         return "stop"
                     complete = True
             elif event["type"] == "response_item" and kind == "message" and data.get("role") == "user":
-                text = "\n".join(part.get("text", "") for part in data.get("content", [])).strip()
-                if text.startswith(("# AGENTS.md instructions for ", "<environment_context>")):
+                parts = [part.get("text", "").strip() for part in data.get("content", [])]
+                text = "\n".join(part for part in parts if not re.match(
+                    r"^(?:# AGENTS\.md instructions(?: for |\s*<INSTRUCTIONS>)|<environment_context>)", part
+                )).strip()
+                if not text and not any(part.get("type") == "input_image" for part in data.get("content", [])):
                     continue
                 if asked or text != question:
                     return "stop"

@@ -6,6 +6,7 @@ import sys
 import unittest
 from itertools import product
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -284,6 +285,50 @@ class TerminalReplay(unittest.TestCase):
         self.assertEqual(state(), "stop")
         records[-1] = {"type": "event_msg", "payload": {"type": "turn_aborted"}}
         self.assertEqual(state(), "stop")
+
+    def test_helper_resolves_source_without_publishing_log_path(self):
+        sid = "01a2b62b-b431-7390-88f3-badf9ba61188"
+        prompt = "【Pirten 自动接续 " + sid + "】读取交接摘要"
+        with TemporaryDirectory() as root:
+            home = Path(root)
+            saved = home / "pirten-handoff" / sid / "brief.json"
+            saved.parent.mkdir(parents=True)
+            saved.write_text(json.dumps({"source": sid, "sourceBytes": 5}), encoding="utf-8")
+            stamp = tab.datetime.fromtimestamp(int(sid.replace("-", "")[:12], 16) / 1000)
+            folder = home / "sessions" / stamp.strftime("%Y/%m/%d")
+            folder.mkdir(parents=True)
+            original = folder / ("rollout-first-" + sid + ".jsonl")
+            self.assertEqual(tab.main(saved, MODEL, prompt), tab.UNAVAILABLE)
+            original.write_bytes(b"hello")
+            with patch.object(tab, "kernel", Mock()), patch.object(tab, "prepare_handoff", return_value=0), \
+                    patch.object(tab, "switch", return_value=0) as switch:
+                self.assertEqual(tab.main(saved, MODEL, prompt), 0)
+                switch.assert_called_once()
+                original.write_bytes(b"changed")
+                self.assertEqual(tab.main(saved, MODEL, prompt), tab.CHANGED)
+                (folder / ("rollout-other-" + sid + ".jsonl")).touch()
+                self.assertEqual(tab.main(saved, MODEL, prompt), tab.UNAVAILABLE)
+                switch.assert_called_once()
+            with patch.object(tab, "new_tab", return_value=0) as new_tab:
+                self.assertEqual(tab.main(saved, MODEL, prompt, QUESTION, ("codex",)), 0)
+                new_tab.assert_called_once_with(("codex",), home / "thread-writer-locks", MODEL, QUESTION, prompt)
+            self.assertEqual(self.sent, [])
+
+    def test_branch_queue_skips_only_injected_parts_of_current_codex_header(self):
+        records = [
+            {"type": "event_msg", "payload": {"type": "task_started", "turn_id": "a"}},
+            {"type": "response_item", "payload": {"type": "message", "role": "user", "content": [
+                {"text": "# AGENTS.md instructions\n\n<INSTRUCTIONS>\nlocal rules\n</INSTRUCTIONS>"},
+                {"text": "<environment_context>local</environment_context>"},
+                {"text": QUESTION}
+            ]}},
+            {"type": "event_msg", "payload": {"type": "task_complete", "turn_id": "a"}}
+        ]
+        file = Mock()
+        for text, expected in ((QUESTION, "ready"), ("继续别的任务", "stop")):
+            records[1]["payload"]["content"][-1]["text"] = text
+            file.open.return_value = io.BytesIO(b"".join(json.dumps(r).encode() + b"\n" for r in records))
+            self.assertEqual(tab.branch_state(file, self.new.stem, MODEL, QUESTION), expected)
 
     def test_user_input_takes_priority_during_handoff(self):
         self.assertEqual(tab.switch(42, self.locks, MODEL, "交接内容", lambda: False), tab.BUSY)

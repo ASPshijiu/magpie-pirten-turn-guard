@@ -181,6 +181,52 @@ test('native Codex context is omitted without dropping user text in the same rec
   assert.equal(status, 'launched')
 })
 
+test('Handoff keeps real instructions and the last command exit code without raw log text', async t => {
+  const {home, file, log} = await fixture(t)
+  const header = '# AGENTS.md instructions\n\n<INSTRUCTIONS>\nproject rules\n</INSTRUCTIONS>'
+  const command = (exit_code, turn_id = 'task') => record('event_msg', {
+    type:'item_completed', turn_id, item:{type:'CommandExecution', exit_code,
+      command:'private command', aggregated_output:'private output'}
+  })
+  const mixed = record('response_item', {type:'message', role:'user', content:[
+    {type:'input_text', text:header}, {type:'input_text', text:'确认本地修改'}
+  ]})
+  await writeFile(file, log + user(header) + mixed + command(0) + command(1) + command(0, 'other') + ended(limit))
+  assert.equal(await transfer(home, request, async (turn, brief, saved) => {
+    const content = await readFile(saved, 'utf8')
+    assert.deepEqual(brief.user.map(item => item.text), ['继续检查，不要推送','确认本地修改'])
+    assert.deepEqual(brief.lastCommand, { exitCode: 1, at: time.toISOString() })
+    assert.doesNotMatch(content, /private|project rules|\.jsonl/)
+    assert.equal(brief.rollout, undefined)
+  }), 'launched')
+})
+
+test('Upgrading mid-chain removes copied references and injected rules even after brief cleanup', async t => {
+  const {home, file, log} = await fixture(t)
+  const reader = id.slice(0, -1) + '6'
+  const oldRef = 'pirten_ref:v1:' + 'a'.repeat(50)
+  let saved
+  await transfer(home, request, (turn, brief, path) => { saved = path })
+  const legacy = JSON.parse(await readFile(saved, 'utf8'))
+  legacy.rollout = file
+  legacy.user.unshift({text:'# AGENTS.md instructions\n\n<INSTRUCTIONS>\nold rules\n</INSTRUCTIONS>'})
+  legacy.progress.push({text:'检查中 ' + oldRef, source:id})
+  const body = JSON.stringify(legacy, null, 2)
+  await writeFile(saved, body)
+  const receiving = log.replace(id, reader).replace(user('继续检查，不要推送'), user(promptFor(id, saved)))
+  const read = record('response_item', {type:'function_call_output', output:body})
+  await writeFile(file.replace(id,reader), receiving + read + record('token_usage_record', {}) +
+    user('继续 ' + oldRef) + ended(limit))
+  assert.equal(await cleanupReadBrief(home, reader), 'removed')
+  assert.equal(await transfer(home, {...request, id:reader}, async (turn, brief, path) => {
+    assert.doesNotMatch(await readFile(path, 'utf8'), /pirten_ref:|old rules|\.jsonl/)
+    assert.equal(brief.user[0].text, '继续检查，不要推送')
+    assert.equal(brief.user.length, 2)
+    assert.match(brief.user[1].text, /^继续 /)
+    assert.match(brief.progress[0].text, /^检查中 /)
+  }), 'launched')
+})
+
 test('a branch question without an automatic handoff remains a user requirement', async t => {
   const {home, file, log} = await fixture(t)
   await writeFile(file, log.replace(user('继续检查，不要推送'), user(branchPrompt)) + ended(limit))

@@ -62,8 +62,8 @@ function messageText(item) {
 
 // Codex supplies fresh project instructions and environment for the new thread.
 // Filter individual parts so a real request in the same record survives.
+const context = /^(?:# AGENTS\.md instructions(?: for |\s*<INSTRUCTIONS>)|<environment_context>|<turn_aborted>|<subagent_notification>)/
 function userText(item) {
-  const context = /^(?:# AGENTS\.md instructions for |<environment_context>|<turn_aborted>|<subagent_notification>)/
   return messageText({ content: item.content.filter(part => !context.test(part.text?.trimStart() || '')) })
 }
 
@@ -170,7 +170,7 @@ export async function readHandoff(home, file, request) {
   const lines = createInterface({ input: createReadStream(file), crlfDelay: Infinity })
   let meta, turn, started, end, parent, recorded, line = 0
   const user = [], progress = [], files = new Set()
-  let lastTool
+  let lastTool, lastCommand
   for await (const raw of lines) {
     line++
     if (!raw.trim()) continue
@@ -184,6 +184,12 @@ export async function readHandoff(home, file, request) {
     if (record.type === 'event_msg') {
       if (p.type === 'task_started') started = p.turn_id
       if (p.type === 'turn_aborted' && (!p.turn_id || p.turn_id === started)) started = undefined
+      // A completed tool can wrap a failed command. Keep the exit code from
+      // the command event, without copying the command or its output.
+      if (p.type === 'item_completed' && p.item?.type === 'CommandExecution' &&
+          p.turn_id === started && Number.isInteger(p.item.exit_code)) {
+        lastCommand = { exitCode: p.item.exit_code, at: record.timestamp }
+      }
     }
     end = record.type === 'event_msg' && p.type === 'task_complete' ? record : undefined
     if (record.type !== 'response_item') continue
@@ -200,6 +206,7 @@ export async function readHandoff(home, file, request) {
           progress.length = 0
           files.clear()
           lastTool = undefined
+          lastCommand = undefined
         }
         parent = match[1]
         continue
@@ -231,7 +238,7 @@ export async function readHandoff(home, file, request) {
   const prior = parent && await previousBrief(home, parent, cwd, meta.id, recorded)
   if (parent && !prior) return
   if (prior) {
-    user.unshift(...prior.user)
+    user.unshift(...prior.user.filter(item => !context.test(item.text?.trimStart() || '')))
     progress.unshift(...prior.progress)
     for (const name of prior.files) files.add(name)
   }
@@ -246,7 +253,7 @@ export async function readHandoff(home, file, request) {
     source: meta.id, cwd, parent, stoppedAt: end.timestamp,
     user: user.length > 24 ? [user[0], ...user.slice(-23)] : user,
     omittedMessages: (prior?.omittedMessages || 0) + Math.max(0, user.length - 24),
-    progress: progress.slice(-12), files: [...files].slice(0, 80), lastTool
+    progress: progress.slice(-12), files: [...files].slice(0, 80), lastTool, lastCommand
   }
   return { brief, turn, version }
 }
