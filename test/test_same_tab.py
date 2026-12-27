@@ -48,7 +48,9 @@ class TerminalReplay(unittest.TestCase):
             self.addCleanup(guard.stop)
         self.time = 0
         self.rollout = Mock()
+        self.rollout.stat.return_value.st_size = 1024
         self.rollout.stat.return_value.st_mtime_ns = 7
+        self.version = (1024, 7)
         self.locks = Mock()
         self.new = Path("01234567-89ab-7000-8000-000000000002.lock")
         self.sent = []
@@ -79,7 +81,7 @@ class TerminalReplay(unittest.TestCase):
     def test_delayed_redraw_then_current_worktree(self):
         self.picker = PICKER
         with patch.object(tab, "screen", side_effect=lambda: IDLE if self.time > 4 else (0, [], [])):
-            self.assertEqual(tab.wait_for_composer(42, MODEL, self.rollout, 7), 0)
+            self.assertEqual(tab.wait_for_composer(42, MODEL, self.rollout, self.version), 0)
         self.assertEqual(tab.switch(42, self.locks, MODEL, "交接内容"), 0)
         self.assertEqual(self.sent, ["/new", "\r", "\r", "交接内容", "\r"])
 
@@ -119,7 +121,7 @@ class TerminalReplay(unittest.TestCase):
                 self.picker = picker
                 self.locks.glob.return_value = []
                 with patch.object(tab, "screen", side_effect=redraw):
-                    self.assertEqual(tab.wait_for_composer(42, MODEL, self.rollout, 7), 0)
+                    self.assertEqual(tab.wait_for_composer(42, MODEL, self.rollout, self.version), 0)
                     self.assertEqual(tab.switch(42, self.locks, MODEL, prompt), 0)
                 self.assertEqual(self.sent, ["/new", "\r"] + (["\r"] if picker else []) + [prompt, "\r"])
 
@@ -150,7 +152,7 @@ class TerminalReplay(unittest.TestCase):
             return with_sidebar((x, rows, footer), 36 if not self.sent else 42)
 
         with patch.object(tab, "screen", side_effect=redraw):
-            self.assertEqual(tab.wait_for_composer(42, MODEL, self.rollout, 7), 0)
+            self.assertEqual(tab.wait_for_composer(42, MODEL, self.rollout, self.version), 0)
             self.assertEqual(tab.switch(42, self.locks, MODEL, "交接内容"), 0)
         self.assertEqual(self.sent, ["/new", "\r", "\r", "交接内容", "\r"])
 
@@ -189,7 +191,7 @@ class TerminalReplay(unittest.TestCase):
             self.frame = IDLE
             self.locks.glob.return_value = []
             with patch.object(tab, "screen", side_effect=redraw):
-                self.assertEqual(tab.wait_for_composer(42, MODEL, self.rollout, 7), 0)
+                self.assertEqual(tab.wait_for_composer(42, MODEL, self.rollout, self.version), 0)
                 self.assertEqual(tab.switch(42, self.locks, MODEL, prompt), 0)
             self.assertEqual(self.sent, ["/new", "\r"] + (["\r"] if self.picker else []) + [prompt, "\r"])
 
@@ -384,8 +386,44 @@ class TerminalReplay(unittest.TestCase):
     def test_draft_new_activity_or_other_model_cancels(self):
         for self.frame in [(5, [ERROR, "› 草稿"], []), (2, [EMPTY], []),
                            (2, [ERROR, EMPTY], ["→ other/model"]), IDLE]:
-            version = 6 if self.frame == IDLE else 7
+            version = (1024, 6) if self.frame == IDLE else self.version
             self.assertNotEqual(tab.wait_for_composer(42, MODEL, self.rollout, version), 0)
+        self.assertEqual(self.sent, [])
+
+    def prepare(self, current=lambda: True, brief=None):
+        return tab.prepare_handoff(42, self.locks, MODEL, self.rollout, self.version,
+                                   brief or {"source": "old"}, current)
+
+    def test_background_limit_never_types_in_the_foreground_session(self):
+        self.locks.glob.return_value = [self.new]
+        for label in (MODEL, "other/model"):
+            self.frame = with_sidebar((2, ["another conversation", EMPTY], ["", label]))
+            self.assertEqual(self.prepare(), tab.BACKGROUND)
+        self.assertEqual(self.sent, [])
+
+    def test_background_fallback_rechecks_owner_and_rollout_size(self):
+        self.frame = (2, [EMPTY], ["", MODEL])
+        self.assertEqual(self.prepare(Mock(side_effect=[True, False])), tab.CHANGED)
+        self.rollout.stat.return_value.st_size += 1
+        self.assertEqual(self.prepare(), tab.CHANGED)
+        self.assertEqual(self.sent, [])
+
+    def test_background_draft_or_sidebar_focus_does_not_open_a_tab(self):
+        self.locks.glob.return_value = [self.new]
+        for self.frame in [(4, ["› draft"], ["other/model"]), (4, ["› draft"], [MODEL]),
+                           (-1, [EMPTY], [MODEL]), (0, [], [])]:
+            self.assertIn(self.prepare(), (tab.NOT_EMPTY, tab.NOT_FOCUSED, tab.LAYOUT))
+        self.assertEqual(self.sent, [])
+
+    def test_two_matching_errors_require_evidence_from_this_thread(self):
+        self.locks.glob.return_value = [self.new]
+        progress = "Last update for the current handoff about the completed work."
+        brief = {"source": "old", "progress": [{"text": progress, "source": "old"}]}
+        self.assertEqual(self.prepare(brief=brief), tab.BACKGROUND)
+        self.frame = (2, [progress[:32], progress[32:], ERROR, EMPTY], [MODEL])
+        self.assertEqual(self.prepare(brief=brief), 0)
+        brief["progress"][0]["source"] = "parent"
+        self.assertEqual(self.prepare(brief=brief), tab.BACKGROUND)
         self.assertEqual(self.sent, [])
 
     def test_no_repeat_enter_while_picker_still_visible(self):

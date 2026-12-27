@@ -53,6 +53,7 @@ export function followUsage(file, consume, onSuccess) {
 
 let timer, until, delay, current, settings
 const pending = new Map()
+const running = new Map()
 const checked = new Set()
 const cleaning = new Map()
 
@@ -77,15 +78,28 @@ function scheduleCleanup(reader) {
 
 function schedule(request) {
   if (!settings.enabled || !settings.providers.has(request.provider)) return
+  const prior = running.get(request.id)
+  if (prior && prior.ended >= request.ended) return
+  if (prior) prior.cancelled = true
   clearTimeout(pending.get(request.id))
   const task = setTimeout(async () => {
+    // Wait for the previous turn to release its launch.lock. A second 400
+    // from a real follow-up must not be lost as a duplicate.
+    if (prior) await prior.done.catch(() => {}) // logged by the original job
+    if (pending.get(request.id) !== task) return
     pending.delete(request.id)
     if (!settings.enabled || !settings.providers.has(request.provider)) return
+    const job = { ended: request.ended, cancelled: false }
+    running.set(request.id, job)
     try {
-      const status = await transfer(home, { ...request, tabMode: settings.tabMode, askBranch: settings.askBranch })
+      job.done = transfer(home, { ...request, tabMode: settings.tabMode, askBranch: settings.askBranch,
+        active: () => !job.cancelled && settings.enabled && settings.providers.has(request.provider) })
+      const status = await job.done
       console.info('[pirten-handoff]', request.id.slice(0, 8), status)
     } catch (error) {
       logError(error)
+    } finally {
+      if (running.get(request.id) === job) running.delete(request.id)
     }
   }, delay)
   pending.set(request.id, task)
@@ -97,6 +111,7 @@ function stop() {
   timer = undefined
   for (const task of pending.values()) clearTimeout(task)
   pending.clear()
+  for (const job of running.values()) job.cancelled = true
   for (const task of cleaning.values()) clearTimeout(task)
   cleaning.clear()
 }
@@ -105,9 +120,11 @@ export function onRequest(_body, ctx) {
   if (process.platform !== 'win32' || ctx.protocol !== 'responses' || (ctx.agent && ctx.agent !== 'codex')) return
   // A new turn takes priority over a delayed transfer, even if the new turn
   // goes to a different model and hasn't appeared in the usage log yet.
-  if (ctx.session && !ctx.kind && pending.has(ctx.session)) {
+  if (ctx.session && !ctx.kind) {
     clearTimeout(pending.get(ctx.session))
     pending.delete(ctx.session)
+    const job = running.get(ctx.session)
+    if (job) job.cancelled = true
   }
   const providers = selectedProviders(ctx.options)
   settings = {
@@ -131,7 +148,7 @@ export function onRequest(_body, ctx) {
     let busy = false
     timer = setInterval(async () => {
       if (busy) return
-      if (Date.now() > until && !pending.size) return stop()
+      if (Date.now() > until && !pending.size && !running.size) return stop()
       busy = true
       try {
         if (key === current) await readNew(Date.now(), providers)

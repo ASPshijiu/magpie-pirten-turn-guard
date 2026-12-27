@@ -1,7 +1,8 @@
 import { existsSync } from 'node:fs'
-import { mkdir, stat, writeFile, unlink } from 'node:fs/promises'
+import { mkdir, readFile, stat, writeFile, unlink } from 'node:fs/promises'
 import { execFile, spawn } from 'node:child_process'
 import { promisify } from 'node:util'
+import { setTimeout as sleep } from 'node:timers/promises'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { branchPrompt, findRollout, isModelRoute, promptFor, readHandoff } from './handoff.mjs'
@@ -89,10 +90,11 @@ function switchTab(turn, brief, saved, askBranch) {
 // Windows. Accept one numeric diagnostic only, never print raw stderr.
 const ioStages = ['open-output', 'geometry', 'read', 'open-input', 'write', 'file', 'cursor']
 export function helperResult(code, diagnostic) {
-  const stage = ioStages[code - 31]
+  const preflight = code >= 41 && code <= 47
+  const stage = ioStages[code - (preflight ? 41 : 31)]
   if (!stage) return code
   const number = /^pirten-win32=(\d{1,10})$/.exec(diagnostic.trim())
-  return 'terminal-io-' + stage + (number ? '-' + number[1] : '')
+  return (preflight ? 'terminal-io-before-' : 'terminal-io-') + stage + (number ? '-' + number[1] : '')
 }
 
 // Only fixed labels leave the helper. Never log terminal rows or drafts.
@@ -110,7 +112,8 @@ const switchFailures = new Map([
   [24, 'session-changed'],
   [25, 'composer-not-focused'],
   [26, 'python-missing'],
-  [27, 'terminal-io-error']
+  [27, 'terminal-io-error'],
+  [29, 'terminal-attach-retry']
 ])
 
 export async function launchHandoff(turn, brief, file, options = {}, same = switchTab, separate = openTerminal) {
@@ -118,8 +121,13 @@ export async function launchHandoff(turn, brief, file, options = {}, same = swit
   if (options.tabMode !== 'new') {
     const code = await same(turn, brief, file, askBranch)
     if (code === 0) return 'same-tab'
-    // A closed terminal and a temporarily unavailable one look alike.
-    // Only an explicit new-tab preference permits opening another window.
+    // Only the helper can prove a live background source, before sending
+    // any keys. Never launch on a generic timeout or a partial switch.
+    if (code === 28) {
+      if (!options.backgroundCurrent || !await options.backgroundCurrent()) return 'session-changed'
+      await separate(turn, brief, file, askBranch)
+      return 'background-tab'
+    }
     if (code === 11) return 'busy'
     if (switchFailures.has(code)) return switchFailures.get(code)
     if (typeof code === 'string' && code.startsWith('terminal-io-')) return code
@@ -130,7 +138,27 @@ export async function launchHandoff(turn, brief, file, options = {}, same = swit
   return 'new-tab'
 }
 
-export async function transfer(home, request, launch = launchHandoff) {
+// Retry only failures that occurred BEFORE the first key. Keep the same
+// exclusive launch.lock across retries. No second attempt after /new or wt.
+const retryable = new Set(['layout-unrecognized', 'composer-not-empty',
+  'composer-not-focused', 'limit-not-visible', 'model-mismatch', 'terminal-attach-retry'])
+
+export async function launchPending(turn, brief, saved, options, launch = launchHandoff,
+    pause = sleep, now = Date.now) {
+  const deadline = now() + 5 * 60_000
+  let delay = 2000
+  for (;;) {
+    if (!await options.current()) return 'session-changed'
+    const status = await launch(turn, brief, saved, options)
+    if (!retryable.has(status) && !/^terminal-io-before-/.test(status)) return status
+    if (now() + delay >= deadline) return status
+    await pause(delay)
+    if (now() >= deadline) return status
+    delay = Math.min(delay * 2, 15000)
+  }
+}
+
+export async function transfer(home, request, launch = launchPending) {
   const file = await findRollout(home, request.id)
   if (!file) return 'missing'
   const result = await readHandoff(home, file, request)
@@ -141,28 +169,49 @@ export async function transfer(home, request, launch = launchHandoff) {
   await mkdir(folder, { recursive: true, mode: 0o700 })
   const saved = path.join(folder, 'brief.json')
   const lock = path.join(folder, 'launch.lock')
+  const owner = String(process.pid)
+  async function release() {
+    // cleanupReadBrief may already have replaced the PID with the receipt
+    // for a reader that took over while this attempt was waiting.
+    if (await readFile(lock, 'utf8') === owner) await unlink(lock)
+  }
   try {
-    await writeFile(lock, String(process.pid), { flag: 'wx', mode: 0o600 })
+    await writeFile(lock, owner, { flag: 'wx', mode: 0o600 })
   } catch (error) {
     if (error.code === 'EEXIST') return 'duplicate'
     throw error
   }
   try {
     brief.gitBranch = await currentBranch(brief.cwd)
+    brief.sourceBytes = version.size
     await writeFile(saved, JSON.stringify(brief, null, 2), { mode: 0o600 })
-    const current = await stat(file)
-    if (current.size !== version.size || current.mtimeMs !== version.mtimeMs) {
-      await unlink(lock)
+    async function current() {
+      const info = await stat(file)
+      return info.size === version.size && info.mtimeMs === version.mtimeMs &&
+        (!request.active || request.active())
+    }
+    async function backgroundCurrent() {
+      const writer = path.join(home, 'thread-writer-locks', request.id + '.lock')
+      if (!existsSync(writer) || !await current()) return false
+      // Revalidate the last turn and its exact error after the console wait.
+      // A visible pane, or a 400 on its own, is never sufficient evidence.
+      const latest = await readHandoff(home, file, request)
+      if (!latest || latest.brief.stoppedAt !== brief.stoppedAt || latest.turn.turn_id !== turn.turn_id) return false
+      return await readFile(lock, 'utf8') === owner && await current() && existsSync(writer) && existsSync(saved)
+    }
+    if (!await current()) {
+      await release()
       return 'continued'
     }
-    const status = await launch(turn, brief, saved, { tabMode: request.tabMode, askBranch: request.askBranch === true })
+    const status = await launch(turn, brief, saved, { tabMode: request.tabMode, askBranch: request.askBranch === true,
+      current, backgroundCurrent })
     const helperFailure = typeof status === 'string' && /^(?:terminal-io-|helper-)/.test(status)
     if (status === 'busy' || helperFailure || [...switchFailures.values()].includes(status)) {
-      await unlink(lock)
+      await release()
     }
     return status ?? 'launched'
   } catch (error) {
-    await unlink(lock)
+    await release()
     throw error
   }
 }

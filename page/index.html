@@ -34,7 +34,7 @@
       <label>
         <span>新会话打开位置</span>
         <select id="tabMode">
-          <option value="same">当前标签页</option>
+          <option value="same">优先当前，后台另开标签页</option>
           <option value="new">新标签页</option>
         </select>
       </label>
@@ -55,7 +55,7 @@
     </details>
     <details>
       <summary>新会话会接到哪些内容？</summary>
-      <p>选择当前标签页时，插件会等原终端空闲，再用 <code>/new</code> 接续。原终端已关闭、正在输入或已收到新指令时，取消本次接续。</p>
+      <p>优先在当前标签页用 <code>/new</code> 接续。后台会话达到上限时，插件会核对原会话记录，另开标签页继续。输入框有草稿时会等待，原会话已有新消息或已关闭时会停止。</p>
       <p>Codex 自动加载项目指令和环境信息。插件在本机读取 Git 分支，默认只发一条交接提示。开启额外提问后，先发「查询当前git分支」，等回答结束再发交接提示。</p>
       <p>交接文件暂存在 Codex 数据目录下的 <code>pirten-handoff</code> 文件夹。新会话完整读取并继续工作后，插件会自动删除这份文件。</p>
     </details>

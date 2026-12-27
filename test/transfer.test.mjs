@@ -5,7 +5,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { branchPrompt, candidate, cleanupReadBrief, promptFor } from '../handoff.mjs'
 import { followUsage } from '../pirten.hooks.mjs'
-import { helperResult, launchHandoff, terminalArgs, transfer } from '../launch.mjs'
+import { helperResult, launchHandoff, launchPending, terminalArgs, transfer } from '../launch.mjs'
 
 const time = new Date(2026, 0, 1, 12)
 const stamp = time.getTime().toString(16).padStart(12, '0')
@@ -217,6 +217,82 @@ test('Only explicit new-tab mode can start another terminal after the original c
   assert.equal(await launchHandoff(turn, brief, 'brief.json', {tabMode:'new'}, unexpected, separate), 'new-tab')
   assert.equal(await launchHandoff(turn, brief, 'brief.json', {tabMode:'same'}, () => 10, separate), 'terminal-unavailable')
   assert.equal(count, 1)
+})
+
+test('A verified background limit opens just one tab with the same source, model and cwd', async t => {
+  const {home} = await fixture(t)
+  const opened = []
+  const writer = path.join(home, 'thread-writer-locks', id + '.lock')
+  await mkdir(path.dirname(writer))
+  await writeFile(writer, '')
+  const fallback = (turn, brief, file, options) =>
+    launchHandoff(turn, brief, file, options, () => 28, (turn, brief, file, ask) => {
+      opened.push(terminalArgs(turn, brief, file, ['codex.exe'], ask))
+    })
+  const [a, b] = await Promise.all([transfer(home, request, fallback), transfer(home, request, fallback)])
+  assert.deepEqual([a,b].sort(), ['background-tab', 'duplicate'])
+  assert.equal(opened.length, 1)
+  const args = opened[0]
+  assert.equal(args[args.indexOf('-C') + 1], home)
+  assert.equal(args[args.indexOf('-m') + 1], request.model)
+  assert.equal(args.at(-1), promptFor(id, path.join(home, 'pirten-handoff', id, 'brief.json')))
+  assert.equal(await transfer(home, request, fallback), 'duplicate')
+})
+
+test('Cancel the background launch when the source closes, changes or a new request arrives', async t => {
+  const {home, file} = await fixture(t)
+  const writer = path.join(home, 'thread-writer-locks', id + '.lock')
+  const run = async (act, active) => transfer(home, {...request, active}, (turn, brief, saved, options) =>
+    launchHandoff(turn, brief, saved, options, async () => {
+      await act()
+      return 28
+    }, () => assert.fail('must not open a new tab')))
+  assert.equal(await run(() => {}), 'session-changed')
+  await mkdir(path.dirname(writer))
+  await writeFile(writer, '')
+  let active = true
+  assert.equal(await run(() => { active = false }, () => active), 'session-changed')
+  assert.equal(await run(() => appendFile(file, started)), 'session-changed')
+})
+
+test('Draft and layout waits keep the lock, cancel on activity and never retry after key input', async t => {
+  const {home} = await fixture(t)
+  const run = (turn, brief, saved, options) => {
+    const states = ['composer-not-empty', 'layout-unrecognized', helperResult(43, 'pirten-win32=6'), 'same-tab']
+    return launchPending(turn, brief, saved, options, () => states.shift(), async () => {
+      assert.equal(await transfer(home, request, () => assert.fail('duplicate launch')), 'duplicate')
+    })
+  }
+  assert.equal(await transfer(home, request, run), 'same-tab')
+  const opts = {current: () => true}
+  for (const status of ['new-command-not-recognized', 'new-thread-not-found', 'terminal-io-write-5', 'terminal-io-read-6',
+      'handoff-text-unconfirmed', 'new-composer-not-ready', 'terminal-unavailable']) {
+    assert.equal(await launchPending({}, {}, '', opts, () => status, () => assert.fail('retry')), status)
+  }
+  let attempts = 0, clock = 0
+  const result = await launchPending({}, {}, '', opts, () => {
+    attempts++
+    return 'composer-not-empty'
+  }, async delay => { clock += delay }, () => clock)
+  assert.equal(result, 'composer-not-empty')
+  assert.ok(attempts > 1 && clock < 300000)
+})
+
+test('A completed handoff receipt survives a waiting job and prevents another launch', async t => {
+  const {home} = await fixture(t)
+  const writer = path.join(home, 'thread-writer-locks', id + '.lock')
+  await mkdir(path.dirname(writer))
+  await writeFile(writer, '')
+  const receipt = JSON.stringify({reader:'already-received', digest:'saved'})
+  const lock = path.join(home, 'pirten-handoff', id, 'launch.lock')
+  const result = await transfer(home, request, (turn, brief, saved, options) =>
+    launchHandoff(turn, brief, saved, options, async () => {
+      await writeFile(lock, receipt)
+      return 28
+    }, () => assert.fail('already received')))
+  assert.equal(result, 'session-changed')
+  assert.equal(await readFile(lock, 'utf8'), receipt)
+  assert.equal(await transfer(home, request, () => assert.fail('already completed')), 'duplicate')
 })
 
 test('only an explicit boolean enables the branch question in either launch mode', async t => {

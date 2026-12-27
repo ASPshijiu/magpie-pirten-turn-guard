@@ -29,6 +29,8 @@ NOT_EMPTY = 22
 NO_LIMIT = 23
 CHANGED = 24
 NOT_FOCUSED = 25
+BACKGROUND = 28  # source still open, no keystrokes sent, use an independent tab
+ATTACH_RETRY = 29
 DIVIDERS = "│┃║▏▕"
 SIDEBAR_HINT = "ctrl+x a focus Command Center"
 IO_STAGES = {"output": 1, "geometry": 2, "read": 3, "input": 4, "write": 5, "file": 6, "cursor": 7}
@@ -112,7 +114,7 @@ def checked(stage, function, *args):
     return result
 
 
-def io_failure(stage, code):
+def io_failure(stage, code, before_input=False):
     # Bun exposes only the low byte of a child's status. Keep the operation
     # in that byte and send the Win32 number separately, with no user text.
     if sys.stderr and not sys.stderr.isatty():
@@ -120,7 +122,7 @@ def io_failure(stage, code):
             print("pirten-win32=" + str(code & 0xffffffff), file=sys.stderr, flush=True)
         except OSError:
             pass
-    return 30 + IO_STAGES[stage]
+    return (40 if before_input else 30) + IO_STAGES[stage]
 
 
 def attached(pid):
@@ -366,6 +368,12 @@ def current_worktree_selected(frame):
     )
 
 
+def rollout_version(rollout):
+    # Windows can defer updating the write time until a writer closes.
+    info = rollout.stat()
+    return info.st_size, info.st_mtime_ns
+
+
 def wait_for_composer(pid, model, rollout, version):
     # A background terminal can lag behind the completed Codex log entry.
     # Recheck the same error without submitting any message or retrying the API.
@@ -375,7 +383,7 @@ def wait_for_composer(pid, model, rollout, version):
     while time.monotonic() < deadline:
         if not attached(pid):
             return UNAVAILABLE
-        if rollout.stat().st_mtime_ns != version:
+        if rollout_version(rollout) != version:
             return CHANGED
         frame = screen()
         status = composer_status(frame, model, check_error=True)
@@ -385,6 +393,62 @@ def wait_for_composer(pid, model, rollout, version):
         reason = status or LAYOUT
         time.sleep(0.2)
     return reason
+
+
+def shared_process(pid, locks, sid):
+    # Command Center may keep multiple thread writers in one CLI process.
+    return any(p.stem != sid and UUID.fullmatch(p.stem) and codex_owner(p) == pid
+               for p in locks.glob("*.lock"))
+
+
+def shows_source(frame, brief):
+    # A matching model and the standard limit text alone cannot distinguish
+    # two failed sessions. Compare only recent text from this exact thread.
+    _, rows, _ = conversation(frame)
+    history = "".join("".join(rows[:-1]).split())
+    for item in reversed(brief.get("progress", [])):
+        if item.get("source") == brief["source"]:
+            text = "".join(item.get("text", "").split())
+            if len(text) >= 24:
+                return text[:64] in history
+    return False
+
+
+def target_status(frame, model, brief, shared, timed_out):
+    status = composer_status(frame, model, check_error=True)
+    if status == 0:
+        if shared and not shows_source(frame, brief):
+            return BACKGROUND
+        return 0
+    if not timed_out or status not in (NO_LIMIT, WRONG_MODEL):
+        return status
+    # Do not type into the visible conversation. Only an empty, idle pane
+    # qualifies; a draft or focus in the sidebar stays pending.
+    x, rows, _ = conversation(frame)
+    if not rows or rows[-1].strip() != "› Ask Codex to do anything":
+        return NOT_EMPTY
+    if x != rows[-1].index("›") + 2:
+        return NOT_FOCUSED
+    if status == WRONG_MODEL and not shared:
+        return WRONG_MODEL
+    return BACKGROUND
+
+
+def prepare_handoff(pid, locks, model, rollout, version, brief, current):
+    reason = wait_for_composer(pid, model, rollout, version)
+    if reason not in (0, NO_LIMIT, WRONG_MODEL):
+        return reason
+    shared = shared_process(pid, locks, brief["source"])
+    if not current():
+        return CHANGED
+    status = target_status(screen(), model, brief, shared, reason != 0)
+    if status == BACKGROUND:
+        time.sleep(0.2)
+        if not current():
+            return CHANGED
+        if target_status(screen(), model, brief, shared, reason != 0) != BACKGROUND:
+            return LAYOUT
+    return status
 
 
 def send(pid, text):
@@ -494,13 +558,16 @@ def queued_handoff(pid, lock, model, question, prompt):
     return BUSY
 
 
-def switch(pid, locks, model, prompt, still_current=lambda: True, *, question=None):
+def switch(pid, locks, model, prompt, still_current=lambda: True, *, question=None, brief=None):
     before = set(locks.glob("*.lock"))
     if not still_current():
         return BUSY
     # Resolving the writer can take time. The user may have focused the
     # sidebar or started a draft since the last stable frame.
-    status = composer_status(screen(), model, check_error=True)
+    shared = brief is not None and shared_process(pid, locks, brief["source"])
+    if shared and not still_current():
+        return CHANGED
+    status = target_status(screen(), model, brief, shared, False)
     if status:
         return status
     send(pid, "/new")
@@ -586,26 +653,31 @@ def main(saved, model, prompt, question=None, command=()):
     locks = saved.parents[2] / "thread-writer-locks"
     if command:
         return new_tab(command, locks, model, question, prompt)
-    version = rollout.stat().st_mtime_ns
+    version = rollout_version(rollout)
+    if brief.get("sourceBytes", version[0]) != version[0]:
+        return CHANGED
     pid = codex_owner(rollout)
     if not pid or codex_owner(locks / (sid + ".lock")) != pid:
         return UNAVAILABLE
     kernel.FreeConsole()
     if not kernel.AttachConsole(pid):
-        return UNAVAILABLE
+        return ATTACH_RETRY
     try:
-        reason = wait_for_composer(pid, model, rollout, version)
-        if reason:
-            return reason
-
         def still_current():
             return (
                 attached(pid)
                 and codex_owner(locks / (sid + ".lock")) == pid
-                and rollout.stat().st_mtime_ns == version
+                and codex_owner(rollout) == pid
+                and rollout_version(rollout) == version
             )
 
-        return switch(pid, locks, model, prompt, still_current, question=question)
+        try:
+            reason = prepare_handoff(pid, locks, model, rollout, version, brief, still_current)
+        except ConsoleError as exc:
+            return io_failure(exc.stage, exc.code, before_input=True)
+        if reason:
+            return reason
+        return switch(pid, locks, model, prompt, still_current, question=question, brief=brief)
     finally:
         kernel.FreeConsole()
 
