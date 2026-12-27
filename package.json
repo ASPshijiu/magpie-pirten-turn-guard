@@ -26,5 +26,10 @@
       "file": "page/index.html"
     }
   },
-  "scripts": { "test": "node --test test/*.test.mjs" }
+  "scripts": {
+    "test": "npm run test:unit && npm run test:history",
+    "test:unit": "node --test test/*.test.mjs",
+    "test:history": "node --test test/history-replay.local.mjs",
+    "test:all": "npm test"
+  }
 }
