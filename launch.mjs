@@ -1,4 +1,4 @@
-import { existsSync, rmSync } from 'node:fs'
+import { existsSync, unlinkSync } from 'node:fs'
 import { mkdir, readFile, readdir, rm, stat, writeFile, unlink } from 'node:fs/promises'
 import { execFile, spawn } from 'node:child_process'
 import { promisify } from 'node:util'
@@ -83,7 +83,6 @@ export function openTerminal(turn, brief, file, askBranch = false) {
   if (!codex || !existsSync(wt)) throw new Error('cli-missing')
   // Fall back to a direct handoff if the optional queue helper is unavailable.
   const args = terminalArgs(turn, brief, file, codex, askBranch === true && existsSync(python))
-  rmSync(unsentMarker(file), { force: true })
   return new Promise((resolve, reject) => {
     const child = spawn(wt, args, { stdio: 'ignore', windowsHide: true, shell: false })
     child.once('error', reject)
@@ -103,7 +102,12 @@ function switchTab(turn, brief, saved, askBranch, provider, resume = '') {
       if (diagnostic.length < 64) diagnostic += chunk.subarray(0, 64).toString('ascii')
     })
     child.once('error', reject)
-    child.once('close', code => resolve(helperResult(code, diagnostic)))
+    child.once('close', code => {
+      // Cursor column, rows above and below. Explains a rejected screen.
+      const shape = /^pirten-frame=-?\d+,\d+,\d+/.exec(diagnostic)
+      if (shape) console.warn('[pirten-handoff]', shape[0])
+      resolve(helperResult(code, diagnostic))
+    })
   })
 }
 
@@ -141,6 +145,11 @@ const switchFailures = new Map([
 
 export async function launchHandoff(turn, brief, file, options = {}, same = switchTab, separate = openTerminal) {
   const askBranch = options.askBranch === true
+  async function startTab(status) {
+    if (options.claimTab && !options.claimTab()) return 'duplicate'
+    await separate(turn, brief, file, askBranch)
+    return status
+  }
   if (options.tabMode !== 'new') {
     const code = await same(turn, brief, file, askBranch, options.provider)
     if (code === 0) return 'same-tab'
@@ -148,8 +157,7 @@ export async function launchHandoff(turn, brief, file, options = {}, same = swit
     // any keys. Never launch on a generic timeout or a partial switch.
     if (code === 28) {
       if (!options.backgroundCurrent || !await options.backgroundCurrent()) return 'session-changed'
-      await separate(turn, brief, file, askBranch)
-      return 'background-tab'
+      return startTab('background-tab')
     }
     if (code === 11) return 'busy'
     if (switchFailures.has(code)) return switchFailures.get(code)
@@ -157,8 +165,7 @@ export async function launchHandoff(turn, brief, file, options = {}, same = swit
     if (code === 12) throw new Error('same-tab-incomplete')
     return Number.isInteger(code) ? 'helper-exit-' + code : 'helper-stopped'
   }
-  await separate(turn, brief, file, askBranch)
-  return 'new-tab'
+  return startTab('new-tab')
 }
 
 // Retry only failures that occurred BEFORE the first key. Keep the same
@@ -238,6 +245,17 @@ export async function transfer(home, request, launch = launchPending) {
       return info.size === version.size && info.mtimeMs === version.mtimeMs &&
         (!request.active || request.active())
     }
+    function claimTab() {
+      // Compete with claim_typing() in the helper using a single atomic unlink.
+      // A surviving helper may have claimed it during the last source check.
+      try {
+        unlinkSync(unsentMarker(saved))
+        return true
+      } catch (error) {
+        if (error.code === 'ENOENT') return false
+        throw error
+      }
+    }
     async function backgroundCurrent() {
       const writer = path.join(home, 'thread-writer-locks', request.id + '.lock')
       if (!existsSync(writer) || !await current()) return false
@@ -252,7 +270,7 @@ export async function transfer(home, request, launch = launchPending) {
       return 'continued'
     }
     const status = await launch(turn, brief, saved, { provider: request.provider, tabMode: request.tabMode, askBranch: request.askBranch === true,
-      current, refresh, backgroundCurrent })
+      current, refresh, backgroundCurrent, claimTab })
     const helperFailure = typeof status === 'string' && /^(?:terminal-io-|helper-)/.test(status)
     if (status === 'busy' || helperFailure || [...switchFailures.values()].includes(status)) {
       await release()

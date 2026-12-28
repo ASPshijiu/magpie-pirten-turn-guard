@@ -349,6 +349,24 @@ test('A verified background limit opens just one tab with the same source, model
   assert.equal(await transfer(home, request, fallback), 'duplicate')
 })
 
+test('A helper that already claimed the first key also blocks a separate tab', async t => {
+  for (const tabMode of ['same', 'new']) {
+    const {home} = await fixture(t)
+    const writer = path.join(home, 'thread-writer-locks', id + '.lock')
+    await mkdir(path.dirname(writer))
+    await writeFile(writer, '')
+    let opened = 0
+    const result = await transfer(home, {...request, tabMode}, async (turn, brief, file, options) => {
+      const marker = path.join(path.dirname(file), 'launch.unsent')
+      await rm(marker) // Simulate a surviving helper taking the marker first.
+      return launchHandoff(turn, brief, file, options, () => 28, () => { opened++ })
+    })
+    assert.equal(result, 'duplicate')
+    assert.equal(opened, 0)
+    assert.equal(await transfer(home, request, () => assert.fail('claimed')), 'duplicate')
+  }
+})
+
 test('Cancel the background launch when the source closes, changes or a new request arrives', async t => {
   const {home, file} = await fixture(t)
   const writer = path.join(home, 'thread-writer-locks', id + '.lock')

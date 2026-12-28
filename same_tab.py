@@ -266,14 +266,62 @@ def classic_footer(line):
                     r"\d+(?:\.\d+)?(?:%|/\d+)(?:\s|$)", line, re.I) is not None
 
 
+def known_status_row(line):
+    """When inferring the input position, account for every row below it."""
+    text = line.strip()
+    shortcut = r"(?:← for agents\s*·\s*)?\? for shortcuts"
+    warning = r"⚠\ufe0f?\s*\d+ warnings?\s*·\s*f2 to view"
+    return (not text or re.fullmatch(shortcut + r"(?:\s+" + warning + r")?", text)
+            or re.fullmatch(warning, text)
+            or re.fullmatch(r"GPT-[\w. -]+ · [\w. -]+ · .+", text)
+            or re.fullmatch(r"(?:→\s*)?[\w.-]+(?:/[\w.-]+)+", text)
+            or (re.match(r"(?:→\s*)?workbuddy(?:-ai)?(?:/\S+)?\s+", text, re.I)
+                and re.search(r"\bcredits\s+\d+(?:\.\d+)?(?:%|/\d+)", text, re.I)))
+
+
+def parked_composer(x, rows, footer, expected=None):
+    """Locate the composer by its own lines when a repaint left the hidden
+    cursor elsewhere. None if the cursor is already inside it or unproven."""
+    pane_x, _, _ = conversation((x, rows, footer))
+    if not rows or pane_x < 0:
+        return None
+    left = x - pane_x
+    lines = rows + footer
+    pane = [line[left:] for line in lines]
+    start = next((i for i in reversed(range(len(pane))) if pane[i].lstrip().startswith("› ")), None)
+    if start is None or start < len(rows):
+        return None
+    end = start + 1
+    while end < len(pane) and pane[end].strip():
+        end += 1
+    if not all(known_status_row(line) for line in pane[end:]):
+        return None
+    caret = pane[start].index("›") + (6 if expected == "/new" else 2)
+    if expected == "/new":
+        proven = new_command_status(caret, pane[:end], require_menu=True) == 0
+    elif expected:
+        proven = matches_echo(pane[:end], expected)
+    elif left:
+        bottom = next((line for line in reversed(lines[end:]) if line.strip()), "")
+        proven = bottom[:left - 1].strip() == SIDEBAR_HINT
+    else:
+        proven = any(classic_footer(line) for line in pane[end:])
+    return (left + caret, lines[:end], lines[end:]) if proven else None
+
+
 def composer_frame(x, rows, footer, visible, expected=None):
     """Codex may draw a caret while Windows reports its hardware cursor hidden."""
     frame = x, rows, footer
     if visible:
         return frame
+    parked = parked_composer(x, rows, footer, expected)
+    if parked:
+        return parked
     pane_x, pane, status = conversation(frame)
     unfocused = -1, rows, footer
     if not pane or pane_x < 0:
+        return unfocused
+    if not all(known_status_row(line) for line in status):
         return unfocused
     # Only after this helper typed something. The slash menu and a filled
     # composer hide the idle sidebar shortcut. Keep the strict idle checks
@@ -419,6 +467,21 @@ def shared_process(pid, locks, sid):
     return bool(other_writers(pid, locks, sid))
 
 
+def extended_idle_footer(frame, model):
+    """Only extra spacing or a wrapped warning may extend the idle status area."""
+    x, rows, footer = conversation(frame)
+    if not rows or not any(line.strip() for line in footer[4:]):
+        return False
+    status = [line.strip() for line in footer if line.strip()]
+    if not 1 <= len(status) <= 4:
+        return False
+    if not all(known_status_row(line) for line in status):
+        return False
+    # Keep the standard caret, error and model checks. Only remove vertical padding.
+    return any(classic_footer(line) for line in status) and composer_status(
+        (x, rows, status), model, check_error=True) == 0
+
+
 def target_status(frame, model, shared, timed_out):
     status = composer_status(frame, model, check_error=True)
     if status == 0:
@@ -441,6 +504,17 @@ def target_status(frame, model, shared, timed_out):
 
 def prepare_handoff(pid, locks, model, rollout, version, brief, current):
     reason = wait_for_composer(pid, model, rollout, version)
+    if reason == LAYOUT:
+        # Never convert a generic timeout or a single redraw into permission
+        # to type. Both fresh frames must show the limit and an idle footer.
+        for delay in (0, 0.2):
+            if delay:
+                time.sleep(delay)
+            if not current():
+                return CHANGED
+            if not extended_idle_footer(screen(), model):
+                return LAYOUT
+        return BACKGROUND
     if reason not in (0, NO_LIMIT, WRONG_MODEL):
         return reason
     shared = shared_process(pid, locks, brief["source"])
@@ -797,6 +871,15 @@ def source_rollout(home, sid):
     return paths[0] if len(paths) == 1 else None
 
 
+def report_frame():
+    """Log the frame's shape after a failed check. Numbers only, never text."""
+    try:
+        x, above, below = screen()
+    except OSError:
+        return
+    print("pirten-frame=%d,%d,%d" % (x, len(above), len(below)), file=sys.stderr, flush=True)
+
+
 def main(saved, model, prompt, question=None, command=()):
     sid = saved.parent.name
     if not UUID.fullmatch(sid) or saved.name != "brief.json" or saved.parents[1].name != "pirten-handoff":
@@ -857,6 +940,7 @@ def main(saved, model, prompt, question=None, command=()):
         except ConsoleError as exc:
             return io_failure(exc.stage, exc.code, before_input=True)
         if reason:
+            report_frame()
             return reason
         return switch(pid, locks, model, prompt, still_current, question=question, brief=brief, marker=marker)
     finally:

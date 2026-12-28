@@ -479,6 +479,45 @@ class TerminalReplay(unittest.TestCase):
         self.assertFalse(tab.composer_matches(tab.composer_frame(2, rows, ["→ wrong/model"], False), MODEL))
         self.assertEqual(self.sent, [])
 
+    def test_hidden_cursor_left_in_the_transcript_does_not_hide_the_composer(self):
+        # A hidden cursor stays where Codex last repainted, which may be far
+        # above the composer. The composer is then found by its own lines.
+        history = ["• 正在做前后对照", "  ▾ Ran 3 commands", "    ▸ Ran one", "    ▸ Ran two",
+                   "    ▸ Ran three", "", ERROR, "", ""]
+        status = ["", "  GPT-6.3 Astra · pirten xhigh fast · D:\\demo · Clarify request",
+                  "  ← for agents · ? for shortcuts            ⚠ 1 warning · f2 to view"]
+        menu = "› /new  start a new chat during a conversation"
+        prompt = "【Pirten 自动接续】请用 UTF-8 读取交接文件，并继续原任务"
+
+        def seen(composer, expected=None, visible=False, footer=status):
+            lines = history + composer + footer
+            frame = tab.composer_frame(4, lines[:3], lines[3:], visible, expected)
+            return tab.composer_status(frame, MODEL, expected, check_error=expected is None)
+
+        self.assertEqual(seen([EMPTY]), 0)
+        self.assertEqual(seen([menu, "", "› /new"], "/new"), 0)
+        self.assertEqual(seen(["› " + prompt[:15], "  " + prompt[15:]], prompt), 0)
+        self.assertNotEqual(seen(["› 用户草稿"]), 0)
+        self.assertNotEqual(seen([EMPTY], visible=True), 0, "a visible cursor is where input goes")
+        self.assertNotEqual(seen([EMPTY], footer=["", "  enter select · esc back"]), 0)
+        self.assertNotEqual(seen([EMPTY, "• 后续回复", "", ""]), 0)
+
+    def test_hidden_cursor_rejects_stale_prompts_and_menus_under_the_input(self):
+        shortcut = '  ← for agents · ? for shortcuts     ⚠ 1 warning · f2 to view'
+        for extra in ['partial draft', '›', '› 草稿', 'enter select · esc back',
+                      '• 后续回复', 'draft ? for shortcuts', '→ other/model']:
+            for expected, entry in [(None, EMPTY), ('/new', '› /new'), ('交接内容', '› 交接内容')]:
+                with self.subTest(extra=extra, expected=expected):
+                    below = [ERROR, '› /new  start a new chat', '', entry, '', extra, shortcut]
+                    frame = tab.composer_frame(2, ['history'], below, False, expected)
+                    self.assertNotEqual(tab.composer_status(frame, MODEL, expected, expected is None), 0)
+        for x, rows, footer in [(2, [], [ERROR, EMPTY, '', shortcut]),
+                                (2, [ERROR, EMPTY], ['', '› draft', shortcut]),
+                                (2, [ERROR, EMPTY, '', shortcut], [])]:
+            frame = tab.composer_frame(x, rows, footer, False)
+            self.assertNotEqual(tab.composer_status(frame, MODEL, check_error=True), 0)
+        self.assertEqual(self.sent, [])
+
     def test_branch_question_is_opt_in_and_handoff_waits_for_completion(self):
         self.picker = None
         with patch.object(tab, "queued_handoff", return_value=0) as queue:
@@ -672,6 +711,40 @@ class TerminalReplay(unittest.TestCase):
         self.assertEqual(self.prepare(Mock(side_effect=[True, False])), tab.CHANGED)
         self.rollout.stat.return_value.st_size += 1
         self.assertEqual(self.prepare(), tab.CHANGED)
+        self.assertEqual(self.sent, [])
+
+    def test_tall_footer_only_allows_a_verified_separate_tab(self):
+        lines = ['■ pirten: 当前会话已达 100 轮上限，请新开会话继续',
+                 '(HTTP 400, invalid_request_error)', '', '', EMPTY]
+        status = ['', '  GPT-6.3 Astra · pirten xhigh fast · D:/demo · Clarify request',
+                  '  ← for agents · ? for shortcuts', '', '  ⚠ 1 warning · f2 to view']
+        idle = (2, lines, status)
+        for self.frame in (idle, with_sidebar(idle)):
+            before = self.time
+            self.assertEqual(tab.target_status(self.frame, MODEL, False, False), tab.LAYOUT)
+            self.assertEqual(self.prepare(), tab.BACKGROUND)
+            self.assertGreaterEqual(self.time - before, 30)
+        self.frame = idle
+        self.assertEqual(self.prepare(Mock(side_effect=[True, False])), tab.CHANGED)
+        with patch.object(tab, 'wait_for_composer', return_value=tab.LAYOUT):
+            for changed in (IDLE, (2, lines[:-1] + ['› draft'], status), (2, [EMPTY], status)):
+                with patch.object(tab, 'screen', side_effect=[idle, changed]):
+                    self.assertEqual(self.prepare(), tab.LAYOUT)
+            with patch.object(tab, 'screen', return_value=IDLE):
+                self.assertEqual(self.prepare(), tab.LAYOUT)
+        self.assertEqual(self.sent, [])
+
+    def test_tall_footer_never_approves_an_unknown_or_busy_screen(self):
+        rows = [ERROR, '', EMPTY]
+        status = ['', MODEL, '', '', '  ← for agents · ? for shortcuts']
+        for self.frame in [(2, rows, status + ['› draft']), (2, rows, status + ['  user text']),
+                           (2, rows, status + ['enter select · esc back']),
+                           (-1, rows, status), (4, rows, status), (2, [], rows + status),
+                           (2, [EMPTY], status), (2, rows, status + ['→ other/model']),
+                           (2, rows, ['', '', '', '', 'UNKNOWN']),
+                           (2, rows[:-1] + ['› 用户草稿'], status)]:
+            with self.subTest(frame=self.frame):
+                self.assertNotIn(self.prepare(), (0, tab.BACKGROUND))
         self.assertEqual(self.sent, [])
 
     def test_background_draft_or_sidebar_focus_does_not_open_a_tab(self):
