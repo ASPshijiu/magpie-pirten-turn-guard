@@ -5,7 +5,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { branchPrompt, candidate, cleanupReadBrief, promptFor } from '../handoff.mjs'
 import { followUsage } from '../pirten.hooks.mjs'
-import { helperResult, launchHandoff, launchPending, terminalArgs, transfer } from '../launch.mjs'
+import { helperResult, launchHandoff, launchPending, recoverWaiting, terminalArgs, transfer } from '../launch.mjs'
 
 const time = new Date(2026, 0, 1, 12)
 const stamp = time.getTime().toString(16).padStart(12, '0')
@@ -305,6 +305,8 @@ test('Use current tab by default. Never duplicate an in-progress switch or overw
   assert.equal(await transfer(home, request, current(11)), 'busy')
   assert.equal(await transfer(home, request, current(25)), 'composer-not-focused')
   assert.equal(await transfer(home, request, current(23)), 'limit-not-visible')
+  assert.equal(await transfer(home, request, current(18)), 'new-thread-active-or-closed')
+  assert.equal(await transfer(home, request, current(19)), 'new-writer-not-exclusive')
   assert.equal(await transfer(home, request, current(helperResult(33, 'pirten-win32=6'))), 'terminal-io-read-6')
   assert.equal(await transfer(home, request, current(helperResult(35, 'pirten-win32=5'))), 'terminal-io-write-5')
   assert.equal(await transfer(home, request, current(helperResult(37, 'pirten-win32=5\r\n'))), 'terminal-io-cursor-5')
@@ -373,7 +375,8 @@ test('Draft and layout waits keep the lock, cancel on activity and never retry a
   assert.equal(await transfer(home, request, run), 'same-tab')
   const opts = {current: () => true}
   for (const status of ['new-command-not-recognized', 'new-thread-not-found', 'terminal-io-write-5', 'terminal-io-read-6',
-      'handoff-text-unconfirmed', 'new-composer-not-ready', 'terminal-unavailable']) {
+      'handoff-text-unconfirmed', 'new-composer-not-ready', 'new-thread-active-or-closed',
+      'new-writer-not-exclusive', 'terminal-unavailable']) {
     assert.equal(await launchPending({}, {}, '', opts, () => status, () => assert.fail('retry')), status)
   }
   let attempts = 0, clock = 0
@@ -477,7 +480,32 @@ test('An unrelated conversation or a changed brief cannot trigger cleanup', asyn
   assert.equal(await readFile(saved, 'utf8'), replacement)
 })
 
-test('Wrapped exec output requires an exact read and a later response, then survives another handoff', async t => {
+test('Host recovery only resumes a recent saved replacement for an unchanged monitored source', async t => {
+  const {home, file} = await fixture(t)
+  await transfer(home, request, async () => 'same-tab')
+  const state = {provider:row.provider, model:request.model, owner:String(process.pid), target:id.slice(0,-1) + '6',
+    pid:1234, askBranch:true, created:+time}
+  const marker = path.join(home, 'pirten-handoff', id + '.waiting.json')
+  const check = async (change, expected = []) => {
+    await writeFile(marker, JSON.stringify({...state, ...change}))
+    const recovered = await recoverWaiting(home, new Set([row.provider]), async (turn, brief, saved, ask, provider, raw) => {
+      assert.equal(brief.source, id)
+      assert.equal(turn.model, request.model)
+      assert.equal(provider, row.provider)
+      assert.equal(ask, true)
+      assert.deepEqual(JSON.parse(raw), state)
+      return 0
+    }, +time + 65000)
+    assert.deepEqual(recovered, expected)
+  }
+  await check({}, [[id.slice(0,8), 'same-tab-recovered']])
+  for (const patch of [{created:+time-120000}, {provider:'other'}, {model:'other/route'},
+    {owner:'stale'}, {target:id}, {target:'../other'}, {pid:0}]) await check(patch)
+  await appendFile(file, user('我来继续'))
+  await check({})
+})
+
+for (const format of ['object', 'tuple']) test('Wrapped exec ' + format + ' requires an exact read and a later response, then survives another handoff', async t => {
   const {home, file, log} = await fixture(t)
   let saved
   await transfer(home, request, (turn, brief, path) => { saved = path })
@@ -487,7 +515,8 @@ test('Wrapped exec output requires an exact read and a later response, then surv
   const start = log.replace(id, reader).replace(user('继续检查，不要推送'), user(promptFor(id, saved)))
   const wrapped = value => record('response_item', {type:'custom_tool_call_output', output:[
     {type:'input_text', text:'Script completed'},
-    {type:'input_text', text:JSON.stringify({exit_code:0, output:value.replaceAll('\n','\r\n') + '\r\n'})}
+    {type:'input_text', text:JSON.stringify(format === 'tuple' ? [0, value + '\r\n', null] :
+      {exit_code:0, output:value.replaceAll('\n','\r\n') + '\r\n'})}
   ]})
   const reply = record('token_usage_record', {})
   await writeFile(next, start + wrapped(body.slice(0,-5)) + wrapped(body.replace('继续检查','错误内容')) + reply)

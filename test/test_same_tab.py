@@ -91,6 +91,155 @@ class TerminalReplay(unittest.TestCase):
         self.assertEqual(tab.switch(42, self.locks, MODEL, "交接内容"), 0)
         self.assertEqual(self.sent, ["/new", "\r", "交接内容", "\r"])
 
+    def test_tall_window_skips_only_padding_after_a_short_turn(self):
+        rows = ["› local-test", ERROR] + [""] * 24 + [EMPTY]
+        self.assertTrue(tab.composer_matches((2, rows, [MODEL]), MODEL, check_error=True))
+        rows[2:2] = ["other content"] * 18
+        self.assertFalse(tab.composer_matches((2, rows, [MODEL]), MODEL, check_error=True))
+
+    def welcome(self, path=r"~\Desktop\游戏题材候选库-100个", prompt=EMPTY):
+        return (2, ["  >_ OpenAI Codex (v0.180.0)", "     " + path, "  permissions: YOLO mode",
+                    "", "    ⠀⠉⢀⣀⠈⠉", "", prompt], ["", MODEL, "← for agents · ? for shortcuts"])
+
+    def outgoing(self):
+        old = Path("01234567-89ab-7000-8000-000000000001.lock")
+        self.locks.glob.return_value = [old, self.new]
+        self.frame = self.welcome()
+        return {"source": old.stem, "cwd": str(Path.home() / "Desktop" / "游戏题材候选库-100个")}
+
+    def test_same_directory_welcome_sends_once_while_old_writer_is_open(self):
+        brief = self.outgoing()
+        self.picker = None
+        self.frame = IDLE
+        self.locks.glob.return_value = self.locks.glob.return_value[:1]
+
+        def redraw(pid, text):
+            self.send(pid, text)
+            if self.sent == ["/new", "\r"]:
+                self.outgoing()
+            if text == "交接内容":
+                self.frame = self.welcome(prompt="› " + text)
+
+        with patch.object(tab, "send", side_effect=redraw):
+            self.assertEqual(tab.switch(42, self.locks, MODEL, "交接内容", brief=brief), 0)
+        self.assertLess(self.time, 5)
+        self.assertEqual(self.sent, ["/new", "\r", "交接内容", "\r"])
+
+    def test_welcome_requires_source_directory_no_history_and_no_third_writer(self):
+        brief = self.outgoing()
+        history = self.welcome()
+        history[1].insert(-1, "› 上一条消息")
+        for frame in (self.welcome(r"~\Desktop\其他项目"), history, self.welcome(prompt="› 用户草稿")):
+            self.frame = frame
+            self.assertFalse(tab.submit(42, self.locks, self.new, MODEL, "交接内容", replacement=brief))
+        self.frame = self.welcome()
+        self.locks.glob.return_value.append(Path("01234567-89ab-7000-8000-000000000003.lock"))
+        self.assertFalse(tab.submit(42, self.locks, self.new, MODEL, "交接内容", replacement=brief))
+        self.assertEqual(self.sent, [])
+
+    def test_welcome_user_turn_or_branch_query_never_uses_shared_writer(self):
+        brief = self.outgoing()
+        with patch.object(tab, "unstarted", return_value=False):
+            self.assertEqual(tab.finish_replacement(42, self.locks, self.new, MODEL, "交接内容", None,
+                                                    brief=brief), tab.NEW_THREAD_ACTIVE)
+        self.assertEqual(tab.finish_replacement(42, self.locks, self.new, MODEL, "交接内容", QUESTION,
+                                                brief=brief), tab.NEW_WRITER_TIMEOUT)
+        self.assertEqual(self.sent, [])
+
+    def test_welcome_rechecks_directory_and_activity_after_paste(self):
+        for switched in (False, True):
+            brief = self.outgoing()
+            self.sent.clear()
+
+            def redraw(pid, text):
+                self.sent.append(text)
+                self.frame = self.welcome("C:\\other" if switched else brief["cwd"], "› " + text)
+
+            with patch.object(tab, "send", side_effect=redraw), \
+                    patch.object(tab, "unstarted", side_effect=lambda lock: switched or not self.sent):
+                self.assertEqual(tab.finish_replacement(42, self.locks, self.new, MODEL, "交接内容", None,
+                                                        brief=brief), tab.HANDOFF_UNCONFIRMED)
+            self.assertEqual(self.sent, ["交接内容"])
+
+    def test_codex_0180_keeps_old_writer_for_a_minute(self):
+        self.picker = None
+        old = Path("01234567-89ab-7000-8000-000000000001.lock")
+        def writers(pattern):
+            if len(self.sent) < 2:
+                return [old]
+            return [old, self.new] if self.time < 61 else [self.new]
+
+        def checked_send(pid, text):
+            if len(self.sent) >= 2:
+                self.assertGreaterEqual(self.time, 61)
+            self.send(pid, text)
+
+        self.locks.glob.side_effect = writers
+        with patch.object(tab, "send", side_effect=checked_send):
+            result = tab.switch(42, self.locks, MODEL, "交接内容", brief={"source": old.stem})
+        self.assertEqual(result, 0)
+        self.assertLess(self.time, 63)
+        self.assertEqual(self.sent, ["/new", "\r", "交接内容", "\r"])
+
+    def test_user_took_over_while_waiting_even_if_composer_is_empty_again(self):
+        self.picker = None
+        old = Path("01234567-89ab-7000-8000-000000000001.lock")
+        self.locks.glob.side_effect = lambda pattern: (
+            [old] if len(self.sent) < 2 else [old, self.new] if self.time < 61 else [self.new])
+        with TemporaryDirectory() as root:
+            home = Path(root)
+            self.new = home / "thread-writer-locks" / self.new.name
+            stamp = tab.datetime.fromtimestamp(int(self.new.stem.replace("-", "")[:12], 16) / 1000)
+            folder = home / "sessions" / stamp.strftime("%Y/%m/%d")
+            folder.mkdir(parents=True)
+            file = folder / ("rollout-test-" + self.new.stem + ".jsonl")
+            def user_turn(seconds):
+                self.advance(seconds)
+                if self.time >= 20 and not file.exists():
+                    file.write_text('{"type":"event_msg","payload":{"type":"task_started"}}\n')
+            with patch.object(tab.time, "sleep", side_effect=user_turn):
+                result = tab.switch(42, self.locks, MODEL, "交接内容", brief={"source": old.stem})
+            self.assertEqual(result, tab.NEW_THREAD_ACTIVE)
+            self.assertLess(self.time, 21)
+        self.assertEqual(self.sent, ["/new", "\r"])
+
+    def test_manual_turn_after_paste_cancels_enter(self):
+        self.picker = None
+        with patch.object(tab, "unstarted", side_effect=lambda lock: "交接内容" not in self.sent):
+            result = tab.switch(42, self.locks, MODEL, "交接内容")
+        self.assertEqual(result, tab.HANDOFF_UNCONFIRMED)
+        self.assertEqual(self.sent, ["/new", "\r", "交接内容"])
+
+    def test_host_restart_resumes_exact_new_writer_once_without_new_command(self):
+        sid = "01234567-89ab-7000-8000-000000000001"
+        prompt = "【Pirten 自动接续 " + sid + "】读取交接摘要"
+        with TemporaryDirectory() as root, patch.dict(tab.os.environ, {"PIRTEN_GUARD_PROVIDER": "pirten"}):
+            home = Path(root)
+            saved = home / "pirten-handoff" / sid / "brief.json"
+            saved.parent.mkdir(parents=True)
+            saved.write_text(json.dumps({"source": sid, "sourceBytes": 5}), encoding="utf-8")
+            saved.with_name("launch.lock").write_text("123")
+            stamp = tab.datetime.fromtimestamp(int(sid.replace("-", "")[:12], 16) / 1000)
+            folder = home / "sessions" / stamp.strftime("%Y/%m/%d")
+            folder.mkdir(parents=True)
+            (folder / ("rollout-test-" + sid + ".jsonl")).write_text("hello")
+            self.new = home / "thread-writer-locks" / self.new.name
+            marker = saved.parents[1] / (sid + ".waiting.json")
+            self.picker = None
+            self.frame = (2, [EMPTY], ["", MODEL])
+            with patch.object(tab.time, "time", create=True, return_value=1000), patch.object(tab, "kernel", Mock()):
+                with patch.object(tab, "wait_for_replacement", side_effect=SystemExit), self.assertRaises(SystemExit):
+                    tab.finish_replacement(42, self.locks, self.new, MODEL, prompt, None, marker)
+                raw = marker.read_text()
+                self.assertEqual(json.loads(raw)["target"], self.new.stem)
+                tab.os.environ["PIRTEN_GUARD_RESUME"] = raw
+                with patch.object(tab, "codex_owner", return_value=99):
+                    self.assertEqual(tab.main(saved, MODEL, prompt), tab.NEW_THREAD_ACTIVE)
+                self.assertEqual(self.sent, [])
+                self.assertEqual(tab.main(saved, MODEL, prompt), 0)
+                self.assertFalse(marker.exists())
+                self.assertEqual(self.sent, [prompt, "\r"])
+
     def test_classic_layout_full_handoff(self):
         limits = ([ERROR], ["■ 当前会话已达 100 轮上限，", "请新开会话继续"],
                   ["■ 当前会话上下文已接近 250K 上限，", "请直接新开一个会话继续"])
@@ -483,7 +632,8 @@ class TerminalReplay(unittest.TestCase):
 
         with patch.object(tab, "send", side_effect=change_thread):
             result = tab.switch(42, self.locks, MODEL, "交接内容")
-        self.assertNotEqual(result, 0)
+        self.assertEqual(result, tab.NEW_WRITER_TIMEOUT)
+        self.assertGreaterEqual(self.time, 90)
         self.assertEqual(self.sent, ["/new", "\r"])
 
     def test_second_writer_appears_after_paste_cancels_enter(self):

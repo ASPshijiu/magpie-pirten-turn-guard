@@ -1,5 +1,5 @@
 import { existsSync } from 'node:fs'
-import { mkdir, readFile, stat, writeFile, unlink } from 'node:fs/promises'
+import { mkdir, readFile, readdir, stat, writeFile, unlink } from 'node:fs/promises'
 import { execFile, spawn } from 'node:child_process'
 import { promisify } from 'node:util'
 import { setTimeout as sleep } from 'node:timers/promises'
@@ -72,11 +72,12 @@ export function openTerminal(turn, brief, file, askBranch = false) {
   })
 }
 
-function switchTab(turn, brief, saved, askBranch) {
+function switchTab(turn, brief, saved, askBranch, provider, resume = '') {
   if (!existsSync(python)) return Promise.resolve(26)
   const args = helperArgs(turn, brief, saved, askBranch)
   return new Promise((resolve, reject) => {
-    const child = spawn(python, args, { stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true, shell: false })
+    const child = spawn(python, args, { stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true, shell: false,
+      env: { ...process.env, PIRTEN_GUARD_PROVIDER: provider || '', PIRTEN_GUARD_RESUME: resume } })
     let diagnostic = ''
     child.stderr.on('data', chunk => {
       if (diagnostic.length < 64) diagnostic += chunk.subarray(0, 64).toString('ascii')
@@ -105,6 +106,8 @@ const switchFailures = new Map([
   [15, 'new-thread-not-found'],
   [16, 'new-composer-not-ready'],
   [17, 'handoff-text-unconfirmed'],
+  [18, 'new-thread-active-or-closed'],
+  [19, 'new-writer-not-exclusive'],
   [20, 'layout-unrecognized'],
   [21, 'model-mismatch'],
   [22, 'composer-not-empty'],
@@ -119,7 +122,7 @@ const switchFailures = new Map([
 export async function launchHandoff(turn, brief, file, options = {}, same = switchTab, separate = openTerminal) {
   const askBranch = options.askBranch === true
   if (options.tabMode !== 'new') {
-    const code = await same(turn, brief, file, askBranch)
+    const code = await same(turn, brief, file, askBranch, options.provider)
     if (code === 0) return 'same-tab'
     // Only the helper can prove a live background source, before sending
     // any keys. Never launch on a generic timeout or a partial switch.
@@ -223,7 +226,7 @@ export async function transfer(home, request, launch = launchPending) {
       await release()
       return 'continued'
     }
-    const status = await launch(turn, brief, saved, { tabMode: request.tabMode, askBranch: request.askBranch === true,
+    const status = await launch(turn, brief, saved, { provider: request.provider, tabMode: request.tabMode, askBranch: request.askBranch === true,
       current, refresh, backgroundCurrent })
     const helperFailure = typeof status === 'string' && /^(?:terminal-io-|helper-)/.test(status)
     if (status === 'busy' || helperFailure || [...switchFailures.values()].includes(status)) {
@@ -234,4 +237,41 @@ export async function transfer(home, request, launch = launchPending) {
     await release()
     throw error
   }
+}
+
+// Magpie may restart its plugin host while the CLI still owns both writers.
+// Resume only the post-/new wait, never replay a 400 or open a second tab.
+export async function recoverWaiting(home, providers, resume = switchTab, now = Date.now()) {
+  const root = path.join(home, 'pirten-handoff')
+  const results = []
+  if (!existsSync(root)) return results
+  for (const name of await readdir(root)) {
+    const id = /^([a-f0-9-]{36})\.waiting\.json$/.exec(name)?.[1]
+    if (!id) continue
+    try {
+      const marker = path.join(root, name)
+      const raw = await readFile(marker, 'utf8')
+      const pending = JSON.parse(raw)
+      const age = now - pending.created
+      if (!(age >= 0 && age <= 180000) || !providers.has(pending.provider) ||
+          !isModelRoute(pending.model) || !Number.isSafeInteger(pending.pid) || pending.pid <= 0 ||
+          !/^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(pending.target) ||
+          pending.target === id) continue
+      const folder = path.join(root, id)
+      const saved = path.join(folder, 'brief.json')
+      const owner = await readFile(path.join(folder, 'launch.lock'), 'utf8')
+      if (!/^\d+$/.test(owner) || owner !== pending.owner) continue
+      const brief = JSON.parse(await readFile(saved, 'utf8'))
+      const source = await findRollout(home, id)
+      if (!source || brief.source !== id) continue
+      const original = await readHandoff(home, source, { id, model: pending.model, ended: Date.parse(brief.stoppedAt) })
+      if (!original || original.version.size !== brief.sourceBytes || original.brief.cwd !== brief.cwd ||
+          original.brief.stoppedAt !== brief.stoppedAt) continue
+      const code = await resume(original.turn, brief, saved, pending.askBranch === true, pending.provider, raw)
+      results.push([id.slice(0, 8), code === 0 ? 'same-tab-recovered' : switchFailures.get(code) || 'recovery-stopped'])
+    } catch (error) {
+      if (error.code !== 'ENOENT') results.push([id.slice(0, 8), 'recovery-stopped'])
+    }
+  }
+  return results
 }

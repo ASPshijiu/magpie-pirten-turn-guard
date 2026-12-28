@@ -100,10 +100,14 @@ function collectBriefs(item, source, copies) {
     if (!['input_text', 'output_text', 'text'].includes(part?.type)) continue
     let text = part.text
     if (typeof text !== 'string') continue
-    if (text.trimStart().startsWith('{') && text.includes('"output"')) {
+    if ((text.trimStart().startsWith('{') && text.includes('"output"')) ||
+        (text.trimStart().startsWith('[') && text.includes(source))) {
       try {
         const result = JSON.parse(text)
         if (typeof result.output === 'string') text = result.output
+        // Parallel exec results are also printed as [exitCode, stdout, sessionId].
+        if (Array.isArray(result) && result.length === 3 && result[0] === 0 &&
+            typeof result[1] === 'string' && result[2] === null) text = result[1]
       } catch { /* A normal tool result can also have text after the JSON. */ }
     }
     lines.push(text)

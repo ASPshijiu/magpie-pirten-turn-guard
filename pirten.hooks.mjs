@@ -3,7 +3,7 @@ import { open } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { candidate, cleanupReadBrief, isLocalCodexUsage, selectedProviders } from './handoff.mjs'
-import { transfer } from './launch.mjs'
+import { recoverWaiting, transfer } from './launch.mjs'
 
 const home = process.env.CODEX_HOME || path.join(os.homedir(), '.codex')
 const usage = path.join(os.homedir(), '.config', 'magpie', 'usage.jsonl')
@@ -145,6 +145,9 @@ export function onRequest(_body, ctx) {
   current = key
   try {
     const readNew = followUsage(usage, schedule, scheduleCleanup)
+    void recoverWaiting(home, providers).then(results => {
+      for (const [id, status] of results) console.info('[pirten-handoff]', id, status)
+    }).catch(logError)
     let busy = false
     timer = setInterval(async () => {
       if (busy) return

@@ -3,6 +3,7 @@
 import ctypes as ct
 from datetime import datetime
 import json
+import os
 import re
 import subprocess
 import sys
@@ -22,6 +23,8 @@ NEW_ECHO_CHANGED = 14
 NEW_THREAD_TIMEOUT = 15
 NEW_COMPOSER_TIMEOUT = 16
 HANDOFF_UNCONFIRMED = 17
+NEW_THREAD_ACTIVE = 18
+NEW_WRITER_TIMEOUT = 19
 # Non-sensitive helper exit codes. Keep in sync with launch.mjs.
 LAYOUT = 20
 WRONG_MODEL = 21
@@ -196,7 +199,8 @@ def screen(expected=None):
                 raise
             cursor.visible = True
         left, top, right, bottom = info.window
-        top = max(top, bottom - 36)
+        # The fresh-thread title and directory are at the top of the viewport.
+        top = max(top, bottom - 119)
         rows = read_rows(handle, left, top, right - left + 1, bottom)
         after = ScreenInfo()
         checked("geometry", kernel.GetConsoleScreenBufferInfo, handle, ct.byref(after))
@@ -328,7 +332,12 @@ def composer_status(frame, model, expected=None, check_error=False):
         if x != prompt.index("›") + 2:
             return NOT_FOCUSED
         if check_error:
-            history = "".join("".join(rows[-19:-1]).split()).replace("，", ",").upper()
+            # A short turn is top-aligned even on a tall terminal. Skip only
+            # blank padding between the transcript and the composer.
+            end = len(rows) - 1
+            while end and not rows[end - 1].strip():
+                end -= 1
+            history = "".join("".join(rows[max(0, end - 18):end]).split()).replace("，", ",").upper()
             if not any(error in history for error in (
                 "本会话累计调用已达100次上限,请新开会话继续",
                 "当前会话已达100轮上限,请新开会话继续",
@@ -395,10 +404,14 @@ def wait_for_composer(pid, model, rollout, version):
     return reason
 
 
-def shared_process(pid, locks, sid):
+def other_writers(pid, locks, sid):
     # Command Center may keep multiple thread writers in one CLI process.
-    return any(p.stem != sid and UUID.fullmatch(p.stem) and codex_owner(p) == pid
-               for p in locks.glob("*.lock"))
+    return {p.stem for p in locks.glob("*.lock")
+            if p.stem != sid and UUID.fullmatch(p.stem) and codex_owner(p) == pid}
+
+
+def shared_process(pid, locks, sid):
+    return bool(other_writers(pid, locks, sid))
 
 
 def target_status(frame, model, shared, timed_out):
@@ -467,10 +480,44 @@ def wait_for(check, seconds):
     return None
 
 
-def submit(pid, locks, lock, model, text, current=lambda: True):
+def welcome_page(frame, cwd):
+    """Recognize the blank Codex welcome page in the exact source directory."""
+    if not cwd:
+        return False
+    _, rows, _ = conversation(frame)
+    header = []
+    for index, row in enumerate(rows):
+        line = row.strip()
+        if line.startswith("› "):
+            if any(other.lstrip().startswith("› ") for other in rows[index + 1:]):
+                return False
+            break
+        if line and not re.fullmatch(r"[\s\u2800-\u28ff·.]+", line):
+            header.append(line)
+    else:
+        return False
+    return (len(header) == 3 and re.fullmatch(r">_ OpenAI Codex \(v[\d.]+\)", header[0]) is not None
+            and Path(header[1]).expanduser() == Path(cwd) and header[2].startswith("permissions: "))
+
+
+def input_status(pid, locks, lock, model, current, expected=None, replacement=None):
+    if not attached(pid) or codex_owner(lock) != pid:
+        return NEW_THREAD_ACTIVE
+    others = other_writers(pid, locks, lock.stem)
+    if not current():
+        return NEW_THREAD_ACTIVE
+    frame = screen(expected)
+    # Only after our own /new can the verified outgoing thread still be open.
+    # Require the same evidence both before pasting and before pressing Enter.
+    if others and not (replacement and others == {replacement["source"]}
+                       and welcome_page(frame, replacement.get("cwd"))):
+        return NEW_WRITER_TIMEOUT
+    return 0 if composer_matches(frame, model, expected) else NEW_COMPOSER_TIMEOUT
+
+
+def submit(pid, locks, lock, model, text, current=lambda: True, *, replacement=None):
     def ready(expected=None):
-        return (codex_owner(lock) == pid and not shared_process(pid, locks, lock.stem)
-                and current() and composer(pid, model, expected))
+        return input_status(pid, locks, lock, model, current, expected, replacement) == 0
 
     if not ready():
         return False
@@ -552,7 +599,73 @@ def queued_handoff(pid, lock, model, question, prompt):
     return BUSY
 
 
-def switch(pid, locks, model, prompt, still_current=lambda: True, *, question=None, brief=None):
+def unstarted(lock):
+    """An empty composer also appears after a user has already sent a message."""
+    for file in rollout_paths(lock.parent.parent, lock.stem):
+        # 0.180 creates the file on the first turn. Allow clients that write
+        # the session header earlier, but never a partial record or a turn.
+        with file.open("rb") as stream:
+            for line in stream:
+                if not line.endswith(b"\n"):
+                    return False
+                try:
+                    if json.loads(line).get("type") != "session_meta":
+                        return False
+                except (ValueError, AttributeError):
+                    return False
+    return True
+
+
+def wait_for_replacement(pid, locks, lock, model, replacement=None):
+    # Codex 0.180 can keep the outgoing writer for 60 s after /new. If the
+    # welcome page cannot be verified, wait for the old writer to close.
+    deadline = time.monotonic() + 90
+    reason = NEW_COMPOSER_TIMEOUT
+    while time.monotonic() < deadline:
+        status = input_status(pid, locks, lock, model, lambda: unstarted(lock), replacement=replacement)
+        if status in (NEW_THREAD_ACTIVE, 0):
+            return status
+        reason = status
+        time.sleep(0.5)
+    return reason
+
+
+def finish_replacement(pid, locks, new_lock, model, prompt, question, marker=None, resume="", brief=None):
+    # A host restart can kill the helper during the minute-long wait. Only
+    # record the already identified writer. Never persist the prompt or keys.
+    if marker:
+        if resume:
+            if marker.read_text(encoding="utf-8") != resume:
+                return NEW_THREAD_ACTIVE
+        else:
+            owner = (marker.parent / marker.name.split(".")[0] / "launch.lock").read_text(encoding="utf-8")
+            resume = json.dumps(dict(target=new_lock.stem, pid=pid, model=model, owner=owner,
+                                     provider=os.environ["PIRTEN_GUARD_PROVIDER"],
+                                     askBranch=bool(question), created=int(time.time() * 1000)))
+            marker.write_text(resume, encoding="utf-8")
+    # The optional branch query needs an exclusive writer for its second turn.
+    replacement = None if question else brief
+    reason = wait_for_replacement(pid, locks, new_lock, model, replacement)
+    if marker:
+        # Two workers may overlap during a hot reload. Only the one that
+        # removes the original marker may proceed, even if the other dies.
+        try:
+            if marker.read_text(encoding="utf-8") != resume:
+                return NEW_THREAD_ACTIVE
+            marker.unlink()
+        except FileNotFoundError:
+            return NEW_THREAD_ACTIVE
+    if reason:
+        return reason
+    if not submit(pid, locks, new_lock, model, question or prompt, lambda: unstarted(new_lock),
+                  replacement=replacement):
+        return HANDOFF_UNCONFIRMED
+    if not question:
+        return 0
+    return queued_handoff(pid, new_lock, model, question, prompt)
+
+
+def switch(pid, locks, model, prompt, still_current=lambda: True, *, question=None, brief=None, marker=None):
     before = set(locks.glob("*.lock"))
     if not still_current():
         return CHANGED
@@ -594,15 +707,7 @@ def switch(pid, locks, model, prompt, still_current=lambda: True, *, question=No
     new_lock = wait_for(new_thread, 20)
     if not new_lock:
         return NEW_THREAD_TIMEOUT
-    # The original writer can take a moment to close after /new. Wait for
-    # the replacement to be the only writer before entering either message.
-    if not wait_for(lambda: composer(pid, model) and not shared_process(pid, locks, new_lock.stem), 10):
-        return NEW_COMPOSER_TIMEOUT
-    if not submit(pid, locks, new_lock, model, question or prompt):
-        return HANDOFF_UNCONFIRMED
-    if not question:
-        return 0
-    return queued_handoff(pid, new_lock, model, question, prompt)
+    return finish_replacement(pid, locks, new_lock, model, prompt, question, marker, brief=brief)
 
 
 def new_tab(command, locks, model, question, prompt):
@@ -638,13 +743,17 @@ def new_tab(command, locks, model, question, prompt):
     return child.returncode
 
 
+def rollout_paths(home, sid):
+    created = datetime.fromtimestamp(int(sid.replace("-", "")[:12], 16) / 1000)
+    folder = home / "sessions" / created.strftime("%Y/%m/%d")
+    return folder.glob("rollout-*-" + sid + ".jsonl")
+
+
 def source_rollout(home, sid):
     """Locate the writer locally without publishing the raw log path in brief.json."""
     if not UUID.fullmatch(sid):
         return None
-    created = datetime.fromtimestamp(int(sid.replace("-", "")[:12], 16) / 1000)
-    folder = home / "sessions" / created.strftime("%Y/%m/%d")
-    paths = list(folder.glob("rollout-*-" + sid + ".jsonl"))
+    paths = list(rollout_paths(home, sid))
     return paths[0] if len(paths) == 1 else None
 
 
@@ -668,13 +777,33 @@ def main(saved, model, prompt, question=None, command=()):
     version = rollout_version(rollout)
     if brief.get("sourceBytes", version[0]) != version[0]:
         return CHANGED
-    pid = codex_owner(rollout)
-    if not pid or codex_owner(locks / (sid + ".lock")) != pid:
-        return UNAVAILABLE
+    marker = saved.parents[1] / (sid + ".waiting.json")
+    resume = os.environ.get("PIRTEN_GUARD_RESUME")
+    if resume:
+        pending = json.loads(resume)
+        target = pending["target"]
+        if (not UUID.fullmatch(target) or target == sid or pending["model"] != model
+                or pending["provider"] != os.environ.get("PIRTEN_GUARD_PROVIDER")
+                or not 0 <= time.time() * 1000 - pending["created"] <= 180000
+                or saved.with_name("launch.lock").read_text(encoding="utf-8") != pending["owner"]):
+            return NEW_THREAD_ACTIVE
+        pid = pending["pid"]
+        new_lock = locks / (target + ".lock")
+        if codex_owner(new_lock) != pid or not unstarted(new_lock):
+            return NEW_THREAD_ACTIVE
+    else:
+        pid = codex_owner(rollout)
+        if not pid or codex_owner(locks / (sid + ".lock")) != pid:
+            return UNAVAILABLE
+        if not os.environ.get("PIRTEN_GUARD_PROVIDER"):
+            marker = None
     kernel.FreeConsole()
     if not kernel.AttachConsole(pid):
         return ATTACH_RETRY
     try:
+        if resume:
+            return finish_replacement(pid, locks, new_lock, model, prompt, question, marker, resume, brief)
+
         def still_current():
             return (
                 attached(pid)
@@ -689,7 +818,7 @@ def main(saved, model, prompt, question=None, command=()):
             return io_failure(exc.stage, exc.code, before_input=True)
         if reason:
             return reason
-        return switch(pid, locks, model, prompt, still_current, question=question, brief=brief)
+        return switch(pid, locks, model, prompt, still_current, question=question, brief=brief, marker=marker)
     finally:
         kernel.FreeConsole()
 
