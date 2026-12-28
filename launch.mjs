@@ -154,7 +154,8 @@ export async function launchHandoff(turn, brief, file, options = {}, same = swit
     const code = await same(turn, brief, file, askBranch, options.provider)
     if (code === 0) return 'same-tab'
     // Only the helper can prove a live background source, before sending
-    // any keys. Never launch on a generic timeout or a partial switch.
+    // any keys. Never launch on a single failed check or a partial switch.
+    // launchPending decides what happens after the retries run out.
     if (code === 28) {
       if (!options.backgroundCurrent || !await options.backgroundCurrent()) return 'session-changed'
       return startTab('background-tab')
@@ -173,22 +174,33 @@ export async function launchHandoff(turn, brief, file, options = {}, same = swit
 const retryable = new Set(['layout-unrecognized', 'composer-not-empty',
   'composer-not-focused', 'limit-not-visible', 'model-mismatch', 'terminal-attach-retry'])
 
+// A draft means the user is writing there, so it never ends in a new tab.
+const unconfirmed = status => status !== 'composer-not-empty' &&
+  (retryable.has(status) || /^terminal-io-before-/.test(status))
+
 export async function launchPending(turn, brief, saved, options, launch = launchHandoff,
-    pause = sleep, now = Date.now) {
+    pause = sleep, now = Date.now, separate = openTerminal) {
   const deadline = now() + 5 * 60_000
   let delay = 2000
+  let status
   for (;;) {
     if (!await options.current()) return 'session-changed'
-    const status = await launch(turn, brief, saved, options)
+    status = await launch(turn, brief, saved, options)
     // The helper reports session-changed only before sending any keys.
     // A late command exit can change the file during its console wait.
     if (status === 'session-changed' && now() < deadline && await options.refresh?.()) continue
     if (!retryable.has(status) && !/^terminal-io-before-/.test(status)) return status
-    if (now() + delay >= deadline) return status
+    if (now() + delay >= deadline) break
     await pause(delay)
-    if (now() >= deadline) return status
+    if (now() >= deadline) break
     delay = Math.min(delay * 2, 15000)
   }
+  // Every attempt stopped before the first key. Continue without reading the
+  // screen, as long as the source is still open and stopped at the same limit.
+  if (!unconfirmed(status) || !options.backgroundCurrent || !await options.backgroundCurrent()) return status
+  if (options.claimTab && !options.claimTab()) return 'duplicate'
+  await separate(turn, brief, saved, options.askBranch === true)
+  return 'background-tab'
 }
 
 export async function transfer(home, request, launch = launchPending) {

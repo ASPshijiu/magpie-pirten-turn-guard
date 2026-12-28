@@ -566,3 +566,27 @@ test('A lock left by a restarted host is reclaimed only when no key was ever sen
     assert.equal(launches, expected === 'launched' ? 1 : 0)
   }
 })
+
+test('A screen that stays unconfirmed ends in one separate tab, whatever the reason', async t => {
+  for (const [status, closed, expected] of [
+    ['layout-unrecognized', false, 'background-tab'],
+    ['composer-not-focused', false, 'background-tab'],
+    ['limit-not-visible', false, 'background-tab'],
+    ['terminal-io-before-read-6', false, 'background-tab'],
+    ['composer-not-empty', false, 'composer-not-empty'], // the user is writing
+    ['layout-unrecognized', true, 'layout-unrecognized'] // the source was closed
+  ]) {
+    const {home} = await fixture(t)
+    if (!closed) {
+      const writer = path.join(home, 'thread-writer-locks', id + '.lock')
+      await mkdir(path.dirname(writer))
+      await writeFile(writer, '')
+    }
+    let clock = 0, opened = 0
+    const run = (turn, brief, saved, options) => launchPending(turn, brief, saved, options, () => status,
+      async delay => { clock += delay }, () => clock, () => { opened++ })
+    assert.equal(await transfer(home, request, run), expected, status)
+    assert.equal(opened, expected === 'background-tab' ? 1 : 0, status)
+    if (opened) assert.equal(await transfer(home, request, () => assert.fail('duplicate')), 'duplicate')
+  }
+})
