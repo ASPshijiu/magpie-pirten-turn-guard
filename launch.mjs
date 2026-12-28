@@ -1,5 +1,5 @@
-import { existsSync } from 'node:fs'
-import { mkdir, readFile, readdir, stat, writeFile, unlink } from 'node:fs/promises'
+import { existsSync, rmSync } from 'node:fs'
+import { mkdir, readFile, readdir, rm, stat, writeFile, unlink } from 'node:fs/promises'
 import { execFile, spawn } from 'node:child_process'
 import { promisify } from 'node:util'
 import { setTimeout as sleep } from 'node:timers/promises'
@@ -21,6 +21,24 @@ async function currentBranch(cwd) {
     // Git may be unavailable, or the original working directory may not be a repository.
     return undefined
   }
+}
+
+// Exists from the lock's creation until the first key or the new tab. Whoever
+// sends must remove it first.
+const unsentMarker = saved => path.join(path.dirname(saved), 'launch.unsent')
+
+// A restarted host leaves its lock behind. It may be taken over only while the
+// marker proves nothing was sent and the owning process is gone.
+async function abandoned(lock, unsent) {
+  if (!existsSync(unsent)) return false
+  const owner = Number(await readFile(lock, 'utf8'))
+  if (!Number.isSafeInteger(owner) || owner <= 0) return false
+  try {
+    process.kill(owner, 0)
+  } catch (error) {
+    return error.code === 'ESRCH'
+  }
+  return false
 }
 
 function helperArgs(turn, brief, file, askBranch) {
@@ -65,6 +83,7 @@ export function openTerminal(turn, brief, file, askBranch = false) {
   if (!codex || !existsSync(wt)) throw new Error('cli-missing')
   // Fall back to a direct handoff if the optional queue helper is unavailable.
   const args = terminalArgs(turn, brief, file, codex, askBranch === true && existsSync(python))
+  rmSync(unsentMarker(file), { force: true })
   return new Promise((resolve, reject) => {
     const child = spawn(wt, args, { stdio: 'ignore', windowsHide: true, shell: false })
     child.once('error', reject)
@@ -77,7 +96,8 @@ function switchTab(turn, brief, saved, askBranch, provider, resume = '') {
   const args = helperArgs(turn, brief, saved, askBranch)
   return new Promise((resolve, reject) => {
     const child = spawn(python, args, { stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true, shell: false,
-      env: { ...process.env, PIRTEN_GUARD_PROVIDER: provider || '', PIRTEN_GUARD_RESUME: resume } })
+      env: { ...process.env, PIRTEN_GUARD_PROVIDER: provider || '', PIRTEN_GUARD_RESUME: resume,
+        PIRTEN_GUARD_UNSENT: unsentMarker(saved) } })
     let diagnostic = ''
     child.stderr.on('data', chunk => {
       if (diagnostic.length < 64) diagnostic += chunk.subarray(0, 64).toString('ascii')
@@ -180,13 +200,18 @@ export async function transfer(home, request, launch = launchPending) {
   async function release() {
     // cleanupReadBrief may already have replaced the PID with the receipt
     // for a reader that took over while this attempt was waiting.
-    if (await readFile(lock, 'utf8') === owner) await unlink(lock)
+    if (await readFile(lock, 'utf8') !== owner) return
+    await rm(unsentMarker(saved), { force: true })
+    await unlink(lock)
   }
   try {
     await writeFile(lock, owner, { flag: 'wx', mode: 0o600 })
+    await writeFile(unsentMarker(saved), '', { mode: 0o600 })
   } catch (error) {
-    if (error.code === 'EEXIST') return 'duplicate'
-    throw error
+    if (error.code !== 'EEXIST') throw error
+    if (!await abandoned(lock, unsentMarker(saved))) return 'duplicate'
+    // Keep the existing marker: an orphaned helper may still claim it first.
+    await writeFile(lock, owner, { mode: 0o600 })
   }
   try {
     brief.gitBranch = await currentBranch(brief.cwd)

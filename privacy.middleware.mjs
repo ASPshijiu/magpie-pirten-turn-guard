@@ -114,22 +114,27 @@ function maskHeaderFields(record) {
   return cleaned
 }
 
+// Magpie's engine has neither JSON.rawJSON nor the reviver's source text, so
+// number literals cross the round trip as tagged strings. This keeps long IDs
+// and decimal amounts verbatim.
+const numberTag = '\u0000pirten-number:'
+const jsonToken = /"(?:[^"\\]|\\.)*"|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/g
+const taggedNumber = /"\\u0000pirten-number:([-+.\deE]+)"/g
+
 // Only a complete JSON result can be handled separately from surrounding log lines.
 function maskHeaderJson(text, cleanString = maskHeaders) {
   if (!/^\s*[\[{"]/.test(text)) return
   let changed = false
   try {
-    const result = JSON.parse(text, (key, value, context) => {
+    JSON.parse(text) // Tagging numbers must never turn invalid text into JSON.
+    const tagged = text.replace(jsonToken, token => token[0] === '"' ? token : JSON.stringify(numberTag + token))
+    const result = JSON.parse(tagged, (key, value) => {
       if (value && typeof value === 'object' && !Array.isArray(value)) {
         const masked = maskHeaderFields(value)
         if (masked !== value) changed = true
         return masked
       }
-      // Preserve IDs and decimal amounts verbatim across the JSON round trip.
-      if (typeof value === 'number' && context?.source && typeof JSON.rawJSON === 'function') {
-        return JSON.rawJSON(context.source)
-      }
-      if (typeof value !== 'string' || headerKey.test(key)) return value
+      if (typeof value !== 'string' || value.startsWith(numberTag) || headerKey.test(key)) return value
       // Compacting JSON must not hide a sibling credential from the assignment rule below.
       if (key && (key + '=' + value).search(assignment) === 0) {
         const masked = maskAssignment(value, '', value)
@@ -142,7 +147,7 @@ function maskHeaderJson(text, cleanString = maskHeaders) {
       if (masked !== value) changed = true
       return masked
     })
-    return changed ? JSON.stringify(result) : text
+    return changed ? JSON.stringify(result).replace(taggedNumber, '$1') : text
   } catch { /* A partial result stays in the multiline header scan. */ }
 }
 

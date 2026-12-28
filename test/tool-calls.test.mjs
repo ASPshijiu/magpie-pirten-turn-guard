@@ -104,3 +104,16 @@ test('incomplete serialized commands do not leak fragments or lose native marker
   assert.deepEqual(JSON.parse(item.arguments), {redacted:marker})
   assert.equal(onProvider({input:[item]}, context),undefined)
 })
+
+test('long numbers and decimals survive without JSON.rawJSON, which the Magpie engine lacks', () => {
+  const rawJSON = JSON.rawJSON
+  delete JSON.rawJSON
+  try {
+    const output = '{"id":1234567890123456789,"amount":10.50,"list":[-0.10,2e3],"note":"7 of 9","' + field + '":"' + sample + '"}'
+    const body = {input:[{type:'function_call_output', output}]}
+    assert.ok(onProvider(body, context))
+    assert.equal(body.input[0].output, '{"id":1234567890123456789,"amount":10.50,"list":[-0.10,2e3],"note":"7 of 9"}')
+  } finally {
+    JSON.rawJSON = rawJSON
+  }
+})

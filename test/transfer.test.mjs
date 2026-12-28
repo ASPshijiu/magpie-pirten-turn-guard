@@ -1,3 +1,4 @@
+import { spawnSync } from 'node:child_process'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { appendFile, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises'
@@ -528,4 +529,22 @@ for (const format of ['object', 'tuple']) test('Wrapped exec ' + format + ' requ
   assert.equal(await transfer(home, {...request, id:reader}, (turn, brief) => {
     assert.deepEqual(brief.user.map(item => item.text), ['继续检查，不要推送', '核对进度'])
   }), 'launched')
+})
+
+test('A lock left by a restarted host is reclaimed only when no key was ever sent', async t => {
+  const dead = spawnSync(process.execPath, ['-e', '']).pid
+  for (const [owner, unsent, expected] of [
+    [dead, true, 'launched'],
+    [dead, false, 'duplicate'], // keys may already have been typed
+    [process.ppid, true, 'duplicate'] // the owner is still running
+  ]) {
+    const {home} = await fixture(t)
+    const folder = path.join(home, 'pirten-handoff', id)
+    await mkdir(folder, {recursive: true})
+    await writeFile(path.join(folder, 'launch.lock'), String(owner))
+    if (unsent) await writeFile(path.join(folder, 'launch.unsent'), '')
+    let launches = 0
+    assert.equal(await transfer(home, request, () => { launches++; return 'launched' }), expected)
+    assert.equal(launches, expected === 'launched' ? 1 : 0)
+  }
 })

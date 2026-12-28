@@ -431,13 +431,44 @@ class TerminalReplay(unittest.TestCase):
                                        MODEL, expected, check_error=expected is None)
 
         self.assertEqual(status(40, rows, footer), 0)
-        self.assertEqual(status(40, rows, footer[:2] + [" " * 36 + "│ ? for shortcuts"]), tab.NOT_FOCUSED)
+        # Grouped sidebars have no shortcut row; the caret column is the proof.
+        self.assertEqual(status(40, rows, footer[:2] + [" " * 36 + "│ ? for shortcuts"]), 0)
         self.assertEqual(status(4, rows, footer), tab.NOT_FOCUSED)
         self.assertEqual(status(41, rows, footer), tab.NOT_FOCUSED)
         self.assertEqual(status(40, rows[:-1] + [" " * 36 + "│ › 草稿"], footer), tab.NOT_EMPTY)
         self.assertEqual(status(40, rows[1:], footer), tab.NO_LIMIT)
         self.assertEqual(status(44, rows[:-1] + [" " * 36 + "│ › /new"], footer, "/new"), 0)
         self.assertEqual(status(44, rows[:-1] + [" " * 36 + "│ › /newX"], footer, "/new"), tab.NOT_EMPTY)
+        self.assertEqual(self.sent, [])
+
+    def test_sidebar_without_its_shortcut_line_still_recognises_the_composer(self):
+        # A grouped Command Center has no "focus Command Center" row, and a
+        # narrow one truncates it. The caret column still proves where input goes.
+        status = "  GPT-6.3 Astra · pirten xhigh fast · ~\\Desktop\\示例 · 继续上一个会话"
+        base = (2, [ERROR, "", EMPTY], ["", status])
+        for bottom in ("", "  Show more", "ctrl+x a focus Comm …"):
+            x, rows, footer = with_sidebar(base)
+            footer[-1] = bottom.ljust(36) + "│ " + status
+            def seen(column, lines=rows):
+                return tab.composer_status(tab.composer_frame(column, lines, footer, False),
+                                           MODEL, check_error=True)
+            self.assertEqual(seen(x), 0, bottom)
+            self.assertEqual(seen(4), tab.NOT_FOCUSED, "caret inside the sidebar")
+            self.assertEqual(seen(x + 1), tab.NOT_FOCUSED, "caret away from the prompt")
+            self.assertEqual(seen(x, rows[:-1] + [" " * 36 + "│ › 草稿"]), tab.NOT_FOCUSED)
+
+    def test_only_the_helper_that_claims_the_marker_types(self):
+        self.picker = None
+        with TemporaryDirectory() as folder:
+            marker = Path(folder) / "launch.unsent"
+            marker.write_text("", encoding="utf-8")
+            with patch.dict("os.environ", {"PIRTEN_GUARD_UNSENT": str(marker)}):
+                self.assertEqual(tab.switch(42, self.locks, MODEL, "交接内容"), 0)
+                self.assertFalse(marker.exists())
+                self.sent.clear()
+                self.frame = IDLE
+                self.locks.glob.return_value = []
+                self.assertEqual(tab.switch(42, self.locks, MODEL, "交接内容"), tab.CHANGED)
         self.assertEqual(self.sent, [])
 
     def test_hidden_cursor_without_sidebar_requires_status_and_exact_prompt(self):

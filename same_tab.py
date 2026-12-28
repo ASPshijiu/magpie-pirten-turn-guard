@@ -284,9 +284,14 @@ def composer_frame(x, rows, footer, visible, expected=None):
         return frame
     divider = x - pane_x - 1
     if divider >= 0:
-        # Do not accept a stale caret when the user navigates the sidebar.
+        # A focused sidebar takes the caret with it, so a caret right after
+        # the empty prompt proves the composer owns input. The sidebar's own
+        # shortcut line is absent in grouped or narrow Command Centers.
         bottom = next((line for line in reversed(footer) if line.strip()), "")
-        if bottom[:divider].strip() != SIDEBAR_HINT:
+        prompt = pane[-1]
+        idle = (prompt.strip() == "› Ask Codex to do anything"
+                and pane_x == prompt.index("›") + 2)
+        if not idle and bottom[:divider].strip() != SIDEBAR_HINT:
             return unfocused
     else:
         # With no sidebar, require Codex's own footer or its /new completion.
@@ -686,6 +691,18 @@ def finish_replacement(pid, locks, new_lock, model, prompt, question, marker=Non
     return queued_handoff(pid, new_lock, model, question, prompt)
 
 
+def claim_typing():
+    """Only one helper may type. A missing marker means another already did."""
+    marker = os.environ.get("PIRTEN_GUARD_UNSENT")
+    if not marker:
+        return True
+    try:
+        os.unlink(marker)
+    except FileNotFoundError:
+        return False
+    return True
+
+
 def switch(pid, locks, model, prompt, still_current=lambda: True, *, question=None, brief=None, marker=None):
     before = set(locks.glob("*.lock"))
     if not still_current():
@@ -698,6 +715,8 @@ def switch(pid, locks, model, prompt, still_current=lambda: True, *, question=No
     status = target_status(screen(), model, shared, False)
     if status:
         return status
+    if not claim_typing():
+        return CHANGED
     send(pid, "/new")
     if not wait_for(lambda: composer(pid, model, "/new"), 5):
         return NEW_ECHO_TIMEOUT
