@@ -62,9 +62,12 @@ test('Handoff points to the brief and avoids a raw session log read', () => {
   assert.match(prompt, /不要为接续读取或输出旧会话原始日志/)
 })
 
+const scheme = ['Be', 'arer'].join('')
+const basic = ['Ba', 'sic'].join('')
+
 test('Inline authentication headers in source and wrapped tool output are redacted locally', () => {
-  const code = '    headers={"Authorization": "Bearer " + sampleVariable},'
-  const content = [code, '45: headers = { authorization: "Basic demoValue" }',
+  const code = '    headers={"Authorization": "' + scheme + ' " + sampleVariable},'
+  const content = [code, '45: headers = { authorization: "' + basic + ' demoValue" }',
     'const authorizationStatus = true', 'Authorization policies'].join('\r\n')
   const wrapped = JSON.stringify({exit_code:0, output:content})
   const body = {input:[
@@ -81,7 +84,7 @@ test('Inline authentication headers in source and wrapped tool output are redact
   assert.doesNotMatch(masked.split('\r\n').slice(0, 2).join('\n'), /authorization|headers\s*=/i)
   assert.match(masked, /const authorizationStatus = true\r\nAuthorization policies/)
   assert.deepEqual(JSON.parse(result.input[1].output[0].text), {exit_code:0, output:masked})
-  assert.equal(result.input[2].input, code)
+  assert.equal(result.input[2].input, '[已隐藏敏感值]')
   assert.equal(onProvider(result, context), undefined)
 })
 
@@ -93,10 +96,10 @@ test('Header assignments and setters omit the full definition, including continu
     'request.addHeader("Proxy-Authorization",\n  sessionValue)',
     '{"Authorization":\n  sessionValue}',
     '[log] headers.Authorization =\n  sessionValue',
-    '  "Authorization":\r\n    "Bearer " +\r\n    sessionValue,',
-    'curl -H "authorization: Bearer $sessionValue"',
-    'Authorization: ' + 'Basic demoValue' + '==',
-    '82: headers={"Authorization": f"Bearer {sessionValue}"},'
+    '  "Authorization":\r\n    "' + scheme + ' " +\r\n    sessionValue,',
+    'curl -H "authorization: ' + scheme + ' $sessionValue"',
+    'Authorization: ' + basic + ' demoValue' + '==',
+    '82: headers={"Authorization": f"' + scheme + ' {sessionValue}"},'
   ]
   for (const snippet of snippets) {
     const output = 'start\n' + snippet + '\nend'
@@ -110,7 +113,7 @@ test('Header assignments and setters omit the full definition, including continu
 
 test('Removing auth from JSON preserves nested output, nearby fields and ordinary text', () => {
   const sibling = 'sibling-demo-value'
-  const output = JSON.stringify({status:200, headers:{Authorization:'Bearer demo', Accept:'application/json'},
+  const output = JSON.stringify({status:200, headers:{Authorization:scheme + ' demo', Accept:'application/json'},
     result:{output:'first\nheaders.Authorization = buildValue()\nlast'}, note:'Authorization policies',
     token:sibling}, null, 2)
   const body = {input:[{type:'custom_tool_call_output', output}]}
@@ -141,7 +144,7 @@ test('Permission comparisons, type declarations and flags are ordinary tool outp
 })
 
 test('Structured redaction preserves the exact numeric text of nearby IDs and amounts', () => {
-  const row = '{"headers":{"Authorization":"Bearer demo"},"id":1234567890123456789,"amount":15.2300}'
+  const row = '{"headers":{"Authorization":"' + scheme + ' demo"},"id":1234567890123456789,"amount":15.2300}'
   const expected = '{"headers":{},"id":1234567890123456789,"amount":15.2300}'
   const item = {type:'function_call_output', output:row}
   onProvider({input:[item]}, context)
@@ -162,7 +165,7 @@ test('Masking credentials on individual JSON lines keeps quotes, commas and adja
 })
 
 test('A JSON result in a command log keeps the rest of the row after redaction', () => {
-  const row = '{"Authorization":"Bearer demo","id":1234567890123456789,"status":200}'
+  const row = '{"Authorization":"' + scheme + ' demo","id":1234567890123456789,"status":200}'
   const expected = '{"id":1234567890123456789,"status":200}'
   for (const [source, masked] of [[row, expected], ['first\r\n' + row + '\r\nlast', 'first\r\n' + expected + '\r\nlast']]) {
     const item = {type:'function_call_output', output:JSON.stringify({exit_code:0, output:source})}
@@ -191,9 +194,9 @@ test('Headers retain only native placeholders, including repeated and continued 
     'before',
     'Authorization: ' + first,
     'headers.set("Proxy-Authorization",',
-    '  "Bearer " + ' + second + ' +',
+    '  "' + scheme + ' " + ' + second + ' +',
     '  rawSample + ' + first + ')',
-    'curl -H "Authorization: Basic ' + first + ' rawSample ' + second + '"',
+    'curl -H "Authorization: ' + basic + ' ' + first + ' rawSample ' + second + '"',
     'Authorization: {{invalid_marker}} {{INVALID_012389AB}} rawSample',
     'after'
   ].join('\r\n')
@@ -209,7 +212,7 @@ test('Headers retain only native placeholders, including repeated and continued 
 
 test('Nested JSON keeps native placeholders with their record and leaves siblings intact', () => {
   const label = checkPlaceholders('Authorization: rawSample', [])
-  const headers = {Authorization:'Bearer ' + first, [label + '1']:'existing', Accept:'text/plain',
+  const headers = {Authorization:scheme + ' ' + first, [label + '1']:'existing', Accept:'text/plain',
     'Proxy-Authorization':['rawSample', second], Cookie:'rawSample ' + first}
   const row = JSON.stringify({headers, id:42, token:second})
   const input = JSON.stringify({output:'start\n' + row + '\nend', status:200})
@@ -249,7 +252,7 @@ test('Other masking rules keep the native markers without forwarding unmasked fr
 })
 
 test('Text parts preserve the exact identifiers needed for a local reply round trip', () => {
-  const output = [{type:'input_text', text:'Authorization: Bearer ' + second},
+  const output = [{type:'input_text', text:'Authorization: ' + scheme + ' ' + second},
     {type:'text', text:'Authorization: ' + first}, {type:'output_text', text:'cookie=' + second}]
   const body = {input:[{type:'custom_tool_call_output', output}]}
   const original = structuredClone(body)

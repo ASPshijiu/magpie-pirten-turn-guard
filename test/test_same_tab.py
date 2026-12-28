@@ -125,6 +125,47 @@ class TerminalReplay(unittest.TestCase):
         self.assertLess(self.time, 5)
         self.assertEqual(self.sent, ["/new", "\r", "交接内容", "\r"])
 
+    def test_real_welcome_after_new_carries_a_tip_and_may_be_narrow(self):
+        # Codex 0.180.0 always adds a tip after /new (is_first_run is false), shows
+        # permissions only in YOLO mode and shortens the directory in a narrow pane.
+        tip = ["", "  Tip: Use /fork to branch the current chat without losing", "  the original."]
+        brief = self.outgoing()
+        for path, permissions, sidebar in product(
+                (r"~\Desktop\游戏题材候选库-100个", r"~\…\游戏题材候选库-100个"),
+                (["  permissions: YOLO mode"], []), (False, True)):
+            frame = (2, ["  >_ OpenAI Codex (v0.180.0)", "     " + path, *permissions, *tip, "", EMPTY],
+                     ["", MODEL, "← for agents · ? for shortcuts"])
+            frame = with_sidebar(frame) if sidebar else frame
+            self.assertTrue(tab.welcome_page(frame, brief["cwd"]), (path, permissions, sidebar))
+        for extra in ("• 上一轮回复", "■ 上一轮报错"):
+            frame = self.welcome()
+            frame[1].insert(-1, extra)
+            self.assertFalse(tab.welcome_page(frame, brief["cwd"]), extra)
+        self.assertFalse(tab.welcome_page(self.welcome(r"~\…\其他项目"), brief["cwd"]))
+
+    def test_shortened_welcome_requires_a_recognizable_project_and_parent(self):
+        brief = self.outgoing()
+        for shown in ("…", r"~\…", r"~\Desktop\游戏…个", r"…\游戏题材候选库-100个",
+                      r"~\另一个目录\…\游戏题材候选库-100个"):
+            self.frame = self.welcome(shown)
+            self.assertFalse(tab.submit(42, self.locks, self.new, MODEL, "交接内容", replacement=brief))
+        self.assertEqual(self.sent, [])
+
+    def test_tip_and_shortened_path_have_one_submission_with_old_writer_open(self):
+        brief = self.outgoing()
+        def redraw(text):
+            self.frame = self.welcome(r"~\…\游戏题材候选库-100个", text)
+            self.frame[1].insert(-1, "  Tip: Use /fork to branch the current chat")
+        def send(pid, text):
+            self.sent.append(text)
+            redraw("› " + text)
+        redraw(EMPTY)
+        with patch.object(tab, "send", side_effect=send):
+            self.assertEqual(tab.finish_replacement(42, self.locks, self.new, MODEL, "交接内容", None,
+                                                    brief=brief), 0)
+        self.assertEqual(self.sent, ["交接内容", "\r"])
+        self.assertLess(self.time, 5)
+
     def test_welcome_requires_source_directory_no_history_and_no_third_writer(self):
         brief = self.outgoing()
         history = self.welcome()

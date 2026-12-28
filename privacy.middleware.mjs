@@ -39,10 +39,38 @@ const headerKey = /^(?:proxy-)?authorization$/i
 const headerAssignment = /\b(?:proxy-)?authorization\b(?:\\?["'\x60])?(?:\s*\])?\s*(?:[:：]|=(?![=>]))(?![ \t]*(?:string|boolean|number|true|false|null|undefined)[ \t]*(?:[,;}]|$))/i
 const headerSetter = /\b(?:(?:set|add|append)(?:request)?(?:header)?|header)\s*\(\s*(?:\\?["'\x60]|HttpHeaders\.)(?:proxy-)?authorization(?:\\?["'\x60])?\s*,/i
 
+// A command transcript can wrap a pretty-printed object or array in log lines.
+// Match standalone delimiters at the same indentation, then validate with JSON.parse.
+function maskLogRecords(text) {
+  if (!text.includes('\n')) return text
+  const lines = /^[ \t]*[\[{][ \t]*\r?$|^[ \t]*[\]}][ \t]*\r?$/gm
+  let start, indent, end = 0, result = ''
+  for (const hit of text.matchAll(lines)) {
+    const space = hit[0].search(/\S/)
+    if (/[\[{]/.test(hit[0])) {
+      if (start === undefined || space <= indent) {
+        start = hit.index + space
+        indent = space
+      }
+    } else if (start !== undefined && space === indent) {
+      const stop = hit.index + space + 1
+      const record = text.slice(start, stop)
+      const masked = maskHeaderJson(record)
+      if (masked !== undefined && masked !== record) {
+        result += text.slice(end, start) + masked
+        end = stop
+      }
+      start = undefined
+    }
+  }
+  return end ? result + text.slice(end) : text
+}
+
 function maskHeaders(text) {
   if (!/authorization/i.test(text)) return text
   const result = maskHeaderJson(text)
   if (result !== undefined) return result
+  text = maskLogRecords(text)
 
   let continued = false
   return text.replace(/[^\r\n]+/g, line => {
@@ -87,8 +115,8 @@ function maskHeaderFields(record) {
 }
 
 // Only a complete JSON result can be handled separately from surrounding log lines.
-function maskHeaderJson(text) {
-  if (!/^\s*[\[{]/.test(text)) return
+function maskHeaderJson(text, cleanString = maskHeaders) {
+  if (!/^\s*[\[{"]/.test(text)) return
   let changed = false
   try {
     const result = JSON.parse(text, (key, value, context) => {
@@ -110,7 +138,7 @@ function maskHeaderJson(text) {
           return masked
         }
       }
-      const masked = maskHeaders(value)
+      const masked = cleanString(value)
       if (masked !== value) changed = true
       return masked
     })
@@ -132,6 +160,26 @@ function protect(text, maskSecrets) {
   return out
 }
 
+// The same literal may appear in a later assertion without the header name.
+// Native masking may already have replaced the first copy, so hiding the
+// complete script is safer than trying to reconstruct a value from a marker.
+function protectCommand(text) {
+  if (headerAssignment.test(text) || headerSetter.test(text)) return maskValue(text)
+  return protect(text, true)
+}
+
+// Operate on decoded command strings, not on the serialized argument envelope.
+function protectArguments(text, jsonRequired) {
+  if (typeof text !== 'string' || !text) return text
+  const parsed = maskHeaderJson(text, protectCommand)
+  if (parsed !== undefined) return parsed
+  const next = protectCommand(text)
+  if (!jsonRequired || next === text) return next
+  return JSON.stringify({ redacted: maskValue(text) })
+}
+
+const isText = part => part && (part.type === 'input_text' || part.type === 'text' || part.type === 'output_text')
+
 export function onProvider(body, ctx) {
   const options = ctx.options || {}
   if (ctx.protocol !== 'responses' || ctx.agent !== 'codex') return
@@ -140,25 +188,39 @@ export function onProvider(body, ctx) {
   const ids = Array.isArray(options.providers) ? options.providers : [options.provider]
   const id = ctx.provider && ctx.provider.id
   if (!id || !ids.includes(id) || !body || !Array.isArray(body.input)) return
-  let changed = false
+  const changed = { results: 0, calls: 0, replies: 0 }
+  const clean = (holder, field, kind) => {
+    const next = kind === 'calls' ? protectArguments(holder[field], field === 'arguments') : protect(holder[field], maskSecrets)
+    if (next === holder[field]) return
+    holder[field] = next
+    changed[kind]++
+  }
+  // The provider checks the whole request, including what the model itself wrote.
+  // User and developer messages stay as written.
   for (const item of body.input) {
-    if (!item || (item.type !== 'function_call_output' && item.type !== 'custom_tool_call_output')) continue
-    if (typeof item.output === 'string') {
-      const next = protect(item.output, maskSecrets)
-      if (next !== item.output) {
-        item.output = next
-        changed = true
+    if (!item) continue
+    if (item.type === 'function_call_output' || item.type === 'custom_tool_call_output') {
+      if (typeof item.output === 'string') clean(item, 'output', 'results')
+      else if (Array.isArray(item.output)) {
+        for (const part of item.output) if (isText(part)) clean(part, 'text', 'results')
       }
-    } else if (Array.isArray(item.output)) {
-      for (const part of item.output) {
-        if (!part || (part.type !== 'input_text' && part.type !== 'text' && part.type !== 'output_text')) continue
-        const next = protect(part.text, maskSecrets)
-        if (next !== part.text) {
-          part.text = next
-          changed = true
-        }
+    } else if (!maskSecrets) {
+      continue
+    } else if (item.type === 'custom_tool_call') {
+      clean(item, 'input', 'calls')
+    } else if (item.type === 'function_call') {
+      clean(item, 'arguments', 'calls')
+    } else if (item.role === 'assistant') {
+      if (typeof item.content === 'string') clean(item, 'content', 'replies')
+      else if (Array.isArray(item.content)) {
+        for (const part of item.content) if (isText(part)) clean(part, 'text', 'replies')
       }
     }
   }
-  if (changed) return body
+  const { results, calls, replies } = changed
+  if (!results && !calls && !replies) return
+  // Counts only. This is how a live run can be confirmed without test requests.
+  const session = typeof ctx.session === 'string' && /^[a-f0-9]{8}-/i.test(ctx.session) ? ctx.session.slice(0, 8) : '-'
+  console.info?.('[pirten-privacy]', session, `results=${results} calls=${calls} replies=${replies}`)
+  return body
 }

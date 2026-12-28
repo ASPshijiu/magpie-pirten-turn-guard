@@ -480,6 +480,23 @@ def wait_for(check, seconds):
     return None
 
 
+def same_directory(shown, cwd):
+    """Compare the welcome header's directory, which a narrow pane shortens with "…"."""
+    display = Path(shown).expanduser()
+    actual = Path(cwd)
+    if display == actual:
+        return True
+    # Never let a bare ellipsis or a clipped project name select a target.
+    # Only a missing run of parent components may be abbreviated.
+    if not display.is_absolute() or display.parts.count("…") != 1 or display.name == "…":
+        return False
+    gap = display.parts.index("…")
+    tail = display.parts[gap + 1:]
+    return (len(actual.parts) >= len(display.parts)
+            and Path(*display.parts[:gap]) == Path(*actual.parts[:gap])
+            and Path(*tail) == Path(*actual.parts[-len(tail):]))
+
+
 def welcome_page(frame, cwd):
     """Recognize the blank Codex welcome page in the exact source directory."""
     if not cwd:
@@ -496,8 +513,12 @@ def welcome_page(frame, cwd):
             header.append(line)
     else:
         return False
-    return (len(header) == 3 and re.fullmatch(r">_ OpenAI Codex \(v[\d.]+\)", header[0]) is not None
-            and Path(header[1]).expanduser() == Path(cwd) and header[2].startswith("permissions: "))
+    if (len(header) < 2 or not re.fullmatch(r">_ OpenAI Codex \(v[\d.]+\)", header[0])
+            or not same_directory(header[1], cwd)):
+        return False
+    # Tips and warnings below the header vary from run to run. A thread with
+    # history always shows a user, agent or error marker.
+    return not any(line.startswith(("›", "•", "■")) for line in header[2:])
 
 
 def input_status(pid, locks, lock, model, current, expected=None, replacement=None):

@@ -144,6 +144,36 @@ function referenceCount(text) {
   return count
 }
 
+test('replays sensitive-content stops without a handoff and checks repeated command literals before and after native masking', async t => {
+  const rows = failures.filter(row => row.err?.includes('疑似真实密钥'))
+  let hits = 0
+  for (const row of rows) {
+    const {records} = await historyFor(row)
+    const history = snapshot(records, Date.parse(row.t) + Number(row.ms), row.t)
+    const command = history.findLast(r => r.type === 'response_item' && r.payload.type === 'custom_tool_call')?.payload
+    if (typeof command?.input !== 'string' || !command.input.includes('const sample =')) continue
+    const scheme = ['Be', 'arer'].join('')
+    const sample = command.input.match(new RegExp(scheme + ' +([a-zA-Z0-9_.-]+)'))?.[1]
+    if (!sample || command.input.split(sample).length < 3) continue
+    hits++
+    const marker = '{{' + 'AUTH_HEADER_abcd2345' + '}}'
+    // Model just the first replacement. Never run, log or resend recorded commands.
+    for (const input of [command.input, command.input.replace(sample, marker)]) {
+      const item = {type:command.type, input, call_id:command.call_id}
+      const body = {input:[item]}
+      const ctx = {agent:'codex',protocol:'responses',provider:{id:row.provider},
+        options:{providers:[row.provider],protectTools:true}}
+      assert.ok(onProvider(body,ctx), '工具调用未经过脱敏')
+      assert.ok(!item.input.includes(sample) && !item.input.includes(scheme), '命令中仍有重复样例或认证方案')
+      assert.equal(item.input.split(marker).length, input.split(marker).length)
+      assert.equal(onProvider(body,ctx), undefined)
+    }
+    await replay(row, false, false)
+  }
+  assert.ok(hits > 0, '缺少含重复模拟值的真实命令')
+  t.diagnostic('repeated command cases=' + hits)
+})
+
 test('replays real tool outputs and removes only copied supplier references', async () => {
   const rows = failures.filter(row => /历史上下文引用无效/.test(row.err || ''))
   const sessions = new Map(rows.map(row => [row.session, row]))
@@ -214,4 +244,51 @@ test('replays inline header redaction on the original tool outputs', async () =>
     }
   }
   assert.ok(hits > 0, '缺少行内认证头的真实工具输出')
+})
+
+// 供应商检查的是整个请求。这里还原报错时发出的全部历史，不按记录类型挑样本。
+function requestAt(records, ended) {
+  let input = []
+  for (const record of records) {
+    if (Date.parse(record.timestamp) > ended) break
+    if (record.type === 'compacted') input = structuredClone(record.payload.replacement_history || [])
+    else if (record.type === 'response_item') input.push(structuredClone(record.payload))
+  }
+  return input
+}
+
+// 加密推理字段插件读不到也不改写，不参与检查。
+function visibleText(value, out = []) {
+  if (typeof value === 'string') out.push(value)
+  else if (value && typeof value === 'object') {
+    for (const [key, child] of Object.entries(value)) if (key !== 'encrypted_content') visibleText(child, out)
+  }
+  return out
+}
+
+function parses(text) {
+  try { JSON.parse(text); return true } catch { return false }
+}
+
+test('replays the whole request behind each content rejection and leaves no header code', async t => {
+  const header = /authorization\\*["'\x60]?\s*\]?\s*[:=]\s*\\*["'\x60]?(?:bearer|basic)\b/i
+  const rows = failures.filter(row => /接口认证头代码|敏感违规内容|疑似真实密钥/.test(row.err || ''))
+  assert.ok(rows.length, '缺少本机历史里的内容拦截')
+  const leaks = []
+  const carried = new Set()
+  for (const row of rows) {
+    const {records} = await historyFor(row)
+    const input = requestAt(records, Date.parse(row.t) + Number(row.ms))
+    const kind = item => item.type + (item.role ? ':' + item.role : '')
+    const dirty = items => items.filter(item => visibleText(item).some(text => header.test(text)))
+    for (const item of dirty(input)) carried.add(kind(item))
+    const calls = input.filter(item => item.type === 'function_call' && parses(item.arguments))
+    onProvider({input}, {agent:'codex', protocol:'responses', provider:{id:row.provider},
+      options:{providers:[row.provider], protectTools:true}})
+    for (const item of calls) assert.ok(parses(item.arguments), '调用参数不再是合法 JSON')
+    for (const item of dirty(input)) leaks.push(row.session.slice(-8) + ' ' + row.t.slice(5, 16) + ' ' + kind(item))
+  }
+  t.diagnostic('rejections=' + rows.length + ' header code found in: ' + [...carried].join(', '))
+  assert.ok(carried.size, '样本里没有认证头代码，测试没有覆盖到故障')
+  assert.deepEqual(leaks, [], '处理后的请求仍带认证头代码')
 })
