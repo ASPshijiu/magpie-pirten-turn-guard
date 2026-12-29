@@ -6,7 +6,7 @@ import { setTimeout as sleep } from 'node:timers/promises'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { branchPrompt, findRollout, isModelRoute, promptFor, readHandoff } from './handoff.mjs'
-import { launchCodexHost, sourceGoal } from './codexhost.mjs'
+import { archiveChannel, launchCodexHost, sourceGoal } from './codexhost.mjs'
 
 const helper = fileURLToPath(new URL('./same_tab.py', import.meta.url))
 const python = path.join(process.env.SystemRoot || 'C:\\Windows', 'py.exe')
@@ -204,7 +204,7 @@ export async function launchPending(turn, brief, saved, options, launch = launch
   return 'background-tab'
 }
 
-export async function transfer(home, request, launch = request.target === 'codexhost' ? launchCodexHost : launchPending, connect) {
+export async function transfer(home, request, launch = request.target === 'codexhost' ? launchCodexHost : launchPending, connect = archiveChannel) {
   const file = await findRollout(home, request.id)
   if (!file) return 'missing'
   const result = await readHandoff(home, file, request)
@@ -297,10 +297,12 @@ export async function transfer(home, request, launch = request.target === 'codex
         reader, readerTurn, ...(goal ? { goal } : {}) })
     }
     const status = await launch(turn, brief, saved, { provider: request.provider, tabMode: request.tabMode, askBranch: request.askBranch === true,
-      current, refresh, backgroundCurrent, claimTab, onHandoff })
+      current, refresh, backgroundCurrent, claimTab, onHandoff, saveBrief,
+      questionTurns: result.questionTurns, connect: () => connect(home) })
     const helperFailure = typeof status === 'string' && /^(?:terminal-io-|helper-)/.test(status)
     const rejected = request.target === 'codexhost' && /^codexhost-start-rejected-/.test(status)
-    if (rejected || status === 'busy' || status === 'codexhost-unavailable' || helperFailure || [...switchFailures.values()].includes(status)) {
+    if (rejected || status === 'busy' || status === 'codexhost-unavailable' || status === 'codexhost-question-pending' ||
+        helperFailure || [...switchFailures.values()].includes(status)) {
       await release(rejected)
     }
     return status ?? 'launched'

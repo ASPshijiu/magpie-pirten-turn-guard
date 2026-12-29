@@ -20,10 +20,32 @@ export async function runHost(args) {
   return JSON.parse(stdout)
 }
 
-function sameTurn(state, id, cwd, turn, status) {
+function matchesTurn(state, id, cwd, turn, status) {
   return state?.threadId === id && state.harnessId === 'codex' && state.cwd === cwd &&
     state.status === status && state.turn?.turnId === turn && state.turn.status === status &&
-    state.pendingQuestions?.length === 0
+    Array.isArray(state.pendingQuestions)
+}
+
+function sameTurn(state, id, cwd, turn, status) {
+  return matchesTurn(state, id, cwd, turn, status) && !state.pendingQuestions.length
+}
+
+// Only a later user turn can continue around an older non-blocking question.
+// Keep the source visible and never infer an answer from a newer message.
+async function earlierQuestions(state, options) {
+  const titles = []
+  for (const question of state.pendingQuestions) {
+    const request = question?.request
+    if (question?.kind !== 'requestUserInputAsync' || !question.turnId || question.turnId === state.turn.turnId ||
+        request?.threadId !== state.threadId || request.turnId !== question.turnId ||
+        options.questionTurns?.get(request.itemId) !== question.turnId ||
+        typeof request.title !== 'string' || !request.title.trim() || request.title.length > 4000) return
+    titles.push(request.title.replace(/pirten_ref:v[0-9]+:[A-Za-z0-9_-]+={0,2}/g, '[已移除历史引用]'))
+  }
+  try {
+    const client = await options.connect()
+    if (await client.getGoal(state.threadId) === null && await client.queueEmpty(state.threadId)) return titles
+  } catch { /* Do not guess whether a goal or queued instruction is present. */ }
 }
 
 // Never print stderr, the command line, or the Host's free-form message. A
@@ -62,7 +84,21 @@ export async function launchCodexHost(turn, brief, saved, options, run = runHost
   const { source, cwd } = brief
   if (!sessionId.test(source) || !isModelRoute(turn.model) || !path.isAbsolute(cwd) ||
       (turn.effort && !/^[a-z-]+$/.test(turn.effort))) return 'session-changed'
-  const message = promptFor(source, saved, brief.goalHandoff)
+  let state
+  try {
+    state = await run(['thread', 'read', source])
+  } catch {
+    return 'codexhost-unavailable'
+  }
+  if (!matchesTurn(state, source, cwd, turn.turn_id, 'failed')) return 'session-changed'
+  const pending = state.pendingQuestions.length > 0
+  if (pending) {
+    const titles = !brief.goalHandoff && await earlierQuestions(state, options)
+    if (!titles) return 'codexhost-question-pending'
+    brief.pendingQuestions = [...new Set([...(brief.pendingQuestions || []), ...titles])]
+    await options.saveBrief()
+  }
+  const message = promptFor(source, saved, brief.goalHandoff, brief.pendingQuestions)
   // Magpie is an external local client. A failed native thread may no longer
   // belong to a live Runtime, so keep it as a reference, not a required parent.
   const args = ['delegate', 'start', '--harness', 'codex', '--cwd', cwd, '--model', turn.model,
@@ -70,13 +106,7 @@ export async function launchCodexHost(turn, brief, saved, options, run = runHost
     '--ref', 'codex://threads/' + source, '--request-id', 'pirten-' + source, '--watch', 'false',
     '--task-name', 'Pirten 接续 · ' + (path.basename(cwd) || 'Codex').slice(0, 70) + ' · ' + source.slice(-6),
     '--task', options.askBranch ? branchPrompt : message]
-  let state
-  try {
-    state = await run(['thread', 'read', source])
-  } catch {
-    return 'codexhost-unavailable'
-  }
-  if (!sameTurn(state, source, cwd, turn.turn_id, 'failed') || !await options.current()) return 'session-changed'
+  if (!await options.current()) return 'session-changed'
   if (!options.claimTab()) return 'duplicate'
   // Retain the lock if the Host might have accepted a submission.
   let stage = 'start'
@@ -89,12 +119,19 @@ export async function launchCodexHost(turn, brief, saved, options, run = runHost
     if (options.askBranch) {
       stage = 'wait'
       if (!await branchReady(started, options.current, run)) return 'codexhost-branch-stopped'
+      if (pending) {
+        const latest = await run(['thread', 'read', source])
+        if (!matchesTurn(latest, source, cwd, turn.turn_id, 'failed') ||
+            JSON.stringify(latest.pendingQuestions) !== JSON.stringify(state.pendingQuestions) ||
+            !await earlierQuestions(latest, options) || !await options.current()) return 'codexhost-branch-stopped'
+      }
       stage = 'send'
       const sent = await run(['thread', 'send', started.threadId, '--watch', 'false', '--message', message])
       if (sent?.threadId !== started.threadId || !sent.turnId || sent.turnId === started.turnId ||
           sent.harnessId !== 'codex') return 'codexhost-unconfirmed'
       readerTurn = sent.turnId
     }
+    if (pending) return 'codexhost-started-with-questions'
     options.onHandoff?.(started.threadId, readerTurn)
     return 'codexhost-started'
   } catch (error) {

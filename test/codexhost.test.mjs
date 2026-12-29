@@ -363,7 +363,7 @@ async function hostFixture(t, changes = {}) {
   }
   const invoke = async (askBranch=false,onHandoff) => {
     const { launchCodexHost } = await import('../codexhost.mjs')
-    return transfer(home,{...request,askBranch,onHandoff},(...args) => launchCodexHost(...args,run))
+    return transfer(home,{...request,askBranch,onHandoff},(...args) => launchCodexHost(...args,run),changes.connect)
   }
   return {...data,calls,invoke}
 }
@@ -555,9 +555,85 @@ test('branch query finishes before the one non-interrupting follow-up to the new
   assert.equal(calls[3].some(v => ['--interrupt','--steer','--mailbox'].includes(v)),false)
 })
 
-test('a live, changed, mismatched or questioning source is never handed off', async t => {
+const openQuestion = {kind:'requestUserInputAsync',turnId:'old',request:{threadId:id,turnId:'old',
+  itemId:'call_example',title:'待定事项是否保留？',options:['选项不应自动选中']}}
+
+async function withOldQuestion(t,changes={}) {
+  const source = {pendingQuestions:[openQuestion]}
+  const connect = async () => ({getGoal:async()=>null,queueEmpty:async()=>true})
+  const data = await hostFixture(t,{source,connect,...changes})
+  const {file,meta,log} = data
+  const old = event('event_msg',{type:'task_started',turn_id:'old'}) + msg('还有另一项工作') +
+    event('response_item',{type:'function_call',name:'request_user_input_async',call_id:'call_example',arguments:'private-arguments'}) +
+    event('event_msg',{type:'task_complete',turn_id:'old'})
+  await writeFile(file, log.replace(event('session_meta',meta),event('session_meta',meta)+old) + stop(limit))
+  return data
+}
+
+test('a verified older async question travels with a later user turn without answering or archiving it',async t=>{
+  for(const branch of [false,true]){
+    const {invoke,calls,saved,dir,meta,home,turn} = await withOldQuestion(t)
+    const tickets=[]
+    assert.equal(await invoke(branch,ticket=>tickets.push(ticket)),'codexhost-started-with-questions')
+    assert.deepEqual(calls.map(args=>args[1]),branch?['read','start','wait','read','send']:['read','start'])
+    assert.deepEqual(tickets,[])
+    const body = await readFile(saved,'utf8')
+    assert.deepEqual(JSON.parse(body).pendingQuestions,[openQuestion.request.title])
+    assert.doesNotMatch(body,/private-arguments|选项不应|call_example/)
+    const prompt = flag(calls.at(-1),branch?'--message':'--task')
+    assert.match(prompt,/pendingQuestions.*未答/)
+    assert.doesNotMatch(calls.flat().join(' '),/待定事项/)
+    assert.equal(await invoke(branch),'duplicate')
+    const receiver = path.join(dir,'rollout-demo-'+child+'.jsonl')
+    await writeFile(receiver,event('session_meta',{...meta,id:child}) + (branch?msg(branchPrompt):'') +
+      event('event_msg',{type:'task_started',turn_id:'t1'}) + event('turn_context',turn) + msg(prompt) +
+      event('response_item',{type:'custom_tool_call_output',output:body}) + event('token_usage_record',{}) + stop(limit))
+    assert.equal(await cleanupReadBrief(home,child,'codexhost'),'removed')
+    let carried
+    await transfer(home,{...request,id:child},(_turn,brief)=>{carried=brief.pendingQuestions})
+    assert.deepEqual(carried,[openQuestion.request.title])
+  }
+})
+
+test('current, blocking, mismatched or unverified questions, goals and queued input still stop handoff',async t=>{
+  const q = openQuestion
+  const changed = fields=>({...q,request:{...q.request,...fields}})
+  for(const questions of [[{...q,kind:'requestUserInput'}],[{...q,kind:'approval'}],
+    [{...changed({turnId:'t1'}),turnId:'t1'}],[changed({threadId:child})],[changed({itemId:'wrong'})],
+    [changed({turnId:'other'})],[changed({title:''})],[q,{}],[null]]){
+    const {invoke,calls,saved} = await withOldQuestion(t,{source:{pendingQuestions:questions}})
+    assert.equal(await invoke(),'codexhost-question-pending')
+    assert.deepEqual(calls.map(args=>args[1]),['read'])
+    await assert.rejects(stat(saved),{code:'ENOENT'})
+  }
+  for(const mode of ['goal','queue','offline','no-user','same-turn']){
+    const connect = async()=>{
+      if(mode==='offline')throw new Error('unavailable')
+      return {getGoal:async()=>mode==='goal'?{status:'active',objective}:null,queueEmpty:async()=>mode!=='queue'}
+    }
+    const {invoke,calls,file}=await withOldQuestion(t,{connect})
+    if(mode==='no-user')await writeFile(file,(await readFile(file,'utf8')).replace(msg('保留已有修改，不要推送'),internal('context')))
+    if(mode==='same-turn')await writeFile(file,(await readFile(file,'utf8')).replaceAll('"old"','"t1"'))
+    assert.equal(await invoke(),'codexhost-question-pending',mode)
+    assert.deepEqual(calls.map(args=>args[1]),['read'])
+  }
+})
+
+test('a question or queue change during the branch check cancels delivery',async t=>{
+  for(const mode of ['answered','queued']){
+    const source={pendingQuestions:[openQuestion]}
+    let queued=false
+    const connect=async()=>({getGoal:async()=>null,queueEmpty:async()=>!queued})
+    const duringWait=()=>{if(mode==='answered')source.pendingQuestions=[];else queued=true}
+    const {invoke,calls}=await withOldQuestion(t,{source,connect,duringWait})
+    assert.equal(await invoke(true),'codexhost-branch-stopped')
+    assert.equal(calls.some(args=>args[1]==='send'),false)
+  }
+})
+
+test('a live, changed or mismatched source is never handed off', async t => {
   for (const source of [{status:'running'},{threadId:child},{cwd:'/'},{harnessId:'other'},
-    {turn:{turnId:'new',status:'failed'}},{pendingQuestions:[{}]}]) {
+    {turn:{turnId:'new',status:'failed'}},{pendingQuestions:null}]) {
     const {invoke,calls,saved} = await hostFixture(t,{source})
     assert.equal(await invoke(),'session-changed')
     assert.deepEqual(calls.map(a=>a[1]),['read'])

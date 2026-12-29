@@ -1,6 +1,6 @@
 {
   "name": "magpie-pirten-turn-guard-codexhost",
-  "version": "1.8.10-codexhost.5",
+  "version": "1.8.10-codexhost.6",
   "private": true,
   "type": "module",
   "description": "Pirten百轮守护 · macOS CodexHost 和 Windows Codex CLI 百次调用和 250K 上下文上限自动接续。",
