@@ -1,0 +1,131 @@
+// Only use Magpie's plugin commands. Leave the original package and its settings in place.
+import { execFileSync } from 'node:child_process'
+import { access, lstat, mkdir, readFile, writeFile } from 'node:fs/promises'
+import { constants, writeFileSync, renameSync, rmSync } from 'node:fs'
+import { createHash, randomUUID } from 'node:crypto'
+import { homedir } from 'node:os'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+const magpie = '/Applications/magpie.app/Contents/MacOS/magpie'
+const original = 'github:jliushi/magpie-pirten-turn-guard'
+const local = path.join(homedir(), '.local/share/magpie-pirten-codexhost')
+const source = fileURLToPath(new URL('.', import.meta.url))
+const restoring = process.argv[2] === '--restore'
+
+function plugin(...args) {
+  try {
+    return execFileSync(magpie, ['plugin', ...args], {
+      stdio:['ignore','pipe','pipe'], timeout:45000, encoding:'utf8'
+    })
+  } catch {
+    throw new Error('Magpie 插件命令失败，请检查 Magpie 日志。操作为 ' + args[0])
+  }
+}
+
+function list() {
+  const data = JSON.parse(plugin('list','--json'))
+  return { ...data, plugins: data.plugins || [] }
+}
+
+// Only replace byte-for-byte, unmodified Mac builds. Keep custom
+// installations untouched. Each rename is atomic, with the manifest last.
+const knownBuilds = new Set([
+  'be06f3d42a1eb0c7b3de8c3b0df1bc355bf34b6103d838f0c3e7d77a4613bd57',
+  '8e244cbed760b16992776a2bfc8d38aec4e7a0e05c11e0111cff50c28e062d6b',
+  '606cd3fe2a054b12c48a991e6862d4a5c4d3628ad894593576afc33a5a47f981'
+])
+async function upgradeKnownBuild(pkg) {
+  const files = ['package.json', ...pkg.files]
+  const hash = createHash('sha256')
+  const updates = []
+  for (const name of files) {
+    const file = path.resolve(local,name)
+    if (!file.startsWith(local+path.sep)) throw new Error('无效文件路径')
+    const info = await lstat(file).catch(error => {
+      if (error.code !== 'ENOENT') throw error
+    })
+    if (!info) return
+    if (!info.isFile() || !(await lstat(path.dirname(file))).isDirectory()) throw new Error('安装目录异常')
+    const old = await readFile(file)
+    const next = await readFile(path.join(source,name))
+    hash.update(name).update('\0').update(old).update('\0')
+    if (!old.equals(next)) updates.unshift({file,next})
+  }
+  if (!updates.length) return
+  if (!knownBuilds.has(hash.digest('hex'))) {
+    throw new Error('检测到已有不同版本或本地修改，未覆盖 ' + local)
+  }
+  for (const {file,next} of updates) {
+    const tmp = file + '.' + randomUUID() + '.tmp'
+    try {
+      writeFileSync(tmp,next,{flag:'wx',mode:0o600})
+      renameSync(tmp,file)
+    } finally {
+      rmSync(tmp,{force:true})
+    }
+  }
+}
+
+async function stage() {
+  const pkg = JSON.parse(await readFile(path.join(source,'package.json'), 'utf8'))
+  await mkdir(local,{recursive:true,mode:0o700})
+  if (!(await lstat(local)).isDirectory()) throw new Error('安装目录异常')
+  await upgradeKnownBuild(pkg)
+  for (const name of ['package.json',...pkg.files]) {
+    const file = path.resolve(local,name)
+    if (!file.startsWith(local+path.sep)) throw new Error('无效文件路径')
+    const contents = await readFile(path.join(source,name))
+    await mkdir(path.dirname(file),{recursive:true,mode:0o700})
+    if (!(await lstat(path.dirname(file))).isDirectory()) throw new Error('安装子目录异常')
+    try {
+      await writeFile(file,contents,{flag:'wx',mode:0o600})
+    } catch (error) {
+      if (error.code !== 'EEXIST') throw error
+      if (!(await lstat(file)).isFile() || !contents.equals(await readFile(file))) {
+        throw new Error('检测到已有不同版本，未覆盖 ' + file)
+      }
+    }
+  }
+}
+
+async function install() {
+  if (process.platform !== 'darwin' || process.argv.length > (restoring ? 3 : 2)) {
+    throw new Error('请在 Mac 上运行 node install-macos.mjs 或附加 --restore 恢复原版。')
+  }
+  const before = list()
+  const old = before.plugins.find(p => p.spec === original)
+  const previous = before.plugins.find(p => p.spec === local)
+  const [active, inactive] = restoring ? [original, local] : [local, original]
+  if (restoring && (!old || !previous)) throw new Error('未找到可恢复的原版或本地版')
+  if (!restoring) {
+    await access('/Applications/codexhost.app/Contents/MacOS/codexhost', constants.X_OK)
+    await stage()
+  }
+  const enabledBefore = before.plugins.filter(p => !p.off).map(p => p.spec)
+  try {
+    if (!previous) {
+      plugin('add', local)
+      const options = old?.options ?? {enabled:true, providers:['pirten'], protectTools:true, delaySeconds:3}
+      plugin('options', local, JSON.stringify(options))
+    } else if (!enabledBefore.includes(active)) plugin('on', active)
+    const loaded = list()
+    if (!loaded.loaded?.some(p=>p.spec === active) || !loaded.middleware?.[active]?.hooks.includes('onProvider')) {
+      throw new Error('新插件尚未加载，保持原设置')
+    }
+    if (enabledBefore.includes(inactive)) plugin('off', inactive)
+    const after = list()
+    if (!after.loaded?.some(p=>p.spec === active) || after.plugins.some(p=>p.spec===inactive && !p.off) ||
+        !after.middleware?.[active]?.hooks.includes('onProvider')) throw new Error('切换后的插件状态不符')
+    console.log(restoring ? '已恢复原版，保留本地版及其设置。' : '已启用 Pirten百轮守护 · CodexHost，安装目录为 ' + local)
+  } catch (error) {
+    if (enabledBefore.includes(inactive)) plugin('on', inactive)
+    if (!enabledBefore.includes(active) && list().plugins.some(p=>p.spec===active && !p.off)) plugin('off', active)
+    throw error
+  }
+}
+
+install().catch(error => {
+  console.error(error.message)
+  process.exitCode = 1
+})

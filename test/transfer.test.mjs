@@ -39,10 +39,10 @@ async function fixture(t, model = request.model) {
   const turn = {model, turn_id: 'task', cwd: home, sandbox_policy: {type:'workspace-write'}, approval_policy: 'on-request'}
   const log = record('session_meta', meta) + started + record('turn_context', turn) +
     user('# AGENTS.md instructions for demo') + user('继续检查，不要推送') +
-    record('response_item', {type:'reasoning', text:'private'}) +
+    record('response_item', {type:'reasoning', text:'private-reasoning'}) +
     record('compacted', {replacement_history: []}) +
     record('response_item', {type:'custom_tool_call', call_id:'c', name:'exec', input:'*** Update File: main.ts'}) +
-    record('response_item', {type:'custom_tool_call_output', call_id:'c', output:'private'})
+    record('response_item', {type:'custom_tool_call_output', call_id:'c', output:'private-tool-output'})
   await writeFile(file, log + ended(limit))
   return {home, file, log, turn}
 }
@@ -121,7 +121,7 @@ test('Concurrent and repeated events produce one launch, with a local brief only
   async function launch(turn, brief, file) {
     count++
     const saved = await readFile(file, 'utf8')
-    assert.equal(saved.includes('private'), false)
+    assert.doesNotMatch(saved, /private-reasoning|private-tool-output/)
     assert.equal(brief.user.length, 1)
     assert.equal(brief.user[0].text, '继续检查，不要推送')
     assert.deepEqual(brief.files, ['main.ts'])
@@ -258,7 +258,7 @@ test('Handoff keeps real instructions and the last command exit code without raw
     const content = await readFile(saved, 'utf8')
     assert.deepEqual(brief.user.map(item => item.text), ['继续检查，不要推送','确认本地修改'])
     assert.deepEqual(brief.lastCommand, { exitCode: 1, at: time.toISOString() })
-    assert.doesNotMatch(content, /private|project rules|\.jsonl/)
+    assert.doesNotMatch(content, /private[- ](?:reasoning|tool-output|command|output)|project rules|\.jsonl/)
     assert.equal(brief.rollout, undefined)
   }), 'launched')
 })
@@ -524,7 +524,7 @@ test('Host recovery only resumes a recent saved replacement for an unchanged mon
   await check({})
 })
 
-for (const format of ['object', 'tuple']) test('Wrapped exec ' + format + ' requires an exact read and a later response, then survives another handoff', async t => {
+for (const format of ['object', 'tuple', 'settled']) test('Wrapped exec ' + format + ' requires an exact read and a later response, then survives another handoff', async t => {
   const {home, file, log} = await fixture(t)
   let saved
   await transfer(home, request, (turn, brief, path) => { saved = path })
@@ -535,6 +535,7 @@ for (const format of ['object', 'tuple']) test('Wrapped exec ' + format + ' requ
   const wrapped = value => record('response_item', {type:'custom_tool_call_output', output:[
     {type:'input_text', text:'Script completed'},
     {type:'input_text', text:JSON.stringify(format === 'tuple' ? [0, value + '\r\n', null] :
+      format === 'settled' ? {status:'fulfilled',value:{exit_code:0,output:value + '\n'}} :
       {exit_code:0, output:value.replaceAll('\n','\r\n') + '\r\n'})}
   ]})
   const reply = record('token_usage_record', {})

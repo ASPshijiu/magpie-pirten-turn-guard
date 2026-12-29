@@ -4,9 +4,10 @@ import { lstat, readFile, readdir, stat, unlink, writeFile } from 'node:fs/promi
 import { createInterface } from 'node:readline'
 import path from 'node:path'
 
-const sessionId = /^[a-f0-9]{8}-[a-f0-9]{4}-7[a-f0-9]{3}-[a-f0-9]{4}-[a-f0-9]{12}$/i
+export const sessionId = /^[a-f0-9]{8}-[a-f0-9]{4}-7[a-f0-9]{3}-[a-f0-9]{4}-[a-f0-9]{12}$/i
 const callLimitError = /(?:本会话累计调用已达\s*100\s*次|当前会话已达\s*100\s*轮)上限[，,]\s*请新开会话继续/
 const contextLimitError = /当前会话上下文已接近\s*250\s*K\s*上限[，,]\s*请直接新开一个会话继续/i
+const compactRefusal = /本站不支持上下文压缩[，,]\s*请直接新开一个会话继续/
 const handoffTag = /^【Pirten 自动接续 ([0-9a-f-]+)】/
 // Also recognize this optional opening question in older handoff chains.
 export const branchPrompt = '查询当前git分支'
@@ -23,6 +24,12 @@ export function isCli(meta, id) {
     meta.model_provider === 'magpie' && (!meta.thread_source || meta.thread_source === 'user')
 }
 
+function matchesSession(meta, id, target) {
+  if (target !== 'codexhost') return isCli(meta, id)
+  return meta?.id === id && meta.source === 'vscode' && meta.originator === 'codexhost_identity_reader' &&
+    ['openai', 'magpie'].includes(meta.model_provider) && (!meta.thread_source || meta.thread_source === 'user')
+}
+
 export function selectedProviders(options) {
   const ids = Array.isArray(options?.providers) ? options.providers : [options?.provider]
   return new Set(ids.filter(id => typeof id === 'string' && /^[a-z0-9][\w.-]*$/i.test(id)))
@@ -33,14 +40,21 @@ export function isModelRoute(model) {
 }
 
 // Match the supplier that served the request and keep the model Codex asked for.
-export function candidate(row, now, provider) {
-  if (!provider || row?.kind || !isLocalCodexUsage(row) || row.provider !== provider ||
-      row.status !== 400 || row.upstream_status !== 400 || row.ep !== '/v1/responses') return
+export function candidate(row, now, provider, target) {
+  if (!provider || !isLocalCodexUsage(row) || row.provider !== provider ||
+      row.status !== 400 || row.upstream_status !== 400) return
+  // CodexHost tags automatic compaction separately, even when it ends the
+  // user's current turn. Other background work and generic 400s stay excluded.
+  const compact = target === 'codexhost' && row.kind === 'compact' &&
+    typeof row.err === 'string' && compactRefusal.test(row.err)
+  if (row.kind && !compact) return
+  if (row.ep !== '/v1/responses' && !(target === 'codexhost' && row.ep === '/backend-api/codex/responses')) return
   const model = row.req || (row.model && provider + '/' + row.model)
   if (!isModelRoute(model)) return
   const ended = Date.parse(row.t) + Number(row.ms)
   if (!Number.isFinite(ended) || Math.abs(now - ended) > 60 * seconds) return
-  return { id: row.session, provider, model, ended }
+  return { id: row.session, provider, model, ended, ...(target === 'codexhost' ? { target } : {}),
+    ...(compact ? { kind: 'compact' } : {}) }
 }
 
 // Codex CLI uses the local date at thread creation, also encoded in its UUIDv7.
@@ -105,6 +119,9 @@ function collectBriefs(item, source, copies) {
       try {
         const result = JSON.parse(text)
         if (typeof result.output === 'string') text = result.output
+        // CodexHost also serializes each Promise.allSettled result separately.
+        if (result.status === 'fulfilled' && result.value?.exit_code === 0 &&
+            typeof result.value.output === 'string') text = result.value.output
         // Parallel exec results are also printed as [exitCode, stdout, sessionId].
         if (Array.isArray(result) && result.length === 3 && result[0] === 0 &&
             typeof result[1] === 'string' && result[2] === null) text = result[1]
@@ -141,10 +158,10 @@ async function previousBrief(home, id, cwd, reader, recorded) {
 
 // Never remove the brief just because a tab opened or the prompt was submitted.
 // Wait for both the complete read and a subsequent model response in this thread.
-export async function cleanupReadBrief(home, reader) {
+export async function cleanupReadBrief(home, reader, target, onReceipt) {
   const file = await findRollout(home, reader)
   if (!file) return 'waiting'
-  let meta, parent
+  let meta, parent, turn, promptTurn, prompt
   const recorded = new Set()
   let first = true
   const lines = createInterface({ input: createReadStream(file), crlfDelay: Infinity })
@@ -155,12 +172,14 @@ export async function cleanupReadBrief(home, reader) {
     const p = record.payload
     if (record.type === 'session_meta') {
       meta = p
-      if (!isCli(meta, reader)) return 'unrelated'
+      if (!matchesSession(meta, reader, target)) return 'unrelated'
     }
+    if (record.type === 'turn_context') turn = p.turn_id
     if (recorded.size && record.type === 'token_usage_record') {
       const folder = path.join(home, 'pirten-handoff', parent)
       const saved = path.join(folder, 'brief.json')
       const lock = path.join(folder, 'launch.lock')
+      let brief
       try {
         if (!(await lstat(path.dirname(folder))).isDirectory() || !(await lstat(folder)).isDirectory() ||
             !(await lstat(lock)).isFile() || !(await lstat(saved)).isFile()) return 'unrelated'
@@ -169,12 +188,19 @@ export async function cleanupReadBrief(home, reader) {
           recorded.clear()
           continue
         }
-        if (JSON.parse(body).cwd !== meta.cwd) return 'unrelated'
+        brief = JSON.parse(body)
+        if (brief.cwd !== meta.cwd) return 'unrelated'
         await writeFile(lock, JSON.stringify({reader, digest: digest(body)}))
         await unlink(saved)
       } catch (error) {
         if (error.code === 'ENOENT') return 'absent'
         throw error
+      }
+      // Old logs still qualify for cleanup, but only a response in the exact
+      // turn that received our prompt is evidence for automatic archival.
+      if (target === 'codexhost' && prompt === promptFor(parent, saved) &&
+          turn && turn === promptTurn && p?.turn_id === turn && p.thread_id === reader) {
+        await onReceipt?.({ source: parent, reader, readerTurn: turn, cwd: meta.cwd, sourceBytes: brief.sourceBytes })
       }
       return 'removed'
     }
@@ -188,6 +214,8 @@ export async function cleanupReadBrief(home, reader) {
       }
       parent = text.match(handoffTag)?.[1]
       if (!meta || !sessionId.test(parent) || parent === reader) return 'unrelated'
+      promptTurn = turn
+      prompt = text
     }
     if (parent) collectBriefs(p, parent, recorded)
   }
@@ -210,7 +238,7 @@ export async function readHandoff(home, file, request) {
     const p = record.payload
     if (record.type === 'session_meta') {
       meta = p
-      if (!isCli(meta, request.id)) return
+      if (!matchesSession(meta, request.id, request.target)) return
     }
     if (record.type === 'turn_context') turn = p
     if (record.type === 'event_msg') {
@@ -273,13 +301,24 @@ export async function readHandoff(home, file, request) {
     if (lastTool && p.call_id === lastTool.id && p.type.endsWith('_output')) lastTool.resultLine = line
   }
   const error = end?.payload.error?.message || ''
+  const expectedError = request.kind === 'compact'
+    ? request.target === 'codexhost' && compactRefusal.test(error)
+    : callLimitError.test(error) || contextLimitError.test(error)
   if (!meta || !turn || !started || !end || started !== end.payload.turn_id ||
       turn.turn_id !== started || turn.model !== request.model ||
-      !(callLimitError.test(error) || contextLimitError.test(error)) ||
+      !expectedError ||
       !Number.isFinite(Date.parse(end.timestamp)) ||
       Math.abs(Date.parse(end.timestamp) - request.ended) > 10 * seconds) return
 
   const cwd = turn.cwd || meta.cwd
+  if (request.target === 'codexhost') {
+    // The external CLI has no flags to carry over a restricted permission profile.
+    if (turn.sandbox_policy?.type !== 'danger-full-access' || turn.approval_policy !== 'never' ||
+        !path.isAbsolute(cwd) || cwd !== meta.cwd || /[\r\n\0]/.test(cwd)) return
+    // A rejected initial branch query or an unread handoff must never spawn a chain.
+    if ((!parent && user.length === 1 && user[0].text === branchPrompt) ||
+        (parent && !recorded.size && !user.length)) return
+  }
   const files = changedFiles ?? proposed
   const prior = parent && await previousBrief(home, parent, cwd, meta.id, recorded)
   if (parent && !prior) return
@@ -306,7 +345,8 @@ export async function readHandoff(home, file, request) {
 
 export function promptFor(id, briefFile) {
   return '【Pirten 自动接续 ' + id + '】请用 UTF-8 读取「' + briefFile +
-    '」。按 user 的要求和最新修正继续，用工作区文件及 Git 状态核对进度。' +
+    '」。请一次完整读取这份 JSON，确保输出未截断。user 按时间排列，以最后的要求和修正为准。' +
+    '用工作区文件及 Git 状态核对进度。若用户要求先给计划审核，只写计划，等待确认。' +
     '不要为接续读取或输出旧会话原始日志。' +
     '保留已有修改，遵守原授权，避免重复提交、发送或部署。已完成则直接报告。'
 }

@@ -11,7 +11,8 @@
 <body>
   <main>
     <h1>Pirten百轮守护</h1>
-    <p>Codex CLI 触发百次调用或 250K 上下文上限后，在原工作目录自动接续任务。</p>
+    <p class="mac">达到百轮或 250K 上限，或供应商拒绝压缩并要求新开会话时，在原目录接续任务。</p>
+    <p class="windows">Codex CLI 触发百次调用或 250K 上下文上限后，在原工作目录自动接续任务。</p>
     <fieldset disabled>
       <section class="provider-settings" aria-labelledby="provider-title">
         <h2 id="provider-title">监控供应商 <small>可多选</small></h2>
@@ -31,7 +32,11 @@
         <span>接续前多发一句「查询当前git分支」</span>
         <input id="askBranch" type="checkbox" role="switch">
       </label>
-      <label>
+      <label class="mac">
+        <span>接续成功后自动归档原对话</span>
+        <input id="archiveOriginal" type="checkbox" role="switch">
+      </label>
+      <label class="windows">
         <span>新会话打开位置</span>
         <select id="tabMode">
           <option value="same">优先当前，后台另开标签页</option>
@@ -49,13 +54,19 @@
       </label>
     </fieldset>
     <output role="status"></output>
+    <details class="mac" open>
+      <summary>如何找到接续对话？</summary>
+      <p>保持 CodexHost 运行，在原项目下找「Pirten 接续 · 项目名 · 编号」。新对话沿用原模型和推理强度。若原对话有新消息，插件会停止交接。</p>
+      <p>开启自动归档后，新对话读完摘要并收到后续模型响应，插件才会归档原对话。原对话有新消息或排队消息时会跳过。插件看不到未发送的草稿，请先保存重要内容。已归档的对话可恢复。</p>
+    </details>
     <details>
       <summary>什么时候会自动接续？</summary>
       <p>所选供应商返回 HTTP 400，且同一条 Codex 会话因百次调用上限或接近 250K 上下文上限被要求新开会话时，插件会自动接续。普通限流和网络错误会跳过。</p>
+      <p class="mac">如果供应商明确提示“本站不支持上下文压缩，请直接新开一个会话继续”，插件也会接续。接续后的对话再次遇到这类错误时同样生效。仅处理本机 CodexHost 的 Codex 对话。受限或需要审批的对话会跳过。</p>
     </details>
     <details>
       <summary>新会话会接到哪些内容？</summary>
-      <p>优先在当前标签页用 <code>/new</code> 接续。后台会话达到上限时，插件会核对原会话记录，另开标签页继续。输入框有草稿时会等待，原会话已有新消息或已关闭时会停止。</p>
+      <p class="windows">优先在当前标签页用 <code>/new</code> 接续。后台会话达到上限时，插件会核对原会话记录，另开标签页继续。输入框有草稿时会等待，原会话已有新消息或已关闭时会停止。</p>
       <p>Codex 自动加载项目指令和环境信息。插件在本机读取 Git 分支，默认只发一条交接提示。开启额外提问后，先发「查询当前git分支」，等回答结束再发交接提示。</p>
       <p>交接文件暂存在 Codex 数据目录下的 <code>pirten-handoff</code> 文件夹。新会话完整读取并继续工作后，插件会自动删除这份文件。</p>
     </details>

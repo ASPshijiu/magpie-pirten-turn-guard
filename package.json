@@ -1,36 +1,37 @@
 {
-  "name": "magpie-pirten-turn-guard",
-  "version": "1.8.10",
+  "name": "magpie-pirten-turn-guard-codexhost",
+  "version": "1.8.10-codexhost.4",
   "private": true,
   "type": "module",
-  "description": "Pirten百轮守护 · Codex CLI 百次调用和 250K 上下文上限自动接续。",
-  "keywords": ["magpie-plugin", "magpie", "pirten", "codex", "windows-terminal"],
+  "description": "Pirten百轮守护 · macOS CodexHost 和 Windows Codex CLI 百次调用和 250K 上下文上限自动接续。",
+  "keywords": ["codexhost", "macos", "magpie-plugin", "magpie", "pirten", "codex", "windows-terminal"],
   "repository": {
     "type": "git",
     "url": "https://github.com/jliushi/magpie-pirten-turn-guard.git"
   },
-  "files": ["pirten.hooks.mjs", "privacy.middleware.mjs", "handoff.mjs", "launch.mjs", "same_tab.py", "page/index.html", "page/providers.html", "page/settings.js", "page/settings.css", "README.md"],
+  "files": ["pirten.hooks.mjs", "privacy.middleware.mjs", "handoff.mjs", "launch.mjs", "codexhost.mjs", "same_tab.py", "page/index.html", "page/providers.html", "page/settings.js", "page/settings.css", "README.md"],
   "magpie": {
-    "name": "Pirten百轮守护",
+    "name": "Pirten百轮守护 · CodexHost",
     "summary": {
-      "zh": "Codex CLI 触发百次调用或 250K 上下文上限后自动接续，可选择先询问当前 Git 分支。",
-      "en": "Continue Codex CLI work at the 100-call or 250K context limit, with an optional Git branch question before handoff."
+      "zh": "百次调用或 250K 上限后自动接续。Mac 上也支持供应商拒绝压缩并要求新开会话时接续，可选分支查询和自动归档。",
+      "en": "Continue at the 100-call or 250K limit. On Mac, also handle explicit compaction refusals that require a new chat. Git branch checks and archiving are optional."
     },
     "hooks": "./pirten.hooks.mjs",
     "middleware": "./privacy.middleware.mjs",
     "permissions": ["providers:list"],
-    "options": { "enabled": true, "providers": [], "delaySeconds": 3, "tabMode": "same", "askBranch": false, "protectTools": true },
+    "options": { "enabled": true, "providers": [], "delaySeconds": 3, "tabMode": "same", "askBranch": false, "archiveOriginal": false, "protectTools": true },
     "page": {
-      "title": "Pirten百轮守护",
-      "titles": { "zh": "Pirten百轮守护", "zh-TW": "Pirten百輪守護" },
+      "title": "Pirten百轮守护 · CodexHost",
+      "titles": { "zh": "Pirten百轮守护 · CodexHost", "zh-TW": "Pirten百輪守護 · CodexHost" },
       "file": "page/index.html"
     }
   },
   "scripts": {
-    "test": "npm run test:unit && npm run test:terminal && npm run test:history",
+    "test": "npm run test:unit && npm run test:terminal",
     "test:unit": "node --test test/*.test.mjs",
-    "test:terminal": "py -3 -B test/test_same_tab.py",
+    "test:terminal": "node test/terminal.mjs",
     "test:history": "node --test test/history-replay.local.mjs",
-    "test:all": "npm test"
+    "test:history:mac": "node --test test/codexhost-replay.local.mjs",
+    "test:all": "npm test && node test/history.mjs"
   }
 }

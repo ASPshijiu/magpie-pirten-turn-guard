@@ -4,9 +4,10 @@ import os from 'node:os'
 import path from 'node:path'
 import { candidate, cleanupReadBrief, isLocalCodexUsage, selectedProviders } from './handoff.mjs'
 import { recoverWaiting, transfer } from './launch.mjs'
+import { archiveOriginal } from './codexhost.mjs'
 
-const home = process.env.CODEX_HOME || path.join(os.homedir(), '.codex')
-const usage = path.join(os.homedir(), '.config', 'magpie', 'usage.jsonl')
+const defaultHome = process.env.CODEX_HOME || path.join(os.homedir(), '.codex')
+const defaultUsage = path.join(os.homedir(), '.config', 'magpie', 'usage.jsonl')
 
 function logError(error) {
   const code = error.code || error.message
@@ -15,14 +16,17 @@ function logError(error) {
 
 // Start at EOF on the first live request. The usage file is appended at response time.
 // No request or response is modified. The watcher stops when traffic goes idle.
-export function followUsage(file, consume, onSuccess) {
-  let offset = statSync(file).size
+export function followUsage(file, consume, onSuccess, target) {
+  const initial = statSync(file, { throwIfNoEntry: false })
+  let offset = initial?.size || 0
+  let inode = initial?.ino
   let fragment = Buffer.alloc(0)
   return async function readNew(now, provider) {
     const handle = await open(file, 'r')
     try {
-      const { size } = await handle.stat()
-      if (size < offset) {
+      const { size, ino } = await handle.stat()
+      if (ino !== inode || size < offset) {
+        inode = ino
         offset = 0
         fragment = Buffer.alloc(0)
       }
@@ -38,7 +42,7 @@ export function followUsage(file, consume, onSuccess) {
         let row
         try { row = JSON.parse(line) } catch { continue }
         const selected = provider instanceof Set ? (provider.has(row?.provider) && row.provider) : provider
-        const request = candidate(row, now, selected)
+        const request = candidate(row, now, selected, target)
         if (request) consume(request)
         // A routed handoff can finish reading its brief on a different provider.
         if (row?.status === 200 && !row.kind && isLocalCodexUsage(row)) {
@@ -51,115 +55,166 @@ export function followUsage(file, consume, onSuccess) {
   }
 }
 
-let timer, until, delay, current, settings
-const pending = new Map()
-const running = new Map()
-const checked = new Set()
-const cleaning = new Map()
+export function createGuard({ home, usage, platform, launch, archive = archiveOriginal }) {
+  const target = platform === 'darwin' ? 'codexhost' : platform === 'win32' ? 'cli' : undefined
+  let timer, until, delay, current, settings, read, inFlight
+  const pending = new Map()
+  const running = new Map()
+  const checked = new Set()
+  const cleaning = new Map()
+  // Eligibility exists only in this active watcher. Never sweep old receipts,
+  // replay an archive on startup, or use an earlier launch after re-enabling.
+  const archives = new Map()
 
-function scheduleCleanup(reader) {
-  if (checked.has(reader) || cleaning.has(reader)) return
-  // The gateway can finish slightly before Codex flushes its usage record.
-  const task = setTimeout(async () => {
+  async function received(receipt) {
+    const ticket = archives.get(receipt.source)
+    if (!ticket || ticket.reader !== receipt.reader || ticket.readerTurn !== receipt.readerTurn ||
+        ticket.cwd !== receipt.cwd || ticket.sourceBytes !== receipt.sourceBytes) return
+    const active = () => archives.get(ticket.source) === ticket && Date.now() < ticket.expires &&
+      settings.archiveOriginal && settings.enabled && settings.providers.has(ticket.provider)
     try {
-      const result = await cleanupReadBrief(home, reader)
-      if (result !== 'waiting') {
-        if (checked.size >= 256) checked.delete(checked.values().next().value)
-        checked.add(reader)
-      }
-    } catch (error) {
-      if (error.code !== 'ENOENT') logError(error)
+      const status = active() ? await archive(home, ticket, active) : 'archive-skipped'
+      console.info('[pirten-handoff]', ticket.source.slice(0, 8), status)
     } finally {
-      cleaning.delete(reader)
+      if (archives.get(ticket.source) === ticket) archives.delete(ticket.source)
     }
-  }, 1500)
-  cleaning.set(reader, task)
-}
-
-function schedule(request) {
-  if (!settings.enabled || !settings.providers.has(request.provider)) return
-  const prior = running.get(request.id)
-  if (prior && prior.ended >= request.ended) return
-  if (prior) prior.cancelled = true
-  clearTimeout(pending.get(request.id))
-  const task = setTimeout(async () => {
-    // Wait for the previous turn to release its launch.lock. A second 400
-    // from a real follow-up must not be lost as a duplicate.
-    if (prior) await prior.done.catch(() => {}) // logged by the original job
-    if (pending.get(request.id) !== task) return
-    pending.delete(request.id)
-    if (!settings.enabled || !settings.providers.has(request.provider)) return
-    const job = { ended: request.ended, cancelled: false }
-    running.set(request.id, job)
-    try {
-      job.done = transfer(home, { ...request, tabMode: settings.tabMode, askBranch: settings.askBranch,
-        active: () => !job.cancelled && settings.enabled && settings.providers.has(request.provider) })
-      const status = await job.done
-      console.info('[pirten-handoff]', request.id.slice(0, 8), status)
-    } catch (error) {
-      logError(error)
-    } finally {
-      if (running.get(request.id) === job) running.delete(request.id)
-    }
-  }, delay)
-  pending.set(request.id, task)
-}
-
-function stop() {
-  current = undefined
-  clearInterval(timer)
-  timer = undefined
-  for (const task of pending.values()) clearTimeout(task)
-  pending.clear()
-  for (const job of running.values()) job.cancelled = true
-  for (const task of cleaning.values()) clearTimeout(task)
-  cleaning.clear()
-}
-
-export function onRequest(_body, ctx) {
-  if (process.platform !== 'win32' || ctx.protocol !== 'responses' || (ctx.agent && ctx.agent !== 'codex')) return
-  // A new turn takes priority over a delayed transfer, even if the new turn
-  // goes to a different model and hasn't appeared in the usage log yet.
-  if (ctx.session && !ctx.kind) {
-    clearTimeout(pending.get(ctx.session))
-    pending.delete(ctx.session)
-    const job = running.get(ctx.session)
-    if (job) job.cancelled = true
   }
-  const providers = selectedProviders(ctx.options)
-  settings = {
-    providers,
-    enabled: ctx.options?.enabled !== false,
-    tabMode: ctx.options?.tabMode === 'new' ? 'new' : 'same',
-    askBranch: ctx.options?.askBranch === true
-  }
-  if (!providers.size || !settings.enabled) {
-    stop()
-    return
-  }
-  delay = Math.max(2, Math.min(30, Number(ctx.options?.delaySeconds) || 3)) * 1000
-  until = Date.now() + 1200000
-  const key = JSON.stringify([...providers])
-  if (timer && current === key) return
-  stop()
-  current = key
-  try {
-    const readNew = followUsage(usage, schedule, scheduleCleanup)
-    void recoverWaiting(home, providers).then(results => {
-      for (const [id, status] of results) console.info('[pirten-handoff]', id, status)
-    }).catch(logError)
-    let busy = false
-    timer = setInterval(async () => {
-      if (busy) return
-      if (Date.now() > until && !pending.size && !running.size) return stop()
-      busy = true
+
+  function scheduleCleanup(reader) {
+    if (checked.has(reader) || cleaning.has(reader)) return
+    // The gateway can finish slightly before Codex flushes its usage record.
+    const task = setTimeout(async () => {
       try {
-        if (key === current) await readNew(Date.now(), providers)
-      } catch (error) { logError(error) }
-      finally { busy = false }
-    }, 1000)
-    timer.unref()
-  } catch (error) {
-    logError(error)
+        const result = await cleanupReadBrief(home, reader, target, received)
+        if (result !== 'waiting') {
+          if (checked.size >= 256) checked.delete(checked.values().next().value)
+          checked.add(reader)
+        }
+      } catch (error) {
+        if (error.code !== 'ENOENT') logError(error)
+      } finally {
+        cleaning.delete(reader)
+      }
+    }, 1500)
+    cleaning.set(reader, task)
   }
+
+  function schedule(request) {
+    if (!settings.enabled || !settings.providers.has(request.provider)) return
+    const prior = running.get(request.id)
+    if (prior && prior.ended >= request.ended) return
+    if (prior) prior.cancelled = true
+    clearTimeout(pending.get(request.id))
+    const task = setTimeout(async () => {
+      // Wait for the previous turn to release its launch.lock. A second 400
+      // from a real follow-up must not be lost as a duplicate.
+      if (prior) await prior.done.catch(() => {}) // logged by the original job
+      if (pending.get(request.id) !== task) return
+      pending.delete(request.id)
+      if (!settings.enabled || !settings.providers.has(request.provider)) return
+      const job = { ended: request.ended, cancelled: false, archive: settings.archiveOriginal }
+      running.set(request.id, job)
+      try {
+        job.done = transfer(home, { ...request, tabMode: settings.tabMode, askBranch: settings.askBranch,
+          onHandoff: ticket => {
+            if (job.archive && !job.cancelled && settings.archiveOriginal) {
+              archives.set(request.id, { ...ticket, expires: Date.now() + 1200000 })
+            }
+          },
+          active: () => !job.cancelled && settings.enabled && settings.providers.has(request.provider) }, launch)
+        const status = await job.done
+        console.info('[pirten-handoff]', request.id.slice(0, 8), status)
+      } catch (error) {
+        logError(error)
+      } finally {
+        if (running.get(request.id) === job) running.delete(request.id)
+      }
+    }, delay)
+    pending.set(request.id, task)
+  }
+
+  function stop() {
+    current = undefined
+    read = undefined
+    clearInterval(timer)
+    timer = undefined
+    for (const task of pending.values()) clearTimeout(task)
+    pending.clear()
+    for (const job of running.values()) job.cancelled = true
+    for (const task of cleaning.values()) clearTimeout(task)
+    cleaning.clear()
+    archives.clear()
+  }
+
+  function onRequest(_body, ctx) {
+    if (!target || ctx.protocol !== 'responses' || (ctx.agent && ctx.agent !== 'codex')) return
+    // A new turn takes priority over a delayed transfer, even if the new turn
+    // goes to a different model and hasn't appeared in the usage log yet.
+    if (ctx.session && !ctx.kind) {
+      clearTimeout(pending.get(ctx.session))
+      pending.delete(ctx.session)
+      archives.delete(ctx.session)
+      const job = running.get(ctx.session)
+      if (job) job.cancelled = true
+    }
+    const providers = selectedProviders(ctx.options)
+    settings = {
+      providers,
+      enabled: ctx.options?.enabled !== false,
+      tabMode: ctx.options?.tabMode === 'new' ? 'new' : 'same',
+      askBranch: ctx.options?.askBranch === true,
+      archiveOriginal: target === 'codexhost' && ctx.options?.archiveOriginal === true
+    }
+    if (!settings.archiveOriginal) {
+      archives.clear()
+      for (const job of running.values()) job.archive = false
+    }
+    if (!providers.size || !settings.enabled) {
+      stop()
+      return
+    }
+    delay = Math.max(2, Math.min(30, Number(ctx.options?.delaySeconds) || 3)) * 1000
+    until = Date.now() + 1200000
+    const key = JSON.stringify([...providers])
+    if (timer && current === key) return
+    stop()
+    current = key
+
+    try {
+      const deliver = fn => value => { if (key === current) fn(value) }
+      const tail = followUsage(usage, deliver(schedule), deliver(scheduleCleanup), target)
+      read = () => tail(Date.now(), providers)
+      if (target === 'cli') {
+        void recoverWaiting(home, providers).then(results => {
+          for (const [id, status] of results) console.info('[pirten-handoff]', id, status)
+        }).catch(logError)
+      } else {
+        console.info('[pirten-handoff]', 'codexhost-ready', 'external-client', 'compact-guard',
+          settings.archiveOriginal ? 'archive-on' : 'archive-off')
+      }
+      timer = setInterval(poll, 1000)
+      timer.unref?.()
+    } catch (error) {
+      stop()
+      logError(error)
+    }
+  }
+
+  function poll() {
+    if (!read || inFlight) return inFlight
+    if (Date.now() > until && !pending.size && !running.size) return stop()
+    for (const [id, ticket] of archives) if (Date.now() >= ticket.expires) archives.delete(id)
+    inFlight = read().catch(error => {
+      if (error.code !== 'ENOENT') logError(error)
+    }).finally(() => { inFlight = undefined })
+    return inFlight
+  }
+
+  return { onRequest, poll }
+}
+
+const guard = createGuard({ home: defaultHome, usage: defaultUsage, platform: process.platform })
+
+export function onRequest(body, ctx) {
+  guard.onRequest(body, ctx)
 }

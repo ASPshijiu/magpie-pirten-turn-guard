@@ -11,7 +11,17 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-import same_tab as tab
+if sys.platform == "win32":
+    import same_tab as tab
+else:
+    # No console calls are made in these replays. Stub DLL loading at import.
+    import ctypes
+    with patch.object(ctypes, "WinDLL", create=True):
+        import same_tab as tab
+
+
+def display_path(path):
+    return path if sys.platform == "win32" else path.replace("\\", "/")
 
 
 # Exercise the real reader only with a fake kernel and fake rows; setUp
@@ -98,7 +108,7 @@ class TerminalReplay(unittest.TestCase):
         self.assertFalse(tab.composer_matches((2, rows, [MODEL]), MODEL, check_error=True))
 
     def welcome(self, path=r"~\Desktop\游戏题材候选库-100个", prompt=EMPTY):
-        return (2, ["  >_ OpenAI Codex (v0.180.0)", "     " + path, "  permissions: YOLO mode",
+        return (2, ["  >_ OpenAI Codex (v0.180.0)", "     " + display_path(path), "  permissions: YOLO mode",
                     "", "    ⠀⠉⢀⣀⠈⠉", "", prompt], ["", MODEL, "← for agents · ? for shortcuts"])
 
     def outgoing(self):
@@ -133,7 +143,7 @@ class TerminalReplay(unittest.TestCase):
         for path, permissions, sidebar in product(
                 (r"~\Desktop\游戏题材候选库-100个", r"~\…\游戏题材候选库-100个"),
                 (["  permissions: YOLO mode"], []), (False, True)):
-            frame = (2, ["  >_ OpenAI Codex (v0.180.0)", "     " + path, *permissions, *tip, "", EMPTY],
+            frame = (2, ["  >_ OpenAI Codex (v0.180.0)", "     " + display_path(path), *permissions, *tip, "", EMPTY],
                      ["", MODEL, "← for agents · ? for shortcuts"])
             frame = with_sidebar(frame) if sidebar else frame
             self.assertTrue(tab.welcome_page(frame, brief["cwd"]), (path, permissions, sidebar))

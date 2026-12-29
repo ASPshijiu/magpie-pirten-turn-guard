@@ -1,7 +1,12 @@
+const onMac = /Mac/i.test(navigator.platform || navigator.userAgent)
+document.querySelectorAll(onMac ? '.windows' : '.mac').forEach(item => { item.hidden = true })
+if (onMac) document.querySelector('h1').textContent = 'Pirten百轮守护 · CodexHost'
+
 const fields = document.querySelector('fieldset')
 const enabled = document.querySelector('#enabled')
 const protectTools = document.querySelector('#protect-tools')
 const askBranch = document.querySelector('#askBranch')
+const archiveOriginal = document.querySelector('#archiveOriginal')
 const providers = document.querySelector('#providers')
 const providerStatus = document.querySelector('#provider-status')
 const retryProviders = document.querySelector('#retry-providers')
@@ -19,6 +24,8 @@ function render() {
   if (protectTools) protectTools.checked = options.protectTools !== false
   askBranch.checked = options.askBranch === true
   askBranch.disabled = !enabled.checked
+  archiveOriginal.checked = options.archiveOriginal === true
+  archiveOriginal.disabled = !enabled.checked
   delay.value = String(options.delaySeconds || 3)
   tabMode.value = options.tabMode === 'new' ? 'new' : 'same'
   tabMode.disabled = !enabled.checked
@@ -102,7 +109,7 @@ async function save(next) {
 }
 
 fields.addEventListener('change', () => {
-  save({ ...options, enabled: enabled.checked, askBranch: askBranch.checked,
+  save({ ...options, enabled: enabled.checked, askBranch: askBranch.checked, archiveOriginal: archiveOriginal.checked,
     protectTools: protectTools ? protectTools.checked : options.protectTools !== false,
     delaySeconds: Number(delay.value), tabMode: tabMode.value })
 })

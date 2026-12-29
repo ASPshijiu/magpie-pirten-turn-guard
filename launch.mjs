@@ -6,6 +6,7 @@ import { setTimeout as sleep } from 'node:timers/promises'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { branchPrompt, findRollout, isModelRoute, promptFor, readHandoff } from './handoff.mjs'
+import { launchCodexHost } from './codexhost.mjs'
 
 const helper = fileURLToPath(new URL('./same_tab.py', import.meta.url))
 const python = path.join(process.env.SystemRoot || 'C:\\Windows', 'py.exe')
@@ -203,7 +204,7 @@ export async function launchPending(turn, brief, saved, options, launch = launch
   return 'background-tab'
 }
 
-export async function transfer(home, request, launch = launchPending) {
+export async function transfer(home, request, launch = request.target === 'codexhost' ? launchCodexHost : launchPending) {
   const file = await findRollout(home, request.id)
   if (!file) return 'missing'
   const result = await readHandoff(home, file, request)
@@ -216,10 +217,14 @@ export async function transfer(home, request, launch = launchPending) {
   const saved = path.join(folder, 'brief.json')
   const lock = path.join(folder, 'launch.lock')
   const owner = String(process.pid)
-  async function release() {
+  async function release(rejected = false) {
     // cleanupReadBrief may already have replaced the PID with the receipt
     // for a reader that took over while this attempt was waiting.
     if (await readFile(lock, 'utf8') !== owner) return
+    if (request.target === 'codexhost') {
+      if (!rejected && !existsSync(unsentMarker(saved))) return
+      await rm(saved, { force: true })
+    }
     await rm(unsentMarker(saved), { force: true })
     await unlink(lock)
   }
@@ -281,11 +286,17 @@ export async function transfer(home, request, launch = launchPending) {
       await release()
       return 'continued'
     }
+    function onHandoff(reader, readerTurn) {
+      request.onHandoff?.({ source: brief.source, sourceTurn: turn.turn_id, cwd: brief.cwd,
+        provider: request.provider, sourceBytes: version.size, sourceMtime: version.mtimeMs,
+        reader, readerTurn })
+    }
     const status = await launch(turn, brief, saved, { provider: request.provider, tabMode: request.tabMode, askBranch: request.askBranch === true,
-      current, refresh, backgroundCurrent, claimTab })
+      current, refresh, backgroundCurrent, claimTab, onHandoff })
     const helperFailure = typeof status === 'string' && /^(?:terminal-io-|helper-)/.test(status)
-    if (status === 'busy' || helperFailure || [...switchFailures.values()].includes(status)) {
-      await release()
+    const rejected = request.target === 'codexhost' && /^codexhost-start-rejected-/.test(status)
+    if (rejected || status === 'busy' || status === 'codexhost-unavailable' || helperFailure || [...switchFailures.values()].includes(status)) {
+      await release(rejected)
     }
     return status ?? 'launched'
   } catch (error) {
