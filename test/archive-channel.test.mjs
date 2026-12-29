@@ -20,6 +20,12 @@ async function fixture(t) {
     for await (const part of req) body += part
     const {method,params} = JSON.parse(body)
     calls.push([req.url,req.method,method,params,req.headers.authorization === 'Bearer '+secret])
+    if (method === 'codexhost/thread/goal') {
+      const goal = params.action === 'get' ? null : {threadId:params.threadId,objective:params.objective,
+        status:'active',tokensUsed:49,tokenBudget:50,timeUsedSeconds:10}
+      res.end(JSON.stringify({result:{goal}}))
+      return
+    }
     if (method === 'thread/archive') {
       res.writeHead(307, { location: '/redirect' })
       res.end(JSON.stringify({error:{message:'private service details'}}))
@@ -46,6 +52,18 @@ test('local archive RPC addresses just the source and never follows redirects or
   await assert.rejects(client.archive('../invalid'),{message:'host-id'})
   assert.deepEqual(calls,['thread/queue/list','thread/archive','codexhost/thread/archive/confirm']
     .map(method=>['/v1/rpc','POST',method,{threadId:source},true]))
+})
+
+test('native goal calls only read or create and never pass budgets or accounting data',local,async t=>{
+  const {dir,calls}=await fixture(t)
+  const client=await archiveChannel(dir,dir)
+  const objective='保留目标\n核对测试结果'
+  assert.equal(await client.getGoal(source),null)
+  assert.deepEqual(await client.createGoal(source,objective),{objective,status:'active'})
+  assert.deepEqual(calls.map(call=>call.slice(2)),[
+    ['codexhost/thread/goal',{threadId:source,action:'get'},true],
+    ['codexhost/thread/goal',{threadId:source,action:'create',objective},true]
+  ])
 })
 
 test('ambiguous, wrong-home, shared and symlinked service descriptors are ignored',local,async t=>{

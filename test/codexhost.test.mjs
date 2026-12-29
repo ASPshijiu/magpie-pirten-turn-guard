@@ -27,6 +27,11 @@ const stop = message => event('event_msg',{type:'task_complete',turn_id:'t1',err
 const compactStop = stop('Error running remote compact task: '+JSON.stringify({
   error:{code:'invalid_request_error',message:'compaction: summary request 400 Bad Request: '+compactError},status:400}))
 const flag = (args, key) => args[args.indexOf(key)+1]
+const objective = '完成示例检查，保留用户现有文件'
+const goalStart = event('event_msg',{type:'task_started',turn_id:'t1',turn_attribution:{turn_trigger:'goal'}})
+const goalRecord = (owner,status='active') => event('event_msg',{type:'thread_goal_updated',threadId:owner,
+  goal:{threadId:owner,status,objective,tokenBudget:200,tokensUsed:170,timeUsedSeconds:83}})
+const internal = tag => msg('<codex_internal_context source="'+tag+'">\ninternal goal metadata\n</codex_internal_context>')
 
 async function fixture(t) {
   const home = await mkdtemp(path.join(await realpath(os.tmpdir()), 'pirten-codexhost-'))
@@ -45,6 +50,169 @@ async function fixture(t) {
   await writeFile(file, log + stop(limit))
   return {home,cwd,dir,file,meta,turn,log,saved}
 }
+
+async function goalFixture(t,{sourceStatus='blocked',trigger=true,sourceObjective=objective,enabled=true}={}){
+  const data=await fixture(t)
+  const {home,cwd,file,meta,turn,saved}=data
+  const begin=trigger?goalStart:event('event_msg',{type:'task_started',turn_id:'t1'})
+  await writeFile(file,event('session_meta',meta)+internal('user_goal')+goalRecord(id)+begin+
+    event('turn_context',turn)+(trigger?internal('goal'):msg('普通消息'))+stop(limit))
+  const state={source:sourceStatus?{objective:sourceObjective,status:sourceStatus}:null,reader:null,queued:false,active:true}
+  const actions=[]
+  const client={
+    async queueEmpty(tid){return !state.queued},
+    async getGoal(tid){return tid===id?state.source:state.reader},
+    async createGoal(tid,text){
+      actions.push(['create',tid,text])
+      if(state.timeout)throw new Error('unknown outcome')
+      const created={status:'active',objective:text}
+      if(!state.lost)state.reader=created
+      return created
+    },
+    async archive(tid){actions.push(['archive',tid])},
+    async confirmed(tid){return tid===id}
+  }
+  const channel=async()=>client
+  const run=async args=>{
+    const source=args[2]===id
+    const status=source?'failed':state.readerStatus||'completed'
+    return {harnessId:'codex',threadId:source?id:child,cwd,status,pendingQuestions:[],
+      turn:{turnId:source?'t1':state.readerTurn||'delivered',status}}
+  }
+  let ticket,brief
+  const invoke=()=>transfer(home,{...request,continueGoal:enabled,onHandoff:v=>{ticket=v}},
+    async (_turn,b,_saved,opts)=>{
+      brief=b
+      assert.equal(opts.claimTab(),true)
+      opts.onHandoff(child,'delivered')
+      return 'codexhost-started'
+    },channel)
+  return {...data,state,actions,channel,run,invoke,getTicket:()=>ticket,getBrief:()=>brief}
+}
+
+test('a native goal stopped by the provider can hand off without normal user messages, counters or internal prompts',async t=>{
+  const data=await goalFixture(t)
+  assert.equal(await data.invoke(),'codexhost-started')
+  const brief=JSON.parse(await readFile(data.saved,'utf8'))
+  assert.equal(brief.goalHandoff,true)
+  assert.deepEqual(brief.user,[])
+  assert.doesNotMatch(JSON.stringify(brief),/internal goal metadata|tokenBudget|tokensUsed|timeUsedSeconds|完成示例检查/)
+  assert.equal(data.getTicket().goal.objective,objective)
+  assert.deepEqual(data.actions,[])
+  assert.match(promptFor(id,data.saved,true),/只读取.*不要执行/)
+  const reader=path.join(data.dir,'rollout-demo-'+child+'.jsonl')
+  await writeFile(reader,event('session_meta',{...data.meta,id:child})+event('turn_context',{turn_id:'delivered'})+
+    msg(promptFor(id,data.saved,true))+event('response_item',{type:'custom_tool_call_output',output:await readFile(data.saved,'utf8')})+
+    event('token_usage_record',{thread_id:child,turn_id:'delivered'}))
+  const receipts=[]
+  assert.equal(await cleanupReadBrief(data.home,child,'codexhost',r=>receipts.push(r)),'removed')
+  assert.equal(receipts[0].readerTurn,'delivered')
+  assert.equal(await data.invoke(),'duplicate')
+})
+
+test('ordinary messages mentioning a goal stay ordinary even with native handoff enabled',async t=>{
+  for (const unavailable of [false,true]) {
+    const {home,file,log}=await fixture(t)
+    await writeFile(file,log+msg('说明一下 /goal 的用法')+stop(limit))
+    const connect=async()=>{
+      if(unavailable)throw new Error('offline')
+      return {getGoal:async()=>null}
+    }
+    assert.equal(await transfer(home,{...request,continueGoal:true},(_turn,brief,_file,options)=>{
+      assert.equal(brief.goalHandoff,undefined)
+      assert.equal(brief.user.at(-1).text,'说明一下 /goal 的用法')
+      options.claimTab()
+      return 'codexhost-started'
+    },connect),'codexhost-started')
+  }
+})
+
+test('paused, unrelated blocks, completed, removed, changed and disabled goals do not auto-resume',async t=>{
+  for(const options of [{sourceStatus:'paused'},{sourceStatus:'complete'},{sourceStatus:'budgetLimited'},
+    {sourceStatus:'usageLimited'},{sourceStatus:null},{sourceObjective:'changed'},{enabled:false},{trigger:false}]){
+    const data=await goalFixture(t,options)
+    assert.equal(await data.invoke(),'codexhost-goal-stopped',JSON.stringify(options))
+    assert.equal(data.getTicket(),undefined)
+    await assert.rejects(stat(data.saved),{code:'ENOENT'})
+  }
+})
+
+test('native goal transfer rechecks both threads, creates once, reads back, then optionally archives',async t=>{
+  const {finishHandoff}=await import('../codexhost.mjs')
+  for(const mode of ['archive','no-archive','existing','paused','queued','changed','resume','timeout','lost','inactive','reader-failed','first-request-failed','user-instead']){
+    const data=await goalFixture(t,{sourceStatus:mode==='archive'?'active':'blocked'})
+    assert.equal(await data.invoke(),'codexhost-started')
+    const {state,home,actions,channel,run,file}=data
+    const receiver=path.join(data.dir,'rollout-demo-'+child+'.jsonl')
+    const readerStart=event('session_meta',{...data.meta,id:child})+
+      event('turn_context',{turn_id:'delivered'})+event('event_msg',{type:'task_complete',turn_id:'delivered'})
+    await writeFile(receiver,readerStart)
+    const client=await channel()
+    const createGoal=client.createGoal
+    client.createGoal=async (...args)=>{
+      const reply=await createGoal(...args)
+      state.readerTurn='new-turn'
+      state.readerStatus='running'
+      const turn_id=state.readerTurn
+      await appendFile(receiver,event('event_msg',{type:'task_started',turn_id,
+        turn_attribution:{turn_trigger:mode==='user-instead'?'queue':'goal'}})+
+        (mode==='first-request-failed'?event('event_msg',{type:'task_complete',turn_id,error:{message:limit}}):
+          event('token_usage_record',{thread_id:child,turn_id})))
+      return reply
+    }
+    if(mode==='existing')state.reader={objective:'other',status:'active'}
+    if(mode==='paused')state.source.status='paused'
+    if(mode==='queued')state.queued=true
+    if(mode==='changed')state.source.objective='another goal'
+    if(mode==='resume')await appendFile(file,msg('user continued'))
+    if(mode==='inactive')state.active=false
+    if(mode==='reader-failed')state.readerStatus='failed'
+    state.timeout=mode==='timeout'
+    state.lost=mode==='lost'
+    const result=await finishHandoff(home,{...data.getTicket(),archive:mode!=='no-archive'},()=>state.active,run,channel)
+    const create=['create',child,objective]
+    if(mode==='archive'){
+      assert.equal(result,'codexhost-archived')
+      assert.deepEqual(actions,[create,['archive',id]])
+    }else if(['first-request-failed','user-instead'].includes(mode)){
+      assert.equal(result,'archive-skipped')
+      assert.deepEqual(actions,[create])
+    }else if(mode==='no-archive'){
+      assert.equal(result,'codexhost-goal-restored')
+      assert.deepEqual(actions,[create])
+    }else if(['timeout','lost'].includes(mode)){
+      assert.equal(result,'codexhost-goal-unconfirmed')
+      assert.deepEqual(actions,[create])
+    }else{
+      assert.equal(result,'codexhost-goal-stopped',mode)
+      assert.deepEqual(actions,[])
+    }
+  }
+})
+
+test('a restored goal cannot open another chat on immediate failure, but can after a real model response',async t=>{
+  const data=await goalFixture(t)
+  assert.equal(await data.invoke(),'codexhost-started')
+  const {home,saved,dir,meta,turn,channel}=data
+  const reader=path.join(dir,'rollout-demo-'+child+'.jsonl')
+  const receipt=event('session_meta',{...meta,id:child})+event('turn_context',{turn_id:'delivery'})+
+    msg(promptFor(id,saved,true))+event('response_item',{type:'custom_tool_call_output',output:await readFile(saved,'utf8')})+
+    event('token_usage_record',{thread_id:child,turn_id:'delivery'})
+  await writeFile(reader,receipt)
+  assert.equal(await cleanupReadBrief(home,child,'codexhost'),'removed')
+  const first=receipt+internal('user_goal')+goalRecord(child)+goalStart+event('turn_context',turn)+internal('goal')
+  data.state.reader={status:'blocked',objective}
+  const retry=()=>transfer(home,{...request,id:child,continueGoal:true},(_t,brief,_s,opts)=>{
+    assert.equal(brief.goalHandoff,true)
+    assert.deepEqual(brief.user,[])
+    opts.claimTab()
+    return 'codexhost-started'
+  },channel)
+  await writeFile(reader,first+stop(limit))
+  assert.equal(await retry(),'skipped')
+  await writeFile(reader,first+event('token_usage_record',{thread_id:child,turn_id:'t1'})+stop(limit))
+  assert.equal(await retry(),'codexhost-started')
+})
 
 test('Mac watches new Responses failures, excluding background work, other providers and old rows', async t => {
   const {home} = await fixture(t)
@@ -291,30 +459,32 @@ test('archive one failed original, verify it, and never retry a mutation with un
   }
 })
 
-for (const mode of ['enabled','off','late-enabled','disabled','resumed','different-reader','expired','restart']) {
+for (const mode of ['enabled','off','late-enabled','disabled','resumed','different-reader','expired','restart',
+  'goal-no-archive','goal-disable','goal-archive','goal-disable-archive']) {
   test('Mac watcher archives only a fresh confirmed handoff: '+mode,{timeout:5000},async t=>{
-    const {home,dir,meta,saved} = await fixture(t)
+    const withGoal=mode.startsWith('goal-')
+    const {home,dir,meta,saved,channel} = withGoal ? await goalFixture(t) : await fixture(t)
     const usage = path.join(home,'usage.jsonl')
     await writeFile(usage,'')
     t.mock.timers.enable({apis:['Date','setTimeout','setInterval'],now:+date})
     const launched = Promise.withResolvers()
     const archiveCalls = []
-    const setup = () => createGuard({home,usage,platform:'darwin',
+    const setup = () => createGuard({home,usage,platform:'darwin',connect:channel,
       launch:async (_turn,_brief,_file,opts)=>{
         opts.claimTab()
         opts.onHandoff(mode==='different-reader'?id.slice(0,-1)+'4':child,'assigned')
         launched.resolve()
         return 'codexhost-started'
       },
-      archive:async (_home,ticket,active)=>{
-        archiveCalls.push([ticket.source,ticket.reader,active()])
+      finish:async (_home,ticket,active)=>{
+        archiveCalls.push([ticket.source,ticket.reader,active(),ticket.goal?.objective,ticket.archive])
         return 'codexhost-archived'
       }})
     let guard=setup()
     const request = (session,archiveOriginal) => guard.onRequest({}, {session,agent:'codex',protocol:'responses',
-      options:{providers:['pirten'],archiveOriginal}})
+      options:{providers:['pirten'],archiveOriginal,continueGoal:withGoal && !(session===child && mode==='goal-disable')}})
     const tick=async ms=>{t.mock.timers.tick(ms);await guard.poll()}
-    request(id,!['off','late-enabled'].includes(mode))
+    request(id,!['off','late-enabled','goal-no-archive'].includes(mode))
     await appendFile(usage,JSON.stringify(row)+'\n')
     await tick(1000)
     await tick(3000)
@@ -325,10 +495,10 @@ for (const mode of ['enabled','off','late-enabled','disabled','resumed','differe
     }
     if(mode==='expired') await tick(21*60*1000)
     if(mode==='resumed')request(id,true)
-    request(child,!['off','disabled'].includes(mode))
+    request(child,!['off','disabled','goal-no-archive','goal-disable-archive'].includes(mode))
     const receiver = path.join(dir,'rollout-demo-'+child+'.jsonl')
     await writeFile(receiver,event('session_meta',{...meta,id:child})+
-      event('turn_context',{turn_id:'assigned'})+msg(promptFor(id,saved))+
+      event('turn_context',{turn_id:'assigned'})+msg(promptFor(id,saved,withGoal))+
       event('response_item',{type:'custom_tool_call_output',output:await readFile(saved,'utf8')})+
       event('token_usage_record',{turn_id:'assigned',thread_id:child}))
     const ok=JSON.stringify({...row,session:child,native_session:child,status:200,upstream_status:200})+'\n'
@@ -341,7 +511,9 @@ for (const mode of ['enabled','off','late-enabled','disabled','resumed','differe
     }
     await assert.rejects(stat(saved),{code:'ENOENT'})
     await new Promise(resolve=>setImmediate(resolve))
-    assert.deepEqual(archiveCalls,mode==='enabled'?[[id,child,true]]:[])
+    const expected=mode==='enabled'||(withGoal&&mode!=='goal-disable')
+    assert.deepEqual(archiveCalls,expected?[[id,child,true,withGoal?objective:undefined,
+      mode==='enabled'||mode==='goal-archive']]:[])
     guard.onRequest({},{protocol:'responses',options:{enabled:false}})
   })
 }

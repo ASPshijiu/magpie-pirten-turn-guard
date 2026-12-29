@@ -33,6 +33,10 @@
         <input id="askBranch" type="checkbox" role="switch">
       </label>
       <label class="mac">
+        <span>自动接续目标模式（/goal）</span>
+        <input id="continueGoal" type="checkbox" role="switch">
+      </label>
+      <label class="mac">
         <span>接续成功后自动归档原对话</span>
         <input id="archiveOriginal" type="checkbox" role="switch">
       </label>
@@ -54,6 +58,11 @@
       </label>
     </fieldset>
     <output role="status"></output>
+    <details class="mac">
+      <summary>目标模式如何接续？</summary>
+      <p>新对话会先读取摘要，再接管原目标并继续使用供应商额度。插件不复制 Token 预算。已暂停、已完成的目标会留在原对话。</p>
+      <p>目标接续和归档可分开设置。开启自动归档后，要等新目标收到首个模型响应，插件才会归档原对话。</p>
+    </details>
     <details class="mac" open>
       <summary>如何找到接续对话？</summary>
       <p>保持 CodexHost 运行，在原项目下找「Pirten 接续 · 项目名 · 编号」。新对话沿用原模型和推理强度。若原对话有新消息，插件会停止交接。</p>

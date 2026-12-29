@@ -2,6 +2,7 @@ import { createReadStream } from 'node:fs'
 import { createHash } from 'node:crypto'
 import { lstat, readFile, readdir, stat, unlink, writeFile } from 'node:fs/promises'
 import { createInterface } from 'node:readline'
+import { setTimeout as sleep } from 'node:timers/promises'
 import path from 'node:path'
 
 export const sessionId = /^[a-f0-9]{8}-[a-f0-9]{4}-7[a-f0-9]{3}-[a-f0-9]{4}-[a-f0-9]{12}$/i
@@ -76,7 +77,7 @@ function messageText(item) {
 
 // Codex supplies fresh project instructions and environment for the new thread.
 // Filter individual parts so a real request in the same record survives.
-const context = /^(?:# AGENTS\.md instructions(?: for |\s*<INSTRUCTIONS>)|<environment_context>|<turn_aborted>|<subagent_notification>)/
+const context = /^(?:# AGENTS\.md instructions(?: for |\s*<INSTRUCTIONS>)|<environment_context>|<turn_aborted>|<subagent_notification>|<codex_internal_context\b)/
 function userText(item) {
   return messageText({ content: item.content.filter(part => !context.test(part.text?.trimStart() || '')) })
 }
@@ -198,7 +199,7 @@ export async function cleanupReadBrief(home, reader, target, onReceipt) {
       }
       // Old logs still qualify for cleanup, but only a response in the exact
       // turn that received our prompt is evidence for automatic archival.
-      if (target === 'codexhost' && prompt === promptFor(parent, saved) &&
+      if (target === 'codexhost' && prompt === promptFor(parent, saved, brief.goalHandoff) &&
           turn && turn === promptTurn && p?.turn_id === turn && p.thread_id === reader) {
         await onReceipt?.({ source: parent, reader, readerTurn: turn, cwd: meta.cwd, sourceBytes: brief.sourceBytes })
       }
@@ -222,6 +223,43 @@ export async function cleanupReadBrief(home, reader, target, onReceipt) {
   return 'waiting'
 }
 
+// Goal creation returns "active" even if the first request will immediately
+// fail. Require a model response in the new, native goal turn before archiving.
+export async function confirmedGoalTurn(home, ticket, active) {
+  const file = await findRollout(home, ticket.reader)
+  if (!file) return
+  const deadline = Date.now() + 90000
+  let offset = 0, acknowledged = false, goalTurn
+  while (active() && ticket.archive && Date.now() < deadline) {
+    const { size } = await stat(file)
+    if (size < offset) return
+    if (size > offset) {
+      const input = createReadStream(file, { start: offset, end: size - 1 })
+      for await (const raw of createInterface({ input, crlfDelay: Infinity })) {
+        // A writer can be partway through a record. Re-read it on the next poll.
+        const bytes = Buffer.byteLength(raw) + 1
+        if (offset + bytes > size) break
+        offset += bytes
+        if (!raw.trim()) continue
+        const { type, payload: p } = JSON.parse(raw)
+        if (type === 'session_meta' && !matchesSession(p, ticket.reader, 'codexhost')) return
+        if (type === 'event_msg' && p.type === 'task_complete' && p.turn_id === ticket.readerTurn) {
+          acknowledged = !p.error
+        }
+        if (!acknowledged) continue
+        if (type === 'event_msg' && p.type === 'task_started') {
+          if (p.turn_attribution?.turn_trigger !== 'goal' || !p.turn_id || p.turn_id === ticket.readerTurn) return
+          goalTurn = p.turn_id
+        }
+        if (!goalTurn) continue
+        if (type === 'event_msg' && (p.type === 'turn_aborted' || p.type === 'task_complete')) return
+        if (type === 'token_usage_record' && p.thread_id === ticket.reader && p.turn_id === goalTurn) return goalTurn
+      }
+    }
+    await sleep(1000)
+  }
+}
+
 // Read public dialogue only. Tool output, reasoning and system prompts stay in the original log.
 export async function readHandoff(home, file, request) {
   const version = await stat(file)
@@ -231,6 +269,8 @@ export async function readHandoff(home, file, request) {
   const user = [], progress = [], proposed = new Set()
   let changedFiles
   let lastTool, lastCommand
+  const goal = { triggered: false, updated: false }
+  let goalResponse = false
   for await (const raw of lines) {
     line++
     if (!raw.trim()) continue
@@ -242,7 +282,21 @@ export async function readHandoff(home, file, request) {
     }
     if (record.type === 'turn_context') turn = p
     if (record.type === 'event_msg') {
-      if (p.type === 'task_started') started = p.turn_id
+      if (p.type === 'task_started') {
+        started = p.turn_id
+        goal.triggered = p.turn_attribution?.turn_trigger === 'goal'
+        goal.updated = false
+      }
+      if (p.type === 'thread_goal_updated' && p.threadId === request.id && p.goal?.threadId === request.id) {
+        goal.objective = p.goal.objective
+        goal.status = p.goal.status
+        goal.updated = p.goal.status === 'active' && !!started && !end
+      }
+      if (p.type === 'thread_goal_cleared' && p.threadId === request.id) {
+        delete goal.objective
+        delete goal.status
+        goal.updated = false
+      }
       if (p.type === 'turn_aborted' && (!p.turn_id || p.turn_id === started)) started = undefined
       // A completed tool can wrap a failed command. Keep the exit code from
       // the command event, without copying the command or its output.
@@ -263,6 +317,8 @@ export async function readHandoff(home, file, request) {
         }
       }
     }
+    if (record.type === 'token_usage_record' && p.turn_id === started &&
+        (goal.triggered || goal.updated)) goalResponse = true
     end = record.type === 'event_msg' && p.type === 'task_complete' ? record : undefined
     if (record.type !== 'response_item') continue
     if (parent) collectBriefs(p, parent, recorded)
@@ -322,12 +378,15 @@ export async function readHandoff(home, file, request) {
   const files = changedFiles ?? proposed
   const prior = parent && await previousBrief(home, parent, cwd, meta.id, recorded)
   if (parent && !prior) return
+  // Don't spin up a succession of new threads if the very first request
+  // under the restored goal also fails, before any progress or user input.
+  if (prior?.goalHandoff && goal.triggered && !goalResponse && !user.length) return
   if (prior) {
     user.unshift(...prior.user.filter(item => !context.test(item.text?.trimStart() || '')))
     progress.unshift(...prior.progress)
     for (const name of prior.files) files.add(name)
   }
-  if (!user.length) return
+  if (!user.length && !(request.target === 'codexhost' && (goal.triggered || goal.updated))) return
   for (const item of [...user, ...progress]) {
     item.source ??= meta.id
     if (typeof item.text === 'string') {
@@ -340,12 +399,16 @@ export async function readHandoff(home, file, request) {
     omittedMessages: (prior?.omittedMessages || 0) + Math.max(0, user.length - 24),
     progress: progress.slice(-12), files: [...files].slice(0, 80), lastTool, lastCommand
   }
-  return { brief, turn, version }
+  return { brief, turn, version, goal }
 }
 
-export function promptFor(id, briefFile) {
-  return '【Pirten 自动接续 ' + id + '】请用 UTF-8 读取「' + briefFile +
-    '」。请一次完整读取这份 JSON，确保输出未截断。user 按时间排列，以最后的要求和修正为准。' +
+export function promptFor(id, briefFile, goalHandoff = false) {
+  const prompt = '【Pirten 自动接续 ' + id + '】请用 UTF-8 读取「' + briefFile +
+    '」。请一次完整读取这份 JSON，确保输出未截断。'
+  if (goalHandoff) return prompt +
+    '本轮只读取交接摘要并简短确认，不要执行任务、创建目标或修改文件。插件核对回执后会设置原生目标。' +
+    '目标启动后，结合摘要中的进度和用户最新要求继续，保留已有修改，遵守原授权，不重复发送、部署或提交。'
+  return prompt + 'user 按时间排列，以最后的要求和修正为准。' +
     '用工作区文件及 Git 状态核对进度。若用户要求先给计划审核，只写计划，等待确认。' +
     '不要为接续读取或输出旧会话原始日志。' +
     '保留已有修改，遵守原授权，避免重复提交、发送或部署。已完成则直接报告。'

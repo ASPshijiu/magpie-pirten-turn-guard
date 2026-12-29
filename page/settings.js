@@ -6,6 +6,7 @@ const fields = document.querySelector('fieldset')
 const enabled = document.querySelector('#enabled')
 const protectTools = document.querySelector('#protect-tools')
 const askBranch = document.querySelector('#askBranch')
+const continueGoal = document.querySelector('#continueGoal')
 const archiveOriginal = document.querySelector('#archiveOriginal')
 const providers = document.querySelector('#providers')
 const providerStatus = document.querySelector('#provider-status')
@@ -24,6 +25,8 @@ function render() {
   if (protectTools) protectTools.checked = options.protectTools !== false
   askBranch.checked = options.askBranch === true
   askBranch.disabled = !enabled.checked
+  continueGoal.checked = options.continueGoal === true
+  continueGoal.disabled = !enabled.checked
   archiveOriginal.checked = options.archiveOriginal === true
   archiveOriginal.disabled = !enabled.checked
   delay.value = String(options.delaySeconds || 3)
@@ -110,6 +113,7 @@ async function save(next) {
 
 fields.addEventListener('change', () => {
   save({ ...options, enabled: enabled.checked, askBranch: askBranch.checked, archiveOriginal: archiveOriginal.checked,
+    continueGoal: continueGoal.checked,
     protectTools: protectTools ? protectTools.checked : options.protectTools !== false,
     delaySeconds: Number(delay.value), tabMode: tabMode.value })
 })

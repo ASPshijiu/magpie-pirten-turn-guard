@@ -5,7 +5,7 @@ import { request } from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import { promisify } from 'node:util'
-import { branchPrompt, findRollout, isModelRoute, promptFor, sessionId } from './handoff.mjs'
+import { branchPrompt, confirmedGoalTurn, findRollout, isModelRoute, promptFor, sessionId } from './handoff.mjs'
 
 const execute = promisify(execFile)
 const binary = '/Applications/codexhost.app/Contents/MacOS/codexhost'
@@ -62,7 +62,7 @@ export async function launchCodexHost(turn, brief, saved, options, run = runHost
   const { source, cwd } = brief
   if (!sessionId.test(source) || !isModelRoute(turn.model) || !path.isAbsolute(cwd) ||
       (turn.effort && !/^[a-z-]+$/.test(turn.effort))) return 'session-changed'
-  const message = promptFor(source, saved)
+  const message = promptFor(source, saved, brief.goalHandoff)
   // Magpie is an external local client. A failed native thread may no longer
   // belong to a live Runtime, so keep it as a reference, not a required parent.
   const args = ['delegate', 'start', '--harness', 'codex', '--cwd', cwd, '--model', turn.model,
@@ -103,7 +103,7 @@ export async function launchCodexHost(turn, brief, saved, options, run = runHost
 }
 
 // CodexHost's documented local client channel lets the owning app-server
-// archive a loaded thread. Never move rollouts, release writer locks or run a
+// manage native goals and archive a loaded thread. Never move rollouts or run a
 // competing server. Only accept a single live service for this Codex home.
 export async function archiveChannel(home, directory = path.join(os.homedir(), '.codexhost', 'client-hosts')) {
   const dir = await lstat(directory)
@@ -133,9 +133,9 @@ export async function archiveChannel(home, directory = path.join(os.homedir(), '
 
   // Local HTTP only. No redirect following, proxy, command-line credentials,
   // retries or logging of the service descriptor, request or response.
-  async function rpc(method, threadId) {
+  async function rpc(method, threadId, fields = {}) {
     if (!sessionId.test(threadId)) throw new Error('host-id')
-    const body = JSON.stringify({ method, params: { threadId } })
+    const body = JSON.stringify({ method, params: { threadId, ...fields } })
     return new Promise((resolve, reject) => {
       const fail = () => reject(new Error('host-rpc'))
       const req = request({ hostname: '127.0.0.1', port, method: 'POST', path: '/v1/rpc', agent: false,
@@ -160,7 +160,17 @@ export async function archiveChannel(home, directory = path.join(os.homedir(), '
       req.end(body)
     })
   }
+  async function goalRequest(threadId, fields) {
+    const reply = await rpc('codexhost/thread/goal', threadId, fields)
+    if (reply?.goal === null && fields.action === 'get') return null
+    const goal = reply?.goal
+    if (goal?.threadId !== threadId || typeof goal.objective !== 'string' || !goal.objective.trim() ||
+        typeof goal.status !== 'string') throw new Error('host-goal')
+    return { objective: goal.objective, status: goal.status }
+  }
   return {
+    getGoal: id => goalRequest(id, { action: 'get' }),
+    createGoal: (id, objective) => goalRequest(id, { action: 'create', objective }),
     async queueEmpty(id) {
       const result = await rpc('thread/queue/list', id)
       return Array.isArray(result?.data) && result.data.length === 0
@@ -170,22 +180,98 @@ export async function archiveChannel(home, directory = path.join(os.homedir(), '
   }
 }
 
+// Only a native goal turn (or a goal activated within the failed turn)
+// can account for Codex changing an active goal to blocked on HTTP 400.
+// The live Host supplies the objective. Never parse it out of a message.
+export async function sourceGoal(home, id, evidence, enabled, connect = archiveChannel) {
+  const goalTurn = evidence.triggered || evidence.updated
+  if (!enabled) return goalTurn ? false : null
+  try {
+    const client = await connect(home)
+    const goal = await client.getGoal(id)
+    if (!goal || goal.status === 'complete') return goalTurn ? false : null
+    if (evidence.objective && goal.objective !== evidence.objective) return false
+    const interrupted = goal.status === 'blocked' && goalTurn && evidence.status === 'active'
+    if (goal.status !== 'active' && !interrupted) return false
+    if (!await client.queueEmpty(id)) return false
+    return { objective: goal.objective, status: goal.status }
+  } catch {
+    // Older Hosts without the goal RPC can still handle ordinary sessions.
+    return goalTurn || evidence.status ? false : null
+  }
+}
+
+async function sourceUnchanged(home, ticket, active, run, client) {
+  const {source,cwd,sourceTurn,sourceBytes,sourceMtime} = ticket
+  const original = await run(['thread', 'read', source])
+  if (!sameTurn(original, source, cwd, sourceTurn, 'failed') || !await client.queueEmpty(source)) return false
+  if (ticket.goal) {
+    const current = await client.getGoal(source)
+    if (current?.status !== ticket.goal.status || current.objective !== ticket.goal.objective) return false
+  }
+  const info = await lstat(await findRollout(home, source))
+  return info.isFile() && info.size === sourceBytes && info.mtimeMs === sourceMtime && active()
+}
+
+// Only the reader turn that acknowledged the complete brief may receive a
+// goal. Let it finish before creating the goal, which starts a turn itself.
+async function goalReady(ticket, active, run) {
+  const {reader,readerTurn,cwd} = ticket
+  const deadline = Date.now() + 90000
+  while (active() && Date.now() < deadline) {
+    const next = await run(['thread', 'wait', reader, '--timeout-ms', '15000'])
+    if (next.timedOut && sameTurn(next,reader,cwd,readerTurn,'running')) continue
+    return !next.timedOut && sameTurn(next,reader,cwd,readerTurn,'completed') && active()
+  }
+  return false
+}
+
+export async function finishHandoff(home, ticket, active, run = runHost, connect = archiveChannel) {
+  if (!ticket.goal) return archiveOriginal(home,ticket,active,run,connect)
+  const {source,reader,goal} = ticket
+  const stopped = 'codexhost-goal-stopped'
+  const unknown = 'codexhost-goal-unconfirmed'
+  const restored = 'codexhost-goal-restored'
+  let submitted = false
+  try {
+    if (!active() || !sessionId.test(source) || !sessionId.test(reader) || source === reader ||
+        !ticket.sourceTurn || !ticket.readerTurn || !path.isAbsolute(ticket.cwd) ||
+        !await goalReady(ticket,active,run)) return stopped
+    const client = await connect(home)
+    if (!await sourceUnchanged(home,ticket,active,run,client) || !await client.queueEmpty(reader) ||
+        await client.getGoal(reader) !== null) return stopped
+    const next = await run(['thread','read',reader])
+    if (!sameTurn(next,reader,ticket.cwd,ticket.readerTurn,'completed') || !active()) return stopped
+    submitted = true
+    const created = await client.createGoal(reader,goal.objective)
+    if (created?.objective !== goal.objective) return unknown
+    const current = await client.getGoal(reader)
+    if (current?.objective !== goal.objective || !['active','complete'].includes(current.status)) return unknown
+    if (!ticket.archive || !active()) return restored
+    return await archiveOriginal(home,ticket,active,run,()=>client)
+  } catch {
+    return submitted ? unknown : stopped
+  }
+}
+
 export async function archiveOriginal(home, ticket, active, run = runHost, connect = archiveChannel) {
-  const { source, sourceTurn, reader, readerTurn, cwd, sourceBytes, sourceMtime } = ticket
+  const { source, sourceTurn, reader, readerTurn, cwd } = ticket
   let submitted = false
   try {
     if (!active() || !sessionId.test(source) || !sessionId.test(reader) || source === reader ||
         !sourceTurn || !readerTurn || !path.isAbsolute(cwd)) return 'archive-skipped'
     const client = await connect(home)
+    const expected = ticket.goal ? await confirmedGoalTurn(home, ticket, active) : readerTurn
+    if (!expected || !active()) return 'archive-skipped'
     const next = await run(['thread', 'read', reader])
     if (!['running', 'completed'].includes(next.status) ||
-        !sameTurn(next, reader, cwd, readerTurn, next.status)) return 'archive-skipped'
-    const original = await run(['thread', 'read', source])
-    if (!sameTurn(original, source, cwd, sourceTurn, 'failed') ||
-        !await client.queueEmpty(source)) return 'archive-skipped'
-    const info = await lstat(await findRollout(home, source))
-    if (!info.isFile() || info.size !== sourceBytes || info.mtimeMs !== sourceMtime ||
-        !active()) return 'archive-skipped'
+        !sameTurn(next, reader, cwd, expected, next.status)) return 'archive-skipped'
+    if (!await sourceUnchanged(home,ticket,active,run,client)) return 'archive-skipped'
+    if (ticket.goal) {
+      const current = await client.getGoal(reader)
+      if (current?.objective !== ticket.goal.objective || !['active','complete'].includes(current.status) ||
+          !active() || !ticket.archive) return 'archive-skipped'
+    }
     submitted = true
     await client.archive(source)
     return await client.confirmed(source) ? 'codexhost-archived' : 'archive-unconfirmed'

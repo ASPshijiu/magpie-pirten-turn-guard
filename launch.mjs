@@ -6,7 +6,7 @@ import { setTimeout as sleep } from 'node:timers/promises'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { branchPrompt, findRollout, isModelRoute, promptFor, readHandoff } from './handoff.mjs'
-import { launchCodexHost } from './codexhost.mjs'
+import { launchCodexHost, sourceGoal } from './codexhost.mjs'
 
 const helper = fileURLToPath(new URL('./same_tab.py', import.meta.url))
 const python = path.join(process.env.SystemRoot || 'C:\\Windows', 'py.exe')
@@ -204,7 +204,7 @@ export async function launchPending(turn, brief, saved, options, launch = launch
   return 'background-tab'
 }
 
-export async function transfer(home, request, launch = request.target === 'codexhost' ? launchCodexHost : launchPending) {
+export async function transfer(home, request, launch = request.target === 'codexhost' ? launchCodexHost : launchPending, connect) {
   const file = await findRollout(home, request.id)
   if (!file) return 'missing'
   const result = await readHandoff(home, file, request)
@@ -212,6 +212,11 @@ export async function transfer(home, request, launch = request.target === 'codex
   const { turn, brief } = result
   let { version } = result
   if (!(await stat(brief.cwd)).isDirectory()) return 'missing-directory'
+  const goal = request.target === 'codexhost'
+    ? await sourceGoal(home, request.id, result.goal, request.continueGoal === true, connect)
+    : null
+  if (goal === false) return 'codexhost-goal-stopped'
+  if (goal) brief.goalHandoff = true
   const folder = path.join(home, 'pirten-handoff', brief.source)
   await mkdir(folder, { recursive: true, mode: 0o700 })
   const saved = path.join(folder, 'brief.json')
@@ -289,7 +294,7 @@ export async function transfer(home, request, launch = request.target === 'codex
     function onHandoff(reader, readerTurn) {
       request.onHandoff?.({ source: brief.source, sourceTurn: turn.turn_id, cwd: brief.cwd,
         provider: request.provider, sourceBytes: version.size, sourceMtime: version.mtimeMs,
-        reader, readerTurn })
+        reader, readerTurn, ...(goal ? { goal } : {}) })
     }
     const status = await launch(turn, brief, saved, { provider: request.provider, tabMode: request.tabMode, askBranch: request.askBranch === true,
       current, refresh, backgroundCurrent, claimTab, onHandoff })

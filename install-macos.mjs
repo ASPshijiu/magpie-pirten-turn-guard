@@ -33,7 +33,8 @@ function list() {
 const knownBuilds = new Set([
   'be06f3d42a1eb0c7b3de8c3b0df1bc355bf34b6103d838f0c3e7d77a4613bd57',
   '8e244cbed760b16992776a2bfc8d38aec4e7a0e05c11e0111cff50c28e062d6b',
-  '606cd3fe2a054b12c48a991e6862d4a5c4d3628ad894593576afc33a5a47f981'
+  '606cd3fe2a054b12c48a991e6862d4a5c4d3628ad894593576afc33a5a47f981',
+  '9442d10ed73b7990c10d8fa11dcdf807280c381b9f3299394f877c46d2f5da4a'
 ])
 async function upgradeKnownBuild(pkg) {
   const files = ['package.json', ...pkg.files]

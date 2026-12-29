@@ -5,6 +5,17 @@ import { readFile } from 'node:fs/promises'
 const root = new URL('../', import.meta.url)
 const read = file => readFile(new URL(file, root), 'utf8')
 
+test('Mac goal continuation is independent of archiving and opt-in',async()=>{
+  const pkg=JSON.parse(await read('package.json'))
+  assert.equal(pkg.magpie.options.continueGoal,false)
+  const page=await read('page/index.html')
+  assert.match(page,/<label class="mac">\s*<span>自动接续目标模式（\/goal）<\/span>\s*<input id="continueGoal" type="checkbox" role="switch">/)
+  const js=await read('page/settings.js')
+  assert.match(js,/continueGoal\.checked = options\.continueGoal === true/)
+  assert.match(js,/continueGoal: continueGoal\.checked/)
+  assert.match(js,/continueGoal\.disabled = !enabled.checked/)
+})
+
 test('automatic archive is a separate, opt-in Mac setting', async () => {
   const pkg = JSON.parse(await read('package.json'))
   assert.equal(pkg.magpie.options.archiveOriginal,false)
