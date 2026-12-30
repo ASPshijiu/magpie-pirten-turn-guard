@@ -140,6 +140,7 @@ sys.path.insert(0, sys.argv[1])
 import test_same_tab as replay
 tab = replay.tab
 saved = Path(sys.argv[2])
+brief = json.loads(saved.read_text(encoding="utf-8"))
 replay.MODEL = sys.argv[3]
 case = replay.TerminalReplay()
 case.setUp()
@@ -160,6 +161,7 @@ try:
             locks = saved.parents[2] / "thread-writer-locks"
             (locks / (saved.parent.name + ".lock")).unlink()
             (locks / case.new.name).touch()
+            case.frame = case.welcome(brief["cwd"])
     env = {"PIRTEN_GUARD_UNSENT": str(saved.with_name("launch.unsent"))}
     with patch.object(tab, "kernel", Mock()), patch.object(tab, "screen", side_effect=frame), \\
          patch.object(tab, "report_frame"), patch.object(tab, "send", side_effect=send), \\

@@ -106,7 +106,7 @@ function switchTab(turn, brief, saved, askBranch, provider, resume = '') {
       // Cursor column, rows above and below. Explains a rejected screen.
       const shape = /^pirten-frame=-?\d+,\d+,\d+/.exec(diagnostic)
       if (shape) console.warn('[pirten-handoff]', shape[0])
-      const check = /^pirten-check=(?:paste|echo|enter)-\d{2}\s*$/.exec(diagnostic)
+      const check = /^pirten-check=(?:paste|echo|enter)-\d{2}(?=\r?\n|$)/.exec(diagnostic)
       if (check) console.warn('[pirten-handoff]', brief.source.slice(0, 8), check[0].trim())
       resolve(helperResult(code, diagnostic))
     })
@@ -190,6 +190,7 @@ export async function launchPending(turn, brief, saved, options, launch = launch
   let sawDraft = false
   let status
   for (;;) {
+    if (options.claimed?.()) return 'duplicate'
     if (!await options.current()) return 'session-changed'
     status = await launch(turn, brief, saved, options)
     // The helper reports session-changed only before sending any keys.
@@ -297,7 +298,7 @@ export async function transfer(home, request, launch = launchPending) {
       return 'continued'
     }
     const status = await launch(turn, brief, saved, { provider: request.provider, tabMode: request.tabMode, askBranch: request.askBranch === true,
-      current, refresh, backgroundCurrent, claimTab })
+      current, refresh, backgroundCurrent, claimTab, claimed: () => !existsSync(unsentMarker(saved)) })
     const helperFailure = typeof status === 'string' && /^(?:terminal-io-|helper-)/.test(status)
     if (status === 'busy' || helperFailure || [...switchFailures.values()].includes(status)) {
       await release()

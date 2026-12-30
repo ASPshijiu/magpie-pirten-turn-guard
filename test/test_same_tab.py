@@ -178,6 +178,111 @@ class TerminalReplay(unittest.TestCase):
         self.assertFalse(tab.submit(42, self.locks, self.new, MODEL, "交接内容", replacement=brief))
         self.assertEqual(self.sent, [])
 
+    def replay_shared_replacement(self, change=None, stage="paste"):
+        self.sent.clear()
+        self.time = 0
+        brief = self.outgoing()
+        peer = Path("01234567-89aa-7000-8000-000000000003.lock")
+        if change == "another_new":
+            peer = Path("01234567-89ac-7000-8000-000000000003.lock")
+        if stage == "wait":
+            self.locks.glob.return_value.append(peer)
+        with TemporaryDirectory() as root:
+            marker = Path(root) / (brief["source"] + ".waiting.json")
+            owner = Path(root) / brief["source"] / "launch.lock"
+            owner.parent.mkdir()
+            owner.write_text("123")
+            source = Path(root) / "source"
+            source.write_bytes(b"limit")
+            brief["sourceBytes"] = source.stat().st_size
+
+            def read(expected=None):
+                if stage != "wait" and not self.time and peer not in self.locks.glob.return_value:
+                    # A background writer appears between readiness and paste.
+                    self.locks.glob.return_value.append(peer)
+                text = "› 交接内容" if self.sent else EMPTY
+                if changed("directory"):
+                    return self.welcome(r"C:\elsewhere", text)
+                if changed("draft"):
+                    return self.welcome(prompt=text + " 用户追加")
+                frame = self.welcome(prompt=text)
+                if changed("model"):
+                    frame[2][1] = "other/model"
+                if changed("wrapped"):
+                    frame[2].insert(0, "用户输入的下一行")
+                if changed("menu"):
+                    frame[2].append("enter select · esc back")
+                return frame
+
+            def changed(kind):
+                return change == kind and (bool(self.sent) if stage == "enter" else self.time > 0)
+
+            def tick(seconds):
+                self.advance(seconds)
+                if changed("receipt"):
+                    owner.write_text('{"reader":"another"}')
+                if changed("source"):
+                    source.write_bytes(b"another turn")
+                if changed("writer"):
+                    self.locks.glob.return_value.append(peer.with_name(peer.name.replace("89aa", "89a9")))
+                if changed("closed"):
+                    self.locks.glob.return_value = [self.new]
+
+            def write(pid, text):
+                self.assertFalse(marker.exists())
+                self.send(pid, text)
+
+            with patch.dict(tab.os.environ, {"PIRTEN_GUARD_PROVIDER": "pirten"}), \
+                    patch.object(tab.time, "time", create=True, return_value=1000), \
+                    patch.object(tab.time, "sleep", tick), patch.object(tab, "screen", read), \
+                    patch.object(tab, "send", write), patch.object(tab.sys, "stderr", io.StringIO()), \
+                    patch.object(tab, "source_rollout", return_value=source), \
+                    patch.object(tab, "unstarted", side_effect=lambda lock: not changed("turn")), \
+                    patch.object(tab, "codex_owner", side_effect=lambda p: 99 if changed("pid") else 42):
+                result = tab.finish_replacement(42, self.locks, self.new, MODEL, "交接内容", None,
+                                                marker, brief=brief)
+            self.assertFalse(marker.exists())
+            return result
+
+    def test_background_writers_rechecked_on_the_identified_replacement_only(self):
+        for stage in ("wait", "paste"):
+            for change in (None, "closed"):
+                with self.subTest(stage=stage, change=change):
+                    self.assertEqual(self.replay_shared_replacement(change, stage), 0)
+                    self.assertEqual(self.sent, ["交接内容", "\r"])
+                    self.assertLess(self.time, 1)
+
+    def test_shared_replacement_cancels_on_draft_or_takeover_before_each_key(self):
+        for stage, change in product(("paste", "enter"), ("draft", "directory", "wrapped", "model",
+                                                          "menu", "turn", "receipt", "source", "pid", "writer")):
+            with self.subTest(stage=stage, change=change):
+                self.assertNotEqual(self.replay_shared_replacement(change, stage), 0)
+                self.assertEqual(self.sent, ["交接内容"] if stage == "enter" else [])
+
+    def test_a_second_new_conversation_in_the_same_directory_cancels_the_handoff(self):
+        for stage in ("wait", "paste"):
+            self.assertNotEqual(self.replay_shared_replacement("another_new", stage), 0)
+            self.assertEqual(self.sent, [])
+
+    def test_pinned_source_does_not_authorize_other_writers_or_branch_input(self):
+        brief = self.outgoing()
+        self.locks.glob.return_value.append(Path("01234567-89aa-7000-8000-000000000003.lock"))
+        with patch.dict(tab.os.environ, {"PIRTEN_GUARD_PID":"42", "PIRTEN_GUARD_ALLOW_SHARED":"1"}):
+            self.assertTrue(tab.shared_process(42, self.locks, brief["source"]))
+            self.assertFalse(tab.submit(42, self.locks, self.new, MODEL, "交接内容", replacement=brief))
+            self.assertFalse(tab.submit(42, self.locks, self.new, MODEL, QUESTION))
+        self.assertEqual(self.sent, [])
+
+    def test_writer_conflict_after_new_never_requests_a_pre_key_focus_retry(self):
+        brief = self.outgoing()
+        self.locks.glob.return_value = [self.new, Path("01234567-89ab-7000-8000-000000000003.lock")]
+        stream = io.StringIO()
+        with patch.dict(tab.os.environ, {"PIRTEN_GUARD_PROVIDER": "pirten"}, clear=False), \
+                patch.object(tab.sys, "stderr", stream):
+            self.assertFalse(tab.submit(42, self.locks, self.new, MODEL, "交接内容", replacement=brief))
+        self.assertEqual(self.sent, [])
+        self.assertEqual(stream.getvalue(), "pirten-check=paste-19\n")
+
     def test_welcome_user_turn_or_branch_query_never_uses_shared_writer(self):
         brief = self.outgoing()
         with patch.object(tab, "unstarted", return_value=False):

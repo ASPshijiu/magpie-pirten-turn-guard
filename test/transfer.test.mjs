@@ -323,6 +323,9 @@ test('Use current tab by default. Never duplicate an in-progress switch or overw
   assert.equal(await transfer(home, request, current(helperResult(35, 'pirten-win32=5'))), 'terminal-io-write-5')
   assert.equal(await transfer(home, request, current(helperResult(37, 'pirten-win32=5\r\n'))), 'terminal-io-cursor-5')
   assert.equal(helperResult(37, 'unexpected diagnostic'), 'terminal-io-cursor')
+  assert.equal(helperResult(17, 'pirten-focus=42'), 17)
+  assert.equal(helperResult(17, 'pirten-check=paste-19\npirten-focus=42'), 17)
+  assert.equal(helperResult(17, 'pirten-focus=0'), 17)
   assert.equal(await transfer(home, request, current(1)), 'helper-exit-1')
   await assert.rejects(transfer(home, request, current(12)), /same-tab-incomplete/)
   assert.equal(await transfer(home, request, current(0)), 'same-tab')
@@ -360,6 +363,93 @@ test('The original tab waits for focus and never launches another terminal, incl
       assert.ok(attempts > 1)
       assert.equal(sent, 1)
     }
+  }
+})
+
+test('After /new, six more writers at paste never cause duplicate or a second launch',
+    {skip: process.platform !== 'win32'}, async t => {
+  // Dec 30 18:26/18:28. Exercise claim_typing and claimed against the SAME
+  // temporary file. TerminalReplay intercepts the console, clock and every key.
+  const {home} = await fixture(t)
+  await writeFile(path.join(home, 'config.toml'), 'model_provider="magpie"\nmodel=' + JSON.stringify(request.model))
+  const locks = path.join(home, 'thread-writer-locks')
+  await mkdir(locks)
+  await writeFile(path.join(locks, id + '.lock'), '')
+  const script = String.raw`
+import io, json, sys
+from pathlib import Path
+from unittest.mock import Mock, patch
+sys.path.insert(0, sys.argv[1])
+import test_same_tab as replay
+tab = replay.tab
+saved, replay.MODEL, prompt = Path(sys.argv[2]), sys.argv[3], sys.argv[4]
+home = saved.parents[2]
+locks = home / "thread-writer-locks"
+unsent = saved.with_name("launch.unsent")
+env = {"PIRTEN_GUARD_PROVIDER": "pirten", "PIRTEN_GUARD_UNSENT": str(unsent)}
+case = replay.TerminalReplay()
+case.setUp()
+try:
+    case.picker = None
+    def send(pid, text):
+        assert not unsent.exists()
+        case.send(pid, text)
+        if len(case.sent) == 2:
+            (locks / case.new.name).touch()
+            case.frame = case.welcome(str(home))
+        if text == prompt:
+            case.frame = case.welcome(str(home), "› " + prompt)
+    def screen(expected=None):
+        if len(case.sent) == 2:
+            # The first replacement check already enumerated the outgoing writer.
+            for i in range(3, 9):
+                (locks / ("01234567-89aa-7000-8000-00000000000%d.lock" % i)).touch()
+        return case.frame
+    diagnostic = io.StringIO()
+    with patch.object(tab, "kernel", Mock()), patch.dict(tab.os.environ, env, clear=True), \
+         patch.object(tab.time, "time", create=True, return_value=1000), \
+         patch.object(tab, "send", send), patch.object(tab, "screen", screen), \
+         patch.object(tab.sys, "stderr", diagnostic):
+        code = tab.main(saved, replay.MODEL, prompt)
+    print(json.dumps([code, diagnostic.getvalue(), case.sent]))
+finally:
+    case.doCleanups()
+`
+  const forbidden = () => assert.fail('opened another terminal')
+  const keys = []
+  const run = (turn, brief, saved, options) => launchHandoff(turn, brief, saved, options, () => {
+    assert.equal(keys.length, 0, 'restarted the helper after /new')
+    const child = spawnSync('py', ['-3', '-I', '-B', '-c', script, import.meta.dirname, saved, turn.model, promptFor(id, saved)],
+      {encoding:'utf8', windowsHide:true, timeout:10000})
+    assert.equal(child.status, 0, child.stderr)
+    const [code, diagnostic, sent] = JSON.parse(child.stdout)
+    keys.push(...sent)
+    assert.equal(options.claimed(), true)
+    return helperResult(code, diagnostic)
+  }, forbidden)
+  const launch = (...args) => launchPending(...args, run, async () => {}, () => 0, forbidden)
+  const result = await transfer(home, {...request, tabMode:'same'}, launch)
+  assert.equal(result, 'same-tab')
+  const root = path.join(home, 'pirten-handoff')
+  assert.deepEqual(keys, ['/new', '\r', promptFor(id, path.join(root, id, 'brief.json')), '\r'])
+  for (const file of [path.join(id, 'launch.unsent'), id + '.focus.json', id + '.waiting.json']) {
+    await assert.rejects(readFile(path.join(root, file)), {code:'ENOENT'})
+  }
+  assert.equal(await transfer(home, request, forbidden), 'duplicate')
+})
+
+test('A post-key diagnostic cannot re-enter the pre-key focus wait', async t => {
+  for (const [code, check, expected] of [[17, 'paste-19', 'handoff-text-unconfirmed'],
+    [17, 'enter-19', 'handoff-text-unconfirmed'], [14, '', 'new-command-changed']]) {
+    const {home} = await fixture(t)
+    const forbidden = () => assert.fail('retried after a key')
+    const run = (turn, brief, saved, options) => launchHandoff(turn, brief, saved, options, async () => {
+      await rm(path.join(path.dirname(saved), 'launch.unsent'))
+      return helperResult(code, (check ? 'pirten-check=' + check + '\r\n' : '') + 'pirten-focus=42\r\n')
+    }, forbidden)
+    const result = await transfer(home, {...request, tabMode:'same'}, (...args) =>
+      launchPending(...args, run, forbidden, () => 0, forbidden))
+    assert.equal(result, expected)
   }
 })
 

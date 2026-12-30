@@ -676,7 +676,8 @@ def welcome_below_cursor(frame, cwd, model, expected):
             and composer_status(aligned, model, expected) in (0, NOT_FOCUSED))
 
 
-def input_status(pid, locks, lock, model, current, expected=None, replacement=None, *, redraws=0, focus_wait=0):
+def input_status(pid, locks, lock, model, current, expected=None, replacement=None, *,
+                 redraws=0, focus_wait=0, peers=None):
     deadline = time.monotonic() + focus_wait
     require_welcome = False
     rechecking = False
@@ -684,13 +685,33 @@ def input_status(pid, locks, lock, model, current, expected=None, replacement=No
         if not attached(pid) or codex_owner(lock) != pid:
             return NEW_THREAD_ACTIVE
         others = other_writers(pid, locks, lock.stem)
-        if not current():
+        # Resolving the other lock owners can take time. Recheck the target
+        # before the final screen read, keeping that read close to the key.
+        if not current() or (peers and (not attached(pid) or codex_owner(lock) != pid)):
             return NEW_THREAD_ACTIVE
-        if others and not (replacement and others == {replacement["source"]}):
-            return NEW_WRITER_TIMEOUT
+        extra = others - {replacement["source"]} if replacement else others
+        if extra and (peers is None or not extra.issubset(peers)):
+            # Only the helper bound to this fresh /new may recheck a conflict.
+            # Never adopt another writer while waiting for focus or after paste.
+            if peers is None or peers or rechecking or expected is not None:
+                return NEW_WRITER_TIMEOUT
+            # UUIDv7 timestamps distinguish older writers from another /new
+            # in this same directory. An equally recent writer is ambiguous.
+            if any(sid[:13] >= lock.stem[:13] for sid in extra):
+                return NEW_THREAD_ACTIVE
+            frame = screen()
+            if not welcome_page(frame, replacement["cwd"]):
+                return NEW_WRITER_TIMEOUT
+            if (composer_status(frame, model) != 0
+                    or not all(known_status_row(line) for line in conversation(frame)[2])):
+                return NEW_THREAD_ACTIVE
+            peers.update(extra)
+            rechecking = True
+            time.sleep(0.15)
+            continue
         # The outgoing lock can disappear between reads. Keep the directory
         # check for the rest of this wait, including an empty redraw.
-        require_welcome = require_welcome or bool(others)
+        require_welcome = require_welcome or bool(others or peers)
         frame = screen(expected)
         if frame == (-1, [], []) and redraws:
             # Geometry changed during the read. Never accept a blank frame.
@@ -706,7 +727,7 @@ def input_status(pid, locks, lock, model, current, expected=None, replacement=No
             status = composer_status(frame, model, expected)
             if status == 0:
                 # A returned caret can be on the first line of a changed draft.
-                if rechecking and not all(known_status_row(line) for line in conversation(frame)[2]):
+                if (rechecking or peers) and not all(known_status_row(line) for line in conversation(frame)[2]):
                     return NEW_COMPOSER_TIMEOUT
                 return 0
             if status != NOT_FOCUSED or time.monotonic() >= deadline:
@@ -724,7 +745,7 @@ def input_status(pid, locks, lock, model, current, expected=None, replacement=No
         time.sleep(0.1)
 
 
-def submit(pid, locks, lock, model, text, current=lambda: True, *, replacement=None, focus_wait=0):
+def submit(pid, locks, lock, model, text, current=lambda: True, *, replacement=None, focus_wait=0, peers=None):
     def failed(stage, code):
         # Numeric guard result only. Never log the terminal or the prompt.
         if os.environ.get("PIRTEN_GUARD_PROVIDER") and sys.stderr and not sys.stderr.isatty():
@@ -733,7 +754,7 @@ def submit(pid, locks, lock, model, text, current=lambda: True, *, replacement=N
 
     def ready(expected=None):
         code = input_status(pid, locks, lock, model, current, expected, replacement,
-                            redraws=2, focus_wait=focus_wait)
+                            redraws=2, focus_wait=focus_wait, peers=peers)
         return code == 0 or failed("paste" if expected is None else "enter", code)
 
     if not ready():
@@ -833,14 +854,14 @@ def unstarted(lock):
     return True
 
 
-def wait_for_replacement(pid, locks, lock, model, replacement=None):
+def wait_for_replacement(pid, locks, lock, model, replacement=None, *, peers=None):
     # Codex 0.180 can keep the outgoing writer for 60 s after /new. If the
     # welcome page cannot be verified, wait for the old writer to close.
     deadline = time.monotonic() + 90
     reason = NEW_COMPOSER_TIMEOUT
     while time.monotonic() < deadline:
-        status = input_status(pid, locks, lock, model, lambda: unstarted(lock), replacement=replacement)
-        if status in (NEW_THREAD_ACTIVE, 0):
+        status = input_status(pid, locks, lock, model, lambda: unstarted(lock), replacement=replacement, peers=peers)
+        if peers or status in (NEW_THREAD_ACTIVE, 0):
             return status
         reason = status
         time.sleep(0.5)
@@ -851,18 +872,25 @@ def finish_replacement(pid, locks, new_lock, model, prompt, question, marker=Non
     # A host restart can kill the helper during the minute-long wait. Only
     # record the already identified writer. Never persist the prompt or keys.
     if marker:
+        launch_lock = marker.parent / marker.name.split(".")[0] / "launch.lock"
         if resume:
             if marker.read_text(encoding="utf-8") != resume:
                 return NEW_THREAD_ACTIVE
+            owner = json.loads(resume)["owner"]
         else:
-            owner = (marker.parent / marker.name.split(".")[0] / "launch.lock").read_text(encoding="utf-8")
+            owner = launch_lock.read_text(encoding="utf-8")
+            if not owner.isdecimal():
+                return NEW_THREAD_ACTIVE
             resume = json.dumps(dict(target=new_lock.stem, pid=pid, model=model, owner=owner,
                                      provider=os.environ["PIRTEN_GUARD_PROVIDER"],
                                      askBranch=bool(question), created=int(time.time() * 1000)))
             marker.write_text(resume, encoding="utf-8")
     # The optional branch query needs an exclusive writer for its second turn.
     replacement = None if question else brief
-    reason = wait_for_replacement(pid, locks, new_lock, model, replacement)
+    # This set lives only for this target. A source PID alone never authorizes
+    # shared input. Keep the original marker claim across paste and Enter.
+    peers = set() if marker and replacement and replacement.get("cwd") else None
+    reason = wait_for_replacement(pid, locks, new_lock, model, replacement, peers=peers)
     if marker:
         # Two workers may overlap during a hot reload. Only the one that
         # removes the original marker may proceed, even if the other dies.
@@ -874,8 +902,20 @@ def finish_replacement(pid, locks, new_lock, model, prompt, question, marker=Non
             return NEW_THREAD_ACTIVE
     if reason:
         return reason
-    if not submit(pid, locks, new_lock, model, question or prompt, lambda: unstarted(new_lock),
-                  replacement=replacement, focus_wait=5):
+
+    def current():
+        if not unstarted(new_lock):
+            return False
+        if marker and launch_lock.read_text(encoding="utf-8") != owner:
+            return False
+        if peers and "sourceBytes" in replacement:
+            source = source_rollout(marker.parent.parent, replacement["source"])
+            if not source or source.stat().st_size != replacement["sourceBytes"]:
+                return False
+        return True
+
+    if not submit(pid, locks, new_lock, model, question or prompt, current,
+                  replacement=replacement, focus_wait=5, peers=peers):
         return HANDOFF_UNCONFIRMED
     if not question:
         return 0
