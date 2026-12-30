@@ -1,20 +1,47 @@
 # Pirten百轮守护
 
-在 Windows 上使用 Codex CLI 时，所选供应商因百次调用上限或接近 250K 上下文上限要求新开会话后，插件会在原工作目录自动接续任务。
+在 Windows 与 macOS 上使用 Codex CLI（以及 macOS 上的 Codex Desktop）时，所选供应商因百次调用上限或接近 250K 上下文上限要求新开会话后，插件会在原工作目录自动接续任务。
 
 ## 安装
 
-在 Magpie 的「插件 → 发现 → 非官方插件 · GitHub」搜索 **Pirten百轮守护**，也可以在 PowerShell 中运行
+在 Magpie 的「插件 → 发现 → 非官方插件 · GitHub」搜索 **Pirten百轮守护**，也可以在终端中运行：
 
-```powershell
+```sh
 magpie plugin add github:jliushi/magpie-pirten-turn-guard
 ```
 
-适用于 Windows 上通过 Magpie 使用供应商的本地 Codex CLI。使用 Windows Terminal，并确保终端能运行 `codex`。在当前标签页接续或使用额外提问时，需要 Windows 的 `py.exe` 启动 Python 3，只用标准库。
+- **Windows**：适用于通过 Magpie 使用供应商的本地 Codex CLI。使用 Windows Terminal，并确保终端能运行 `codex`。在当前标签页接续或使用额外提问时，需要 Windows 的 `py.exe` 启动 Python 3，只用标准库。
+- **macOS**：适用于通过 Magpie 使用供应商的本地 Codex CLI。依赖系统或 Homebrew 的 `python3`（仅使用 Python 3 标准库，无第三方依赖），自动探测 `PATH`（含 Homebrew、nvm、fnm、volta、bun、npm 全局安装）以及 `/Applications/ChatGPT.app`、`/Applications/Codex.app` 内置的 `codex`。
 
 ## 使用
 
 打开 Magpie 侧边栏的「Pirten百轮守护」，在「监控供应商」列表中点选一个或多个供应商。选择会自动保存，再次点击即可取消。全新安装时由你选择，升级时沿用原有选择。下一次 Codex CLI 请求会启动检查。
+
+## macOS 终端支持
+
+在 macOS 上，插件通过 `lsof` + `ps` 精确定位持有会话写入锁的 Codex CLI 进程，按优先级自动选择终端控制器：
+
+1. **`codex-guard`（推荐用于原生 Terminal.app）**：本插件附带的零依赖 PTY 包装脚本（`bin/codex-guard`），通过私有 `0600` Unix Socket 暴露虚拟终端画面与输入通道。在原生 **Terminal.app** 中无需辅助功能或自动化权限、无需抢焦点，从第 1 轮即可实现后台当前标签页 `/new` 接续：
+   ```zsh
+   ln -sf <插件安装目录>/bin/codex-guard ~/.local/bin/codex-guard
+   codex-guard
+   ```
+2. **tmux**：自动按 `#{pane_tty}` 定位 pane，通过 `capture-pane` + 光标坐标校验 + `send-keys` 实现后台同标签页 `/new` 接续。
+3. **iTerm2 / WezTerm / Kitty**：自动按 TTY / 进程树匹配标签页并同标签页接续。
+4. **原生 Terminal.app（直接运行 `codex`）**：
+   - 自动按 TTY 读取可见画面，**检测到输入框有草稿时等待、绝不打断**；
+   - 确认空闲且撞限后，通过 LaunchServices（`open -a Terminal` + 用后自删的 `0700` `.command` 启动器，免权限弹窗）在原工作目录自动另开标签页接续，且在「优先当前」模式下默认以内置 PTY 代理启动新会话，**后续轮次撞限即可在同一标签页内用 `/new` 接续**。
+
+## Codex Desktop 支持（macOS）
+
+除了 Codex CLI，插件同样支持 **Codex Desktop**（`originator: "Codex Desktop"`，以及在 Desktop 中继续打开的原 CLI 会话）：
+
+- **二次脱敏与历史引用清洗**：自动生效，与 CLI 共用开关。
+- **撞限接续**（在设置页「Codex Desktop 撞限时」选择）：
+  1. **复制交接提示到剪贴板并弹通知（默认，无需额外权限）**：自动生成 `brief.json`（支持多轮链式继承、Git 分支、命令退出码与阅后即焚），将交接提示词写入剪贴板并弹 macOS 系统通知；在 Codex Desktop 按 `⌘N` → `⌘V` → 回车即可继续。
+  2. **全自动留在 Codex Desktop 新建并发送（可选，需辅助功能权限）**：通过 `codex://new?path=...&prompt=...` 直接在原工作目录打开新会话并填入提示词，核对前台应用并发送回车，随后校验新会话记录是否成功创建；未授权辅助功能、锁屏或窗口失焦时自动退回剪贴板并提示。多会话同时撞限时自动排队串行，避免互相覆盖剪贴板或输入框。
+  3. **自动在终端打开 Codex CLI 接续**：无人值守模式，自动在原工作目录拉起终端 Codex CLI 接续（对无法映射的桌面权限策略自动保守降级为 `workspace-write` / `on-request`）。
+  4. **跳过**：仅监控 Codex CLI。
 
 ## 工具调用、结果和模型回复脱敏
 
@@ -47,15 +74,15 @@ magpie plugin add github:jliushi/magpie-pirten-turn-guard
 - **优先当前，后台另开标签页**（默认）。前台显示上限报错且输入框空闲时，插件用 `/new` 接续。如果 Codex 询问工作目录，插件只确认已选中的“Use current Git worktree”。确认同一进程创建了新会话后，才会发送第一条消息。
 - **新会话出现后**。Codex 0.180.0 可能保留旧会话的写入锁约 1 分钟。插件确认同一进程里只有原会话和刚创建的新会话、欢迎页目录与原任务一致且输入框空闲时，就直接发送交接消息。无法确认欢迎页或启用了分支查询时，插件会等新会话独占写入锁，最多等 90 秒。粘贴前和按回车前都会重新检查。你已发送过消息时，插件会取消这次交接。
 - **等待时 Magpie 重启**。插件会临时保存新会话编号、进程号和接续设置。重启后首次收到 Codex 请求时，插件会检查最近 3 分钟内留下的等待记录。插件会核对原任务和目标会话，只向已经打开、尚未收到消息的那个会话发送一次，不再执行 `/new`。
-- **后台接续**。原会话仍在运行，但空闲界面等了 30 秒仍未显示对应报错时，插件会重新核对原会话的写入进程、最后一轮和上限错误，再用原工作目录和模型另开 Windows Terminal 标签页。执行 `/new` 前多个会话共用一个进程时，也会另开标签页。
+- **后台接续**。原会话仍在运行，但空闲界面等了 30 秒仍未显示对应报错时，插件会重新核对原会话的写入进程、最后一轮和上限错误，再用原工作目录和模型另开新标签页（Windows 下为 Windows Terminal，macOS 下优先复用当前终端，默认回退到 Terminal.app）。执行 `/new` 前多个会话共用一个进程时，也会另开标签页。
 - **光标和底栏**。终端隐藏光标、坐标仍停在上方历史消息时，插件会重新核对输入框和下方的每一行。底栏因空行或警告折行超过四行时，插件等待 30 秒，连续两次确认上限提示、输入框空闲和底栏内容后才另开标签页。无法确认时不输入。原窗口和新标签页共用一次接续机会。
 - **等待和取消**。遇到草稿、焦点移开或暂时无法读取终端时，插件会在约 5 分钟内重试。重试结束仍无法确认画面、而原会话还停在同一个上限时，插件另开标签页接续，不管卡在哪一项检查。输入框里有草稿时不开。原会话关闭或有新活动时停止。发送过按键后不再自动重试，避免重复提交。插件不会在启动时重放过期的错误。
-- **新标签页**。每次都使用原工作目录和模型直接打开 Windows Terminal 新标签页。
+- **新标签页**。每次都使用原工作目录和模型直接打开新的终端标签页。
 - **等待时间**。可以选择 3、5、10 或 30 秒。
 
-当前标签页支持 Codex 左侧会话栏展开和收起两种布局。插件只在对话区核对上限报错、输入框和工作区选择。焦点停在侧栏或输入框已有内容时，不会发送 `/new`。在 Magpie 日志中查找 `[pirten-handoff]` 和会话编号前八位。`background-tab` 表示 Windows Terminal 已接受后台接续的启动命令。要确认新会话已经读取交接内容，请查看下方的交接文件说明。
+当前标签页支持 Codex 左侧会话栏展开和收起两种布局。插件只在对话区核对上限报错、输入框和工作区选择。焦点停在侧栏或输入框已有内容时，不会发送 `/new`。在 Magpie 日志中查找 `[pirten-handoff]` 和会话编号前八位。`background-tab` 表示终端已接受后台接续的启动命令。要确认新会话已经读取交接内容，请查看下方的交接文件说明。
 
-插件逐行读取终端。若日志中出现类似 `terminal-io-read-6` 的记录，中间的英文标识对应出错步骤，末尾数字为 Windows 错误码。日志不会记录终端正文。额度栏可能显示后台记忆整理使用的模型，插件会单独识别这类额度信息，并继续核对主会话的请求记录和模型。
+插件逐行读取终端。若日志中出现类似 `terminal-io-read-6` 的记录，中间的英文标识对应出错步骤，末尾数字为系统错误码（Windows 为 Win32 错误码，macOS 为 POSIX errno）。日志不会记录终端正文。额度栏可能显示后台记忆整理使用的模型，插件会单独识别这类额度信息，并继续核对主会话的请求记录和模型。
 
 欢迎页可以显示额外提示或省略权限行。窄窗口用“…”代替部分父目录时，插件会核对可见的父目录和完整项目名。如果连项目名也被截断，插件会等旧会话释放写入锁。
 
@@ -75,8 +102,8 @@ magpie plugin add github:jliushi/magpie-pirten-turn-guard
 
 本机历史回放按 Magpie 的 `usage.jsonl` 中的报错选取记录，从 `CODEX_HOME/sessions` 还原报错当时的会话，逐条验证 100 次上限、250K 上限、无效历史引用、重复 400、交接摘要和工具输出脱敏。测试用临时目录保存回放副本，用模拟终端验证按键和会话切换。
 
-```powershell
+```sh
 npm test
 ```
 
-`npm test` 依次运行单元测试、Windows 终端模拟和历史回放。也可以单独运行 `npm run test:unit`、`npm run test:terminal` 或 `npm run test:history`。终端模拟需要 `py.exe` 和 Python 3。`test:history` 找不到本机历史数据时会失败。
+`npm test` 依次运行单元测试、当前平台的终端模拟和历史回放。也可以单独运行 `npm run test:unit`、`npm run test:terminal`（Windows 跑 `test/test_same_tab.py`，macOS 跑 `test/test_same_tab_macos.py`）或 `npm run test:history`。Windows 终端模拟需要 `py.exe` 和 Python 3，macOS 终端模拟需要 `python3`。`test:history` 找不到本机历史数据时会失败。

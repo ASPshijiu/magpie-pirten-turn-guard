@@ -7,6 +7,7 @@ const providerStatus = document.querySelector('#provider-status')
 const retryProviders = document.querySelector('#retry-providers')
 const delay = document.querySelector('#delay')
 const tabMode = document.querySelector('#tabMode')
+const desktopMode = document.querySelector('#desktopMode')
 const status = document.querySelector('output')
 let options = {}
 
@@ -22,6 +23,10 @@ function render() {
   delay.value = String(options.delaySeconds || 3)
   tabMode.value = options.tabMode === 'new' ? 'new' : 'same'
   tabMode.disabled = !enabled.checked
+  if (desktopMode) {
+    desktopMode.value = ['clipboard', 'desktop-auto', 'cli', 'off'].includes(options.desktopMode) ? options.desktopMode : 'clipboard'
+    desktopMode.disabled = !enabled.checked
+  }
   delay.disabled = !enabled.checked
   for (const button of providers.querySelectorAll('button')) {
     button.setAttribute('aria-pressed', String(selected().has(button.dataset.provider)))
@@ -104,7 +109,8 @@ async function save(next) {
 fields.addEventListener('change', () => {
   save({ ...options, enabled: enabled.checked, askBranch: askBranch.checked,
     protectTools: protectTools ? protectTools.checked : options.protectTools !== false,
-    delaySeconds: Number(delay.value), tabMode: tabMode.value })
+    delaySeconds: Number(delay.value), tabMode: tabMode.value,
+    desktopMode: desktopMode ? desktopMode.value : (options.desktopMode || 'clipboard') })
 })
 retryProviders.addEventListener('click', loadProviders)
 

@@ -120,7 +120,7 @@ test('Concurrent and repeated events produce one launch, with a local brief only
   let count = 0
   async function launch(turn, brief, file) {
     count++
-    const saved = await readFile(file, 'utf8')
+    const saved = (await readFile(file, 'utf8')).replaceAll(home, '<HOME>')
     assert.equal(saved.includes('private'), false)
     assert.equal(brief.user.length, 1)
     assert.equal(brief.user[0].text, '继续检查，不要推送')
@@ -255,7 +255,7 @@ test('Handoff keeps real instructions and the last command exit code without raw
   ]})
   await writeFile(file, log + user(header) + mixed + command(0) + command(1) + command(0, 'other') + ended(limit))
   assert.equal(await transfer(home, request, async (turn, brief, saved) => {
-    const content = await readFile(saved, 'utf8')
+    const content = (await readFile(saved, 'utf8')).replaceAll(home, '<HOME>')
     assert.deepEqual(brief.user.map(item => item.text), ['继续检查，不要推送','确认本地修改'])
     assert.deepEqual(brief.lastCommand, { exitCode: 1, at: time.toISOString() })
     assert.doesNotMatch(content, /private|project rules|\.jsonl/)

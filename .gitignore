@@ -1,3 +1,6 @@
 page/session-data.js
 page/session-data.*.tmp
 __pycache__/
+.DS_Store
+*.pyc
+*.command

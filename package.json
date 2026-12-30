@@ -3,23 +3,39 @@
   "version": "1.8.10",
   "private": true,
   "type": "module",
-  "description": "Pirten百轮守护 · Codex CLI 百次调用和 250K 上下文上限自动接续。",
-  "keywords": ["magpie-plugin", "magpie", "pirten", "codex", "windows-terminal"],
+  "description": "Pirten百轮守护 · Codex（CLI 与 Desktop）百次调用和 250K 上下文上限自动接续（支持 Windows 与 macOS）。",
+  "keywords": ["magpie-plugin", "magpie", "pirten", "codex", "windows-terminal", "macos"],
   "repository": {
     "type": "git",
     "url": "https://github.com/jliushi/magpie-pirten-turn-guard.git"
   },
-  "files": ["pirten.hooks.mjs", "privacy.middleware.mjs", "handoff.mjs", "launch.mjs", "same_tab.py", "page/index.html", "page/providers.html", "page/settings.js", "page/settings.css", "README.md"],
+  "bin": {
+    "codex-guard": "./bin/codex-guard"
+  },
+  "files": [
+    "pirten.hooks.mjs",
+    "privacy.middleware.mjs",
+    "handoff.mjs",
+    "launch.mjs",
+    "same_tab.py",
+    "same_tab_macos.py",
+    "bin/codex-guard",
+    "page/index.html",
+    "page/providers.html",
+    "page/settings.js",
+    "page/settings.css",
+    "README.md"
+  ],
   "magpie": {
     "name": "Pirten百轮守护",
     "summary": {
-      "zh": "Codex CLI 触发百次调用或 250K 上下文上限后自动接续，可选择先询问当前 Git 分支。",
-      "en": "Continue Codex CLI work at the 100-call or 250K context limit, with an optional Git branch question before handoff."
+      "zh": "Codex（CLI 与 Desktop）触发百次调用或 250K 上下文上限后自动接续（支持 Windows 与 macOS），可选择先询问当前 Git 分支。",
+      "en": "Continue Codex CLI and Codex Desktop work at the 100-call or 250K context limit on Windows and macOS, with an optional Git branch question before handoff."
     },
     "hooks": "./pirten.hooks.mjs",
     "middleware": "./privacy.middleware.mjs",
     "permissions": ["providers:list"],
-    "options": { "enabled": true, "providers": [], "delaySeconds": 3, "tabMode": "same", "askBranch": false, "protectTools": true },
+    "options": { "enabled": true, "providers": [], "delaySeconds": 3, "tabMode": "same", "desktopMode": "clipboard", "askBranch": false, "protectTools": true },
     "page": {
       "title": "Pirten百轮守护",
       "titles": { "zh": "Pirten百轮守护", "zh-TW": "Pirten百輪守護" },
@@ -29,7 +45,9 @@
   "scripts": {
     "test": "npm run test:unit && npm run test:terminal && npm run test:history",
     "test:unit": "node --test test/*.test.mjs",
-    "test:terminal": "py -3 -B test/test_same_tab.py",
+    "test:terminal": "node -e \"const {execFileSync}=require('node:child_process'); if(process.platform==='win32'){execFileSync('py',['-3','-B','test/test_same_tab.py'],{stdio:'inherit'})} else if(process.platform==='darwin'){execFileSync('python3',['-B','test/test_same_tab_macos.py'],{stdio:'inherit'})}\"",
+    "test:terminal:win": "py -3 -B test/test_same_tab.py",
+    "test:terminal:macos": "python3 -B test/test_same_tab_macos.py",
     "test:history": "node --test test/history-replay.local.mjs",
     "test:all": "npm test"
   }

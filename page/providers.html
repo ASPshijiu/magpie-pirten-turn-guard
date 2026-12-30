@@ -11,7 +11,7 @@
 <body>
   <main>
     <h1>Pirten百轮守护</h1>
-    <p>Codex CLI 触发百次调用或 250K 上下文上限后，在原工作目录自动接续任务。</p>
+    <p>Codex（CLI 与 Desktop）触发百次调用或 250K 上下文上限后，在原工作目录自动接续任务（支持 Windows 与 macOS）。</p>
     <fieldset disabled>
       <section class="provider-settings" aria-labelledby="provider-title">
         <h2 id="provider-title">监控供应商 <small>可多选</small></h2>
@@ -32,10 +32,19 @@
         <input id="askBranch" type="checkbox" role="switch">
       </label>
       <label>
-        <span>新会话打开位置</span>
+        <span>新会话打开位置（Codex CLI）</span>
         <select id="tabMode">
           <option value="same">优先当前，后台另开标签页</option>
           <option value="new">新标签页</option>
+        </select>
+      </label>
+      <label>
+        <span>Codex Desktop 撞限时</span>
+        <select id="desktopMode">
+          <option value="clipboard">复制交接提示到剪贴板并弹通知（推荐）</option>
+          <option value="desktop-auto">全自动留在 Codex Desktop 新建并发送（需辅助功能权限）</option>
+          <option value="cli">自动在终端打开 Codex CLI 接续</option>
+          <option value="off">跳过（仅监控 Codex CLI）</option>
         </select>
       </label>
       <label>
@@ -55,7 +64,8 @@
     </details>
     <details>
       <summary>新会话会接到哪些内容？</summary>
-      <p>优先在当前标签页用 <code>/new</code> 接续。后台会话达到上限时，插件会核对原会话记录，另开标签页继续。输入框有草稿时会等待，原会话已有新消息或已关闭时会停止。</p>
+      <p>优先在当前标签页用 <code>/new</code> 接续（Windows 支持 Windows Terminal；macOS 自动支持 <code>codex-guard</code>、tmux、iTerm2、WezTerm、Kitty，原生 Terminal.app 核对无草稿后另开标签页并在后续轮次同标签页接续）。后台会话达到上限时，插件会核对原会话记录，另开标签页继续。输入框有草稿时会等待，原会话已有新消息或已关闭时会停止。</p>
+      <p>Codex Desktop 撞限时，默认生成交接摘要、将提示词复制到剪贴板并弹通知（按 <code>⌘N</code> → <code>⌘V</code> → 回车即继续）；也可选全自动新建并发送（需辅助功能权限，失败时自动退回剪贴板）或自动转终端 Codex CLI 接续。多轮链式继承与阅后即焚同样生效。</p>
       <p>Codex 自动加载项目指令和环境信息。插件在本机读取 Git 分支，默认只发一条交接提示。开启额外提问后，先发「查询当前git分支」，等回答结束再发交接提示。</p>
       <p>交接文件暂存在 Codex 数据目录下的 <code>pirten-handoff</code> 文件夹。新会话完整读取并继续工作后，插件会自动删除这份文件。</p>
     </details>

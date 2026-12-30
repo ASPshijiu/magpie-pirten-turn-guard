@@ -7,19 +7,32 @@ import { recoverWaiting, transfer } from './launch.mjs'
 
 const home = process.env.CODEX_HOME || path.join(os.homedir(), '.codex')
 const usage = path.join(os.homedir(), '.config', 'magpie', 'usage.jsonl')
+const supportedPlatforms = new Set(['win32', 'darwin'])
 
 function logError(error) {
   const code = error.code || error.message
-  console.warn('[pirten-handoff]', /^[a-zA-Z_-]+$/.test(code) ? code : 'read-error')
+  console.warn('[pirten-handoff]', /^[a-zA-Z0-9_-]+$/.test(code) ? code : 'read-error')
 }
 
-// Start at EOF on the first live request. The usage file is appended at response time.
+// Start at EOF on the first live request so expired historical errors are never replayed.
+// If usage.jsonl does not exist yet on a fresh install, start at 0 once created.
 // No request or response is modified. The watcher stops when traffic goes idle.
 export function followUsage(file, consume, onSuccess) {
-  let offset = statSync(file).size
+  let offset = 0
+  try {
+    offset = statSync(file).size
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error
+  }
   let fragment = Buffer.alloc(0)
   return async function readNew(now, provider) {
-    const handle = await open(file, 'r')
+    let handle
+    try {
+      handle = await open(file, 'r')
+    } catch (error) {
+      if (error.code === 'ENOENT') return
+      throw error
+    }
     try {
       const { size } = await handle.stat()
       if (size < offset) {
@@ -92,8 +105,13 @@ function schedule(request) {
     const job = { ended: request.ended, cancelled: false }
     running.set(request.id, job)
     try {
-      job.done = transfer(home, { ...request, tabMode: settings.tabMode, askBranch: settings.askBranch,
-        active: () => !job.cancelled && settings.enabled && settings.providers.has(request.provider) })
+      job.done = transfer(home, {
+        ...request,
+        tabMode: settings.tabMode,
+        askBranch: settings.askBranch,
+        desktopMode: settings.desktopMode,
+        active: () => !job.cancelled && settings.enabled && settings.providers.has(request.provider)
+      })
       const status = await job.done
       console.info('[pirten-handoff]', request.id.slice(0, 8), status)
     } catch (error) {
@@ -117,7 +135,7 @@ function stop() {
 }
 
 export function onRequest(_body, ctx) {
-  if (process.platform !== 'win32' || ctx.protocol !== 'responses' || (ctx.agent && ctx.agent !== 'codex')) return
+  if (!supportedPlatforms.has(process.platform) || ctx.protocol !== 'responses' || (ctx.agent && ctx.agent !== 'codex')) return
   // A new turn takes priority over a delayed transfer, even if the new turn
   // goes to a different model and hasn't appeared in the usage log yet.
   if (ctx.session && !ctx.kind) {
@@ -127,11 +145,13 @@ export function onRequest(_body, ctx) {
     if (job) job.cancelled = true
   }
   const providers = selectedProviders(ctx.options)
+  const rawDesktop = ctx.options?.desktopMode
   settings = {
     providers,
     enabled: ctx.options?.enabled !== false,
     tabMode: ctx.options?.tabMode === 'new' ? 'new' : 'same',
-    askBranch: ctx.options?.askBranch === true
+    askBranch: ctx.options?.askBranch === true,
+    desktopMode: ['clipboard', 'desktop-auto', 'cli', 'off'].includes(rawDesktop) ? rawDesktop : 'clipboard'
   }
   if (!providers.size || !settings.enabled) {
     stop()

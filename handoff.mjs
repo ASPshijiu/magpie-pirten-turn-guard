@@ -8,6 +8,7 @@ const sessionId = /^[a-f0-9]{8}-[a-f0-9]{4}-7[a-f0-9]{3}-[a-f0-9]{4}-[a-f0-9]{12
 const callLimitError = /(?:本会话累计调用已达\s*100\s*次|当前会话已达\s*100\s*轮)上限[，,]\s*请新开会话继续/
 const contextLimitError = /当前会话上下文已接近\s*250\s*K\s*上限[，,]\s*请直接新开一个会话继续/i
 const handoffTag = /^【Pirten 自动接续 ([0-9a-f-]+)】/
+const cliOriginators = new Set(['codex-tui', 'codex_cli_rs'])
 // Also recognize this optional opening question in older handoff chains.
 export const branchPrompt = '查询当前git分支'
 const seconds = 1000
@@ -19,7 +20,12 @@ export function isLocalCodexUsage(row) {
 }
 
 export function isCli(meta, id) {
-  return meta?.id === id && meta.source === 'cli' && meta.originator === 'codex-tui' &&
+  return meta?.id === id && meta.source === 'cli' && cliOriginators.has(meta.originator) &&
+    meta.model_provider === 'magpie' && (!meta.thread_source || meta.thread_source === 'user')
+}
+
+export function isDesktop(meta, id) {
+  return meta?.id === id && meta.source === 'vscode' && meta.originator === 'Codex Desktop' &&
     meta.model_provider === 'magpie' && (!meta.thread_source || meta.thread_source === 'user')
 }
 
@@ -50,7 +56,13 @@ export async function findRollout(home, id) {
   const date = [created.getFullYear(), created.getMonth() + 1, created.getDate()]
     .map(n => String(n).padStart(2, '0'))
   const folder = path.join(home, 'sessions', ...date)
-  const names = await readdir(folder)
+  let names
+  try {
+    names = await readdir(folder)
+  } catch (error) {
+    if (error.code === 'ENOENT') return
+    throw error
+  }
   const file = names.find(name => name.startsWith('rollout-') && name.endsWith('-' + id + '.jsonl'))
   if (file) return path.join(folder, file)
 }
@@ -62,7 +74,7 @@ function messageText(item) {
 
 // Codex supplies fresh project instructions and environment for the new thread.
 // Filter individual parts so a real request in the same record survives.
-const context = /^(?:# AGENTS\.md instructions(?: for |\s*<INSTRUCTIONS>)|<environment_context>|<turn_aborted>|<subagent_notification>)/
+const context = /^(?:# AGENTS\.md instructions(?: for |\s*<INSTRUCTIONS>)|<environment_context>|<turn_aborted>|<subagent_notification>|<external_browser_tabs>|<in-app-browser-context\b)/
 function userText(item) {
   return messageText({ content: item.content.filter(part => !context.test(part.text?.trimStart() || '')) })
 }
@@ -122,7 +134,9 @@ function digest(text) {
   return createHash('sha256').update(text).digest('hex')
 }
 
-async function previousBrief(home, id, cwd, reader, recorded) {
+const desktopScratchCwd = /\/Documents\/Codex\/\d{4}-\d{2}-\d{2}\//
+
+async function previousBrief(home, id, cwd, reader, recorded, allowScratch = false) {
   if (!sessionId.test(id)) return
   const folder = path.join(home, 'pirten-handoff', id)
   let body
@@ -136,7 +150,7 @@ async function previousBrief(home, id, cwd, reader, recorded) {
     if (!body) return
   }
   const prior = JSON.parse(body)
-  if (prior.source === id && prior.cwd === cwd) return prior
+  if (prior.source === id && (prior.cwd === cwd || allowScratch)) return prior
 }
 
 // Never remove the brief just because a tab opened or the prompt was submitted.
@@ -155,7 +169,7 @@ export async function cleanupReadBrief(home, reader) {
     const p = record.payload
     if (record.type === 'session_meta') {
       meta = p
-      if (!isCli(meta, reader)) return 'unrelated'
+      if (!isCli(meta, reader) && !isDesktop(meta, reader)) return 'unrelated'
     }
     if (recorded.size && record.type === 'token_usage_record') {
       const folder = path.join(home, 'pirten-handoff', parent)
@@ -198,7 +212,8 @@ export async function cleanupReadBrief(home, reader) {
 export async function readHandoff(home, file, request) {
   const version = await stat(file)
   const lines = createInterface({ input: createReadStream(file), crlfDelay: Infinity })
-  let meta, turn, started, end, parent, line = 0
+  const allowDesktop = request.desktopMode === 'clipboard' || request.desktopMode === 'desktop-auto' || request.desktopMode === 'cli'
+  let meta, turn, started, end, parent, client, line = 0
   const recorded = new Set()
   const user = [], progress = [], proposed = new Set()
   let changedFiles
@@ -210,7 +225,13 @@ export async function readHandoff(home, file, request) {
     const p = record.payload
     if (record.type === 'session_meta') {
       meta = p
-      if (!isCli(meta, request.id)) return
+      if (isCli(meta, request.id)) {
+        client = 'cli'
+      } else if (allowDesktop && isDesktop(meta, request.id)) {
+        client = 'desktop'
+      } else {
+        return
+      }
     }
     if (record.type === 'turn_context') turn = p
     if (record.type === 'event_msg') {
@@ -273,16 +294,24 @@ export async function readHandoff(home, file, request) {
     if (lastTool && p.call_id === lastTool.id && p.type.endsWith('_output')) lastTool.resultLine = line
   }
   const error = end?.payload.error?.message || ''
+  const unprefixed = request.provider && request.model.startsWith(request.provider + '/')
+    ? request.model.slice(request.provider.length + 1)
+    : ''
+  const modelMatches = turn?.model === request.model ||
+    (client === 'desktop' && unprefixed && turn?.model === unprefixed)
   if (!meta || !turn || !started || !end || started !== end.payload.turn_id ||
-      turn.turn_id !== started || turn.model !== request.model ||
+      turn.turn_id !== started || !modelMatches ||
       !(callLimitError.test(error) || contextLimitError.test(error)) ||
       !Number.isFinite(Date.parse(end.timestamp)) ||
       Math.abs(Date.parse(end.timestamp) - request.ended) > 10 * seconds) return
 
-  const cwd = turn.cwd || meta.cwd
+  if (turn.model !== request.model) turn = { ...turn, model: request.model }
+  let cwd = turn.cwd || meta.cwd
   const files = changedFiles ?? proposed
-  const prior = parent && await previousBrief(home, parent, cwd, meta.id, recorded)
+  const isScratch = client === 'desktop' && desktopScratchCwd.test(String(cwd || ''))
+  const prior = parent && await previousBrief(home, parent, cwd, meta.id, recorded, isScratch)
   if (parent && !prior) return
+  if (isScratch && prior?.cwd) cwd = prior.cwd
   if (prior) {
     user.unshift(...prior.user.filter(item => !context.test(item.text?.trimStart() || '')))
     progress.unshift(...prior.progress)
@@ -301,7 +330,7 @@ export async function readHandoff(home, file, request) {
     omittedMessages: (prior?.omittedMessages || 0) + Math.max(0, user.length - 24),
     progress: progress.slice(-12), files: [...files].slice(0, 80), lastTool, lastCommand
   }
-  return { brief, turn, version }
+  return { brief, turn, version, client }
 }
 
 export function promptFor(id, briefFile) {
