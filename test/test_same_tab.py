@@ -854,6 +854,47 @@ class TerminalReplay(unittest.TestCase):
                 self.assertEqual(tab.switch(42, self.locks, MODEL, "交接内容"), tab.CHANGED)
         self.assertEqual(self.sent, [])
 
+    def test_hidden_caret_with_native_status_when_shortcuts_are_missing(self):
+        rows = [""] * 33 + ["■ pirten: 当前会话已达 100 轮上限，请新开会话继续", "", EMPTY]
+        title = r"  GPT-6.3 Astra · pirten xhigh fast · ~\Desktop\工作 · 拆分三项并分别放置"
+        warning = "  ⚠ 1 warning · f2 to view"
+        for hint in ("", warning, "  ← for agents · ? for shortcuts" + warning, "  ← for agents"):
+            with self.subTest(hint=hint):
+                footer = ["", title, hint]
+                self.frame = tab.composer_frame(2, rows, footer, False)
+                self.assertEqual(self.prepare(), 0)
+                self.assertEqual(self.sent, [])
+                for x, lines, tail in [(3, rows, footer), (2, rows[:-1] + ["› 草稿"], footer),
+                                       (2, rows, ["", title, "enter select · esc back"]),
+                                       (2, rows, ["", title, "› draft"]),
+                                       (2, rows, ["", title, "→ other/model"]),
+                                       (2, rows, ["", title, "draft ? for shortcuts"]),
+                                       (2, rows, ["", title, "↑ previous · ↓ next · enter expand · esc back"]),
+                                       (2, rows, ["", title, "esc to interrupt"]),
+                                       (2, [EMPTY], footer)]:
+                    self.frame = tab.composer_frame(x, lines, tail, False)
+                    self.assertNotEqual(self.prepare(), 0)
+                    self.assertEqual(self.sent, [])
+
+    def test_unknown_footer_only_allows_waiting_and_never_logs_text(self):
+        rows = [""] * 33 + [ERROR, "", EMPTY]
+        footer = ["", "  GPT-6.3 Astra · pirten xhigh fast · D:/private", "unrecognized private status"]
+        self.frame = tab.composer_frame(2, rows, footer, False)
+        self.assertEqual(self.prepare(), tab.NOT_FOCUSED)
+        self.assertEqual(self.sent, [])
+        with patch.object(tab.sys, "stderr", io.StringIO()) as err:
+            tab.report_frame(42, MODEL, tab.NOT_FOCUSED)
+            self.assertEqual(err.getvalue(), "pirten-frame=-1,36,3 footer 42\n")
+        for frame in [(-1, [EMPTY], footer), (-1, rows, ["", "→ other/model"]),
+                      (-1, rows[:-1] + ["› draft"], footer), (-1, rows, ["", "› draft"]),
+                      (-1, [], [])]:
+            self.frame = frame
+            with patch.object(tab.sys, "stderr", io.StringIO()) as err:
+                tab.report_frame(42, MODEL, tab.NOT_FOCUSED)
+                self.assertNotIn(" 42", err.getvalue())
+                self.assertNotIn("private", err.getvalue())
+        self.assertEqual(self.sent, [])
+
     def test_hidden_cursor_without_sidebar_requires_status_and_exact_prompt(self):
         rows = [ERROR, EMPTY]
         frame = tab.composer_frame(2, rows, ["", "→ " + MODEL, "? for shortcuts"], False)
@@ -978,6 +1019,8 @@ class TerminalReplay(unittest.TestCase):
             folder.mkdir(parents=True)
             (folder / ("rollout-first-" + sid + ".jsonl")).write_bytes(b"hello")
             self.assertEqual(self.run_limit_replay(home, sid, MODEL, saved), (tab.BACKGROUND, 0))
+            with patch.dict(tab.os.environ, {"PIRTEN_GUARD_PID": "99"}):
+                self.assertEqual(self.run_limit_replay(home, sid, MODEL, saved), (tab.CHANGED, 0))
             for config, expected in [
                 ('model="pirten/example"\nmodel_provider="magpie"', (0, 1)),
                 ('\ufeffmodel_provider="magpie"\nprofile="a"\n[profiles.a]\nmodel="pirten/example"', (0, 1)),

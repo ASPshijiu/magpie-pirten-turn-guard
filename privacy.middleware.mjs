@@ -3,13 +3,17 @@
 const hidden = '[已隐藏敏感值]'
 // Match Magpie's lowercase base32 suffix, not arbitrary template variables.
 const nativeMarker = /\{\{[A-Z][A-Z0-9_]*_[a-z2-7]{8}\}\}/g
+// An IP alias is a complete host label. It may be followed by a port or
+// punctuation, but a matching substring of a real domain is ordinary text.
+const ipAlias = /(^|[^\w.-])public-ip-[a-z]{8}(?![\w-]|\.[\w-])/gi
 const variable = /^(?:\$\{[\w.:-]+\}|\$(?:env:)?[A-Z_][A-Z0-9_]*|%\w+%|[*•]+)$/
 const assignment = /^([ \t]*(?:[-*+|>][ \t]+)?(?:export[ \t]+|set[ \t]+)?["']?(?:[a-z0-9_.-]+[_.-])?(?:secret|passphrase|passwd|password|pwd|token|api[_-]?key|private[_-]?key|client[_-]?secret|access[_-]?key(?:[_-]?(?:id|secret))?|connection[_-]?string|database[_-]?url|db[_-]?(?:host|user|username|url)|ssh[_-]?(?:host|user)|redis[_-]?(?:host|url)|authorization|cookie|x-api-key|x-auth-token|登录口令|登录密码|数据库密码|数据库用户|服务器账号|运维账号|访问密钥|管理后台地址|服务器地址|内网地址|堡垒机地址|生产环境地址|测试环境地址)["']?[ \t]*(?:[:=：]|\|)[ \t]*)([^\r\n]+)/gim
 const sshTarget = /(\b(?:ssh|scp|sftp|rsync)[ \t]+[^\r\n|;&]{0,240}?\b)([a-z0-9_.-]+@[a-z0-9_.-]+)(?=[:\s'"]|$)/gi
 const remote = /^([ \t]*[\w.-]+[ \t]+)(\S+)([ \t]+\((?:fetch|push)\)[ \t]*\r?$)/gim
 const privateKey = /-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?(?:-----END (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----|$)/g
 
-// Only Magpie has the mapping for these markers. Keep each occurrence in order.
+// Keep reversible mappings through the normal tool pass. The optional final
+// pass can then omit them from the selected provider's copy only.
 function maskValue(value) {
   const markers = value.match(nativeMarker)
   return markers ? markers.join(' ') : hidden
@@ -218,52 +222,120 @@ function delegatedText(text, child, secrets) {
   return structured ?? protect(text, secrets)
 }
 
+// Use the latest Codex environment, never a guessed workspace or a directory
+// from a tool transcript. Commands may contain JSON-escaped Windows paths.
+function workingDirectoryPattern(input) {
+  if (!Array.isArray(input)) return
+  for (let i = input.length - 1; i >= 0; i--) {
+    const item = input[i]
+    if (item?.role !== 'user') continue
+    const parts = Array.isArray(item.content) ? item.content : [item.content]
+    for (const part of parts) {
+      const text = typeof part === 'string' ? part : part?.text
+      if (typeof text !== 'string' || !text.trimStart().startsWith('<environment_context>')) continue
+      const cwd = /<cwd>([^<\r\n]+)<\/cwd>/.exec(text)?.[1]?.trim()
+      if (!cwd || cwd.length > 1024 || !cwd.match(nativeMarker)) return
+      if (!/^(?:[a-z]:[\\/]|\/|\{\{LOCAL_ROOT_)/i.test(cwd)) return
+      const paths = [cwd, JSON.stringify(cwd).slice(1, -1), cwd.replace(/\\/g, '/')]
+      const variants = paths.map(p => p.replace(/[.*+?^$()|{}[\]\\]/g, '\\$&'))
+      return new RegExp('(^|[\\s"\'=:(>「])(?:' + variants.join('|') +
+        ')(?=$|[\\\\/\\s"\'<)」,;])', 'g')
+    }
+  }
+}
+
+// Masking precedes onProvider. Magpie inspects the resulting body again,
+// including nested tool definitions. Leave protocol references and sealed
+// data intact. No access to original values or changes to the reply stream.
+const opaqueField = /^(?:encrypted_content|signature|thoughtSignature|thought_signature|reasoning_opaque|image_url|file_data|audio|id|ids|model|role|type|namespace|server_label|server_name|prompt_cache_key|continuation_token)$|_(?:id|ids)$/
+
+function protectMagpieValues(body) {
+  const cwd = workingDirectoryPattern(body.input)
+  const pending = [body]
+  let changed = 0
+  while (pending.length) {
+    const object = pending.pop()
+    for (const key of Object.keys(object)) {
+      const value = object[key]
+      if (value && typeof value === 'object') {
+        pending.push(value)
+        continue
+      }
+      if (typeof value !== 'string' || opaqueField.test(key)) continue
+      let clean = value
+      // The existing non-reversible label is safe inside serialized strings.
+      // Replacing spans directly preserves JSON escaping and numeric literals.
+      if (value.includes('{{')) {
+        if (cwd) clean = clean.replace(cwd, '$1.')
+        clean = clean.replace(nativeMarker, hidden)
+      }
+      if (/public-ip-/i.test(clean)) clean = clean.replace(ipAlias, '$1' + hidden)
+      if (clean !== value) {
+        object[key] = clean
+        changed++
+      }
+    }
+  }
+  return changed
+}
+
 export function onProvider(body, ctx) {
   const options = ctx.options || {}
   if (ctx.protocol !== 'responses' || ctx.agent !== 'codex') return
-  const maskSecrets = options.protectTools !== false
-  if (!maskSecrets && options.enabled === false) return
+  // Older installs only stored protectTools for all three categories.
+  const maskTools = options.protectTools !== false
+  const maskReplies = options.protectReplies ?? maskTools
+  const maskSubagents = options.protectSubagents ?? maskTools
+  const magpie = options.protectMagpie === true
+  const handoff = options.enabled !== false
+  const cleanHistory = maskTools || maskReplies || maskSubagents || handoff
+  if (!cleanHistory && !magpie) return
   const ids = Array.isArray(options.providers) ? options.providers : [options.provider]
   const id = ctx.provider && ctx.provider.id
-  if (!id || !ids.includes(id) || !body || !Array.isArray(body.input)) return
-  const child = childRequest(body, ctx)
+  if (!id || !ids.includes(id) || !body || typeof body !== 'object') return
+  const input = Array.isArray(body.input) ? body.input : []
+  const child = (maskSubagents || handoff) && childRequest(body, ctx)
   const changed = { results: 0, calls: 0, replies: 0, delegated: 0 }
+  // Handoff still removes copied references from results and delegated text.
+  const filters = {
+    results: text => protect(text, maskTools),
+    calls: (text, field) => protectArguments(text, field === 'arguments'),
+    replies: text => protect(text, true),
+    delegated: text => delegatedText(text, child, maskSubagents)
+  }
   const clean = (holder, field, kind) => {
-    const next = kind === 'delegated' ? delegatedText(holder[field], child, maskSecrets)
-      : kind === 'calls' ? protectArguments(holder[field], field === 'arguments') : protect(holder[field], maskSecrets)
+    const next = filters[kind](holder[field], field)
     if (next === holder[field]) return
     holder[field] = next
     changed[kind]++
   }
-  for (const item of body.input) {
+  const cleanText = (item, field, kind) => {
+    const value = item[field]
+    if (typeof value === 'string') clean(item, field, kind)
+    else if (Array.isArray(value)) {
+      for (const part of value) if (isText(part)) clean(part, 'text', kind)
+    }
+  }
+  for (const item of cleanHistory ? input : []) {
     if (!item) continue
     if (item.type === 'function_call_output' || item.type === 'custom_tool_call_output') {
-      if (typeof item.output === 'string') clean(item, 'output', 'results')
-      else if (Array.isArray(item.output)) {
-        for (const part of item.output) if (isText(part)) clean(part, 'text', 'results')
-      }
+      if (maskTools || handoff) cleanText(item, 'output', 'results')
     } else if (item.role === 'user') {
-      if (typeof item.content === 'string') clean(item, 'content', 'delegated')
-      else if (Array.isArray(item.content)) {
-        for (const part of item.content) if (isText(part)) clean(part, 'text', 'delegated')
-      }
-    } else if (!maskSecrets) {
-      continue
-    } else if (item.type === 'custom_tool_call') {
+      if (maskSubagents || handoff) cleanText(item, 'content', 'delegated')
+    } else if (maskTools && item.type === 'custom_tool_call') {
       clean(item, 'input', 'calls')
-    } else if (item.type === 'function_call') {
+    } else if (maskTools && item.type === 'function_call') {
       clean(item, 'arguments', 'calls')
-    } else if (item.role === 'assistant') {
-      if (typeof item.content === 'string') clean(item, 'content', 'replies')
-      else if (Array.isArray(item.content)) {
-        for (const part of item.content) if (isText(part)) clean(part, 'text', 'replies')
-      }
+    } else if (maskReplies && item.role === 'assistant') {
+      cleanText(item, 'content', 'replies')
     }
   }
   const { results, calls, replies, delegated } = changed
-  if (!results && !calls && !replies && !delegated) return
+  const fields = magpie ? protectMagpieValues(body) : 0
+  if (!results && !calls && !replies && !delegated && !fields) return
   // Counts only. This is how a live run can be confirmed without test requests.
   const session = typeof ctx.session === 'string' && /^[a-f0-9]{8}-/i.test(ctx.session) ? ctx.session.slice(0, 8) : '-'
-  console.info?.('[pirten-privacy]', session, `results=${results} calls=${calls} replies=${replies} delegated=${delegated}`)
+  const counts = `results=${results} calls=${calls} replies=${replies} delegated=${delegated}`
+  console.info?.('[pirten-privacy]', session, magpie ? counts + ' magpie=' + fields : counts)
   return body
 }

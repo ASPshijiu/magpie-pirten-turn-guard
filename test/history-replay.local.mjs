@@ -6,7 +6,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { candidate, findRollout, readHandoff } from '../handoff.mjs'
 import { onProvider } from '../privacy.middleware.mjs'
-import { launchHandoff, launchPending, terminalArgs, transfer } from '../launch.mjs'
+import { helperResult, launchHandoff, launchPending, terminalArgs, transfer } from '../launch.mjs'
 import { followUsage, handoffDelay } from '../pirten.hooks.mjs'
 
 const codexHome = process.env.CODEX_HOME || path.join(os.homedir(), '.codex')
@@ -127,13 +127,13 @@ async function replay(row, expected, checkDuplicate, checkLaunch) {
   }
 }
 
-test('Dec 30 10:47 limit stays in the original tab after a delayed focus recovery', async t => {
-  const row = failures.find(r => r.session.startsWith('01a2c4b2-') && /100\s*轮上限/.test(r.err))
-  assert.ok(row, 'missing 10:47 original-tab sample')
-  // The log recorded -1,36,3. Rebuild the relevant screenshot rows and
-  // simulate a two-second loss of focus, not a claim about its real duration.
+async function replayFocus(t, sample, label, recoverAt) {
+  const row = failures.find(r => r.session.startsWith(sample) && /100\s*轮上限/.test(r.err))
+  assert.ok(row, 'missing ' + label + ' original-tab sample')
+  // Both logs recorded -1,36,3. Use the real gateway/turn and simulate the
+  // unrecorded footer until focus returns (17:17:17 screenshot for 17:08:58).
   const script = `
-import json, sys
+import io, json, sys
 from pathlib import Path
 from unittest.mock import Mock, patch
 sys.path.insert(0, sys.argv[1])
@@ -154,7 +154,8 @@ try:
     def frame(expected=None):
         if case.sent:
             return case.frame
-        return (-1 if case.time < 2 else 2, rows, footer)
+        status = footer if case.time * 1000 >= int(sys.argv[6]) else [*footer[:2], "unknown"]
+        return tab.composer_frame(2, rows, status, False)
     def send(pid, text):
         case.send(pid, text)
         if case.sent == ["/new", chr(13)]:
@@ -162,13 +163,14 @@ try:
             (locks / (saved.parent.name + ".lock")).unlink()
             (locks / case.new.name).touch()
             case.frame = case.welcome(brief["cwd"])
-    env = {"PIRTEN_GUARD_UNSENT": str(saved.with_name("launch.unsent"))}
+    env = {"PIRTEN_GUARD_UNSENT": str(saved.with_name("launch.unsent")), "PIRTEN_GUARD_PID": sys.argv[7]}
+    diagnostic = io.StringIO()
     with patch.object(tab, "kernel", Mock()), patch.object(tab, "screen", side_effect=frame), \\
-         patch.object(tab, "report_frame"), patch.object(tab, "send", side_effect=send), \\
+         patch.object(tab.sys, "stderr", diagnostic), patch.object(tab, "send", side_effect=send), \\
          patch.dict(tab.os.environ, env, clear=True):
         code = tab.main(saved, replay.MODEL, prompt)
     assert case.sent == ([] if code else ["/new", chr(13), prompt, chr(13)]), (code, len(case.sent))
-    print(json.dumps([code, round(case.time * 1000), len(case.sent)]))
+    print(json.dumps([code, round(case.time * 1000), len(case.sent), diagnostic.getvalue()]))
 finally:
     case.doCleanups()
 `
@@ -180,20 +182,29 @@ finally:
     const checks = []
     const forbidden = () => assert.fail('opened another terminal')
     const consoleReplay = (turn, brief, saved, options) => launchHandoff(turn, brief, saved, options, () => {
-      const [code, ms, keys] = JSON.parse(execFileSync('py',
-        ['-3', '-I', '-B', '-c', script, import.meta.dirname, saved, turn.model, String(clock), row.err],
+      const [code, ms, keys, diagnostic] = JSON.parse(execFileSync('py',
+        ['-3', '-I', '-B', '-c', script, import.meta.dirname, saved, turn.model, String(clock), row.err, String(recoverAt), String(options.focusPid || '')],
         {windowsHide: true, encoding: 'utf8', timeout: 15000}))
       checks.push([code, keys])
       clock = ms
-      return code
+      assert.ok(clock < recoverAt + 35000)
+      if (code === 25) assert.match(diagnostic, /^pirten-frame=-1,36,3 footer 42/)
+      return helperResult(code, diagnostic)
     }, forbidden)
     const launch = (...args) => launchPending(...args, consoleReplay, ms => { clock += ms }, () => clock, forbidden)
     const results = await Promise.all([transfer(root, request, launch), transfer(root, request, launch)])
     assert.deepEqual(results.sort(), ['duplicate', 'same-tab'])
-    assert.deepEqual(checks, [[25, 0], [0, 4]])
-    t.diagnostic('10:47 simulated original-tab handoff, /new=1, prompts=1, new tabs=0')
+    assert.ok(clock >= recoverAt)
+    assert.deepEqual(checks.at(-1), [0, 4])
+    assert.ok(checks.length > 1 && checks.slice(0, -1).every(([code, keys]) => code === 25 && keys === 0))
+    await assert.rejects(readFile(path.join(root, 'pirten-handoff', request.id + '.focus.json')), {code:'ENOENT'})
+    t.diagnostic(label + ' wait=' + clock + 'ms, checks=' + checks.length + ', /new=1, prompts=1, new tabs=0')
   })
-})
+}
+
+test('Dec 30 10:47 limit waits in the original tab for verified focus', t => replayFocus(t, '01a2c4b2-', '10:47', 2000))
+test('Dec 30 17:08 limit waits in the original tab for verified focus', t => replayFocus(t, '01a2c607-', '17:08', 499000))
+
 
 test('Dec 30 navigation replay: one isolated handoff through both helpers, with no keys or real tab', async t => {
   const row = failures.find(r => r.session.startsWith('01a2c4a4-') && /250\s*K\s*上限/i.test(r.err))

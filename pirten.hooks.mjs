@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url'
 import os from 'node:os'
 import path from 'node:path'
 import { candidate, cleanupReadBrief, isLocalCodexUsage, selectedProviders } from './handoff.mjs'
-import { findCodex, recoverWaiting, transfer } from './launch.mjs'
+import { findCodex, recoverFocus, recoverWaiting, transfer } from './launch.mjs'
 
 const home = process.env.CODEX_HOME || path.join(os.homedir(), '.codex')
 const usage = path.join(os.homedir(), '.config', 'magpie', 'usage.jsonl')
@@ -82,7 +82,8 @@ export function reviewScheduler(start, every = setInterval, cancel = clearInterv
     } catch (error) { logError(error) }
   }
   return options => {
-    const next = options?.idleReview === true && selectedProviders(options).size &&
+    // An empty selection still tracks children, but can never dispatch a review.
+    const next = options?.idleReview === true &&
       Number.isSafeInteger(options.reviewSince) && options.reviewSince > 0 ? options.reviewSince : undefined
     if (next === since) return
     if (timer) cancel(timer)
@@ -96,14 +97,14 @@ export function reviewScheduler(start, every = setInterval, cancel = clearInterv
 }
 
 const review = reviewScheduler(() => {
-  const codex = findCodex()
-  if (!codex) throw new Error('cli-missing')
+  // Desktop can still record children if its PATH does not include the CLI.
+  const codex = findCodex() || []
   const python = path.join(process.env.SystemRoot || 'C:\\Windows', 'py.exe')
   return spawn(python, ['-3', '-I', '-B', idleHelper, ...codex],
     {windowsHide: true, shell: false, stdio: ['pipe', 'pipe', 'ignore']})
 })
 
-let timer, until, current, settings
+let timer, until, current, settings, recovering
 const pending = new Map()
 const running = new Map()
 const checked = new Set()
@@ -148,11 +149,13 @@ function schedule(request) {
     if (pending.get(request.id) !== task) return
     pending.delete(request.id)
     if (!settings.enabled || !settings.providers.has(request.provider)) return
+    if (request.focus && settings.tabMode !== 'same') return
+    const mode = settings.tabMode
     const job = { ended: request.ended, cancelled: false }
     running.set(request.id, job)
     try {
       job.done = transfer(home, { ...request, tabMode: settings.tabMode, askBranch: settings.askBranch,
-        active: () => !job.cancelled && settings.enabled && settings.providers.has(request.provider) })
+        active: () => !job.cancelled && settings.enabled && mode === settings.tabMode && settings.providers.has(request.provider) })
       const status = await job.done
       console.info('[pirten-handoff]', request.id.slice(0, 8), status)
     } catch (error) {
@@ -165,6 +168,7 @@ function schedule(request) {
 }
 
 function stop() {
+  recovering = undefined
   current = undefined
   clearInterval(timer)
   timer = undefined
@@ -181,6 +185,7 @@ export function onRequest(_body, ctx) {
   // A new turn takes priority over a delayed transfer, even if the new turn
   // goes to a different model and hasn't appeared in the usage log yet.
   if (ctx.session && !ctx.kind) {
+    recovering?.add(ctx.session)
     clearTimeout(pending.get(ctx.session))
     pending.delete(ctx.session)
     const job = running.get(ctx.session)
@@ -205,6 +210,18 @@ export function onRequest(_body, ctx) {
   current = key
   try {
     const readNew = followUsage(usage, schedule, scheduleCleanup)
+    if (settings.tabMode === 'same') {
+      const active = new Set(ctx.kind ? [] : [ctx.session])
+      recovering = active
+      void recoverFocus(home, providers).then(requests => {
+        if (recovering !== active || settings.tabMode !== 'same') return
+        for (const request of requests) {
+          if (!active.has(request.id) && !pending.has(request.id) && !running.has(request.id)) schedule(request)
+        }
+      }).catch(logError).finally(() => {
+        if (recovering === active) recovering = undefined
+      })
+    }
     void recoverWaiting(home, providers).then(results => {
       for (const [id, status] of results) console.info('[pirten-handoff]', id, status)
     }).catch(logError)

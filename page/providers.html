@@ -12,68 +12,109 @@
   <main>
     <h1>Pirten百轮守护</h1>
     <p>管理 Codex 主会话和子代理的空闲审查、脱敏与上限接续。</p>
+    <nav class="settings-tabs" role="tablist" aria-label="功能设置">
+      <button id="handoff-tab" type="button" role="tab" aria-selected="true" aria-controls="handoff-panel">自动接续</button>
+      <button id="review-tab" type="button" role="tab" aria-selected="false" aria-controls="review-panel" tabindex="-1">空闲审查</button>
+      <button id="privacy-tab" type="button" role="tab" aria-selected="false" aria-controls="privacy-panel" tabindex="-1">脱敏</button>
+    </nav>
     <fieldset disabled>
       <section class="provider-settings" aria-labelledby="provider-title">
         <h2 id="provider-title">监控供应商 <small>可多选</small></h2>
         <div id="providers" class="provider-list" role="group" aria-labelledby="provider-title"></div>
+        <p id="selected-empty" hidden>尚未选择供应商</p>
+        <details id="provider-choices" class="provider-choices" hidden>
+          <summary>添加供应商</summary>
+          <div id="available-providers" class="provider-list" role="group" aria-label="未选中的供应商"></div>
+        </details>
         <p id="provider-status" role="status">正在读取供应商…</p>
         <button id="retry-providers" type="button" hidden>重新读取</button>
       </section>
-      <label>
-        <span>加强工具调用、模型回复和子代理消息脱敏</span>
-        <input id="protect-tools" type="checkbox" role="switch" checked>
-      </label>
-      <section class="idle-settings">
+      <section id="handoff-panel" class="settings-panel" role="tabpanel" aria-labelledby="handoff-tab">
+        <label>
+          <span>百轮或 250K 上限后自动接续主会话</span>
+          <input id="enabled" type="checkbox" role="switch">
+        </label>
+        <label>
+          <span>接续前多发一句「查询当前git分支」</span>
+          <input id="askBranch" type="checkbox" role="switch">
+        </label>
+        <label>
+          <span>新会话打开位置</span>
+          <select id="tabMode">
+            <option value="same">仅原标签页</option>
+            <option value="auto">优先当前，后台另开标签页</option>
+            <option value="new">新标签页</option>
+          </select>
+        </label>
+        <label>
+          <span>报错后等待</span>
+          <select id="delay">
+            <option value="1">1 秒</option>
+            <option value="3">3 秒</option>
+            <option value="5">5 秒</option>
+            <option value="10">10 秒</option>
+            <option value="30">30 秒</option>
+          </select>
+        </label>
+        <details>
+          <summary>什么时候会自动接续？</summary>
+          <p>所选供应商返回 HTTP 400，且同一条 Codex 会话因百次调用上限或接近 250K 上下文上限被要求新开会话时，插件会自动接续。普通限流和网络错误会跳过。</p>
+        </details>
+        <details>
+          <summary>新会话会接到哪些内容？</summary>
+          <p>默认在原标签页用 <code>/new</code> 接续。确认输入框为空但暂时失焦时，插件会等焦点恢复。有草稿时最多等 5 分钟。原会话有新消息或已关闭时停止。</p>
+          <p>Codex 自动加载项目指令和环境信息。插件在本机读取 Git 分支，默认只发一条交接提示。开启额外提问后，先发「查询当前git分支」，等回答结束再发交接提示。</p>
+          <p>交接文件暂存在 Codex 数据目录下的 <code>pirten-handoff</code> 文件夹。新会话完整读取并继续工作后，插件会自动删除这份文件。</p>
+        </details>
+      </section>
+      <section id="review-panel" class="settings-panel idle-settings" role="tabpanel" aria-labelledby="review-tab" hidden>
         <label>
           <span>空闲 30 分钟后自动审查提交</span>
           <input id="idleReview" type="checkbox" role="switch">
         </label>
-        <small>主会话和子代理分别计数。仅给轮次或工具调用不足的会话派发，每条提交只派一次。</small>
+        <small>主会话和每个子代理独立计数。所有子代理都记录，只有勾选的供应商才会自动补审。</small>
         <label for="reviewRepo">审查仓库</label>
         <input id="reviewRepo" type="text" placeholder="留空使用各会话的工作目录" spellcheck="false" autocomplete="off">
+        <details>
+          <summary>空闲审查什么时候停止？</summary>
+          <p>每个子代理单独检查 2 次有效提问和 15 次助手回复，还会检查工具定义和实际工具调用与返回。全部满足或已达 100 次回复时停止。</p>
+          <p>每条提交只派一次。每次审查正常完成后重新计时。审查使用真实额度。</p>
+        </details>
       </section>
-      <label>
-        <span>百轮或 250K 上限后自动接续主会话</span>
-        <input id="enabled" type="checkbox" role="switch">
-      </label>
-      <label>
-        <span>接续前多发一句「查询当前git分支」</span>
-        <input id="askBranch" type="checkbox" role="switch">
-      </label>
-      <label>
-        <span>新会话打开位置</span>
-        <select id="tabMode">
-          <option value="same">仅原标签页</option>
-          <option value="auto">优先当前，后台另开标签页</option>
-          <option value="new">新标签页</option>
-        </select>
-      </label>
-      <label>
-        <span>报错后等待</span>
-        <select id="delay">
-          <option value="1">1 秒</option>
-          <option value="3">3 秒</option>
-          <option value="5">5 秒</option>
-          <option value="10">10 秒</option>
-          <option value="30">30 秒</option>
-        </select>
-      </label>
+      <section id="privacy-panel" class="settings-panel" role="tabpanel" aria-labelledby="privacy-tab" hidden>
+        <label>
+          <span>加强工具调用脱敏</span>
+          <input id="protect-tools" type="checkbox" role="switch" checked>
+        </label>
+        <label>
+          <span>加强模型回复脱敏</span>
+          <input id="protect-replies" type="checkbox" role="switch" checked>
+        </label>
+        <label>
+          <span>加强子代理消息脱敏</span>
+          <input id="protect-subagents" type="checkbox" role="switch" checked>
+        </label>
+        <label>
+          <span>加强 Magpie 脱敏</span>
+          <input id="protect-magpie" type="checkbox" role="switch">
+        </label>
+        <details class="privacy-help">
+          <summary>这四项脱敏分别处理什么？</summary>
+          <p>这四项只处理发给所选供应商的内容，本地文件和聊天记录保持原样。</p>
+          <dl>
+            <dt>加强工具调用脱敏</dt>
+            <dd>检查工具的调用参数和返回结果，隐藏识别出的密码、密钥等信息。命令中含有认证头时，可能会隐藏整段命令，不影响本机执行。</dd>
+            <dt>加强模型回复脱敏</dt>
+            <dd>再次发送对话历史时，插件会隐藏模型先前回复中识别出的敏感信息，例如配置片段里的数据库密码。</dd>
+            <dt>加强子代理消息脱敏</dt>
+            <dd>检查分派给子代理的任务和它回传的结果，隐藏其中的敏感信息，保留子代理编号。你在主会话中发送的普通消息不受这一项影响。</dd>
+            <dt>加强 Magpie 脱敏</dt>
+            <dd>隐藏消息和工具数据中的 Magpie 占位符和公网 IP 别名，回复中将无法自动还原这些内容。插件还会把识别出的当前工作目录改写成相对路径。</dd>
+          </dl>
+        </details>
+      </section>
     </fieldset>
     <output role="status"></output>
-    <details>
-      <summary>空闲审查什么时候停止？</summary>
-      <p>插件按本地记录检查 15 次助手回复、2 次有效提问、工具定义和实际工具往返。满足这些条件或已达 100 次回复时停止。每次审查正常完成后重新计时。审查使用真实额度。</p>
-    </details>
-    <details>
-      <summary>什么时候会自动接续？</summary>
-      <p>所选供应商返回 HTTP 400，且同一条 Codex 会话因百次调用上限或接近 250K 上下文上限被要求新开会话时，插件会自动接续。普通限流和网络错误会跳过。</p>
-    </details>
-    <details>
-      <summary>新会话会接到哪些内容？</summary>
-      <p>默认在原标签页用 <code>/new</code> 接续。输入框暂时失焦或有草稿时，插件最多等 5 分钟。原会话有新消息或已关闭时停止。</p>
-      <p>Codex 自动加载项目指令和环境信息。插件在本机读取 Git 分支，默认只发一条交接提示。开启额外提问后，先发「查询当前git分支」，等回答结束再发交接提示。</p>
-      <p>交接文件暂存在 Codex 数据目录下的 <code>pirten-handoff</code> 文件夹。新会话完整读取并继续工作后，插件会自动删除这份文件。</p>
-    </details>
   </main>
 </body>
 </html>

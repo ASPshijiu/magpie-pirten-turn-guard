@@ -19,11 +19,11 @@
     "hooks": "./pirten.hooks.mjs",
     "middleware": "./privacy.middleware.mjs",
     "permissions": ["providers:list"],
-    "options": { "enabled": true, "providers": [], "delaySeconds": 1, "tabMode": "same", "askBranch": false, "protectTools": true, "idleReview": false, "reviewRepo": "", "reviewSince": 0 },
+    "options": { "enabled": true, "providers": [], "delaySeconds": 1, "tabMode": "same", "askBranch": false, "protectTools": true, "protectReplies": true, "protectSubagents": true, "protectMagpie": false, "idleReview": false, "reviewRepo": "", "reviewSince": 0 },
     "page": {
       "title": "Pirten百轮守护",
       "titles": { "zh": "Pirten百轮守护", "zh-TW": "Pirten百輪守護" },
-      "file": "page/index.html"
+      "file": "page/providers.html"
     }
   },
   "scripts": {
@@ -31,6 +31,8 @@
     "test:unit": "node --test test/*.test.mjs",
     "test:terminal": "py -3 -B -m unittest discover -s test -p test_*.py",
     "test:history": "node --test test/history-replay.local.mjs && py -3 -B test/idle-history.local.py",
+    "corpus:record": "py -3 -X utf8 -B test/record-history.local.py",
+    "test:corpus": "node --experimental-sqlite test/replay-corpus.local.mjs",
     "test:all": "npm test"
   }
 }

@@ -1,4 +1,6 @@
 """Use only isolated files and in-memory Codex transports."""
+import gzip
+import io
 import json
 import os
 import sqlite3
@@ -108,6 +110,245 @@ class IdleReview(unittest.TestCase):
             return ("abc"[len(list(ledger.glob("*.commit")))]) * 40
         with patch.object(review, "next_commit", side_effect=commit):
             review.scan(self.home, self.home, self.settings, self.cache, now, send or submit, lambda: True)
+
+    def tracked(self):
+        data = (self.home / "pirten-handoff" / "subagents.json").read_text(encoding="utf8")
+        self.assertNotIn("请检查这个提交", data)
+        self.assertNotIn(str(self.home).replace("\\", "\\\\"), data)
+        return json.loads(data)["threads"]
+
+    def test_selected_and_rerouted_siblings_are_recorded_before_idle_only_selected_runs(self):
+        self.add(CHILD, n=14, questions=2)
+        self.add(OTHER, n=24, questions=1)
+        file = self.home / "usage.jsonl"
+        rows = list(review.records(file))
+        for row in rows[14:]:
+            row.update(provider="workbuddy-ai", ep="/v1/responses → /v1/chat/completions")
+        file.write_text(lines(rows + rows), encoding="utf8")
+        self.run_scan(TIME + 1)
+        tracked = self.tracked()
+        self.assertEqual(set(tracked), {CHILD, OTHER})
+        self.assertEqual(tracked[CHILD]["review"], "waiting")
+        self.assertEqual(tracked[CHILD]["byProvider"]["pirten"]["missingReplies"], 1)
+        self.assertEqual(tracked[OTHER]["review"], "unselected")
+        stats = tracked[OTHER]["byProvider"]["workbuddy-ai"]
+        self.assertEqual((stats["questions"], stats["replies"], stats["missingQuestions"]), (1, 24, 1))
+        self.assertFalse(self.sent)
+        self.run_scan()
+        self.assertEqual([t for t, _ in self.sent], [CHILD])
+        self.assertEqual(self.tracked()[CHILD]["review"], "submitted")
+        self.assertEqual(self.tracked()[OTHER]["review"], "unselected")
+        self.cache.clear()
+        self.run_scan()
+        self.assertEqual(len(self.sent), 1)
+
+    def test_no_selection_still_tracks_running_incomplete_and_aborted_children(self):
+        first = self.add(CHILD, n=3)
+        other = self.add(OTHER, n=15)
+        first.write_text(lines(list(review.records(first))[:-1]), encoding="utf8")
+        events = list(review.records(other))
+        events[-1]["payload"]["type"] = "turn_aborted"
+        other.write_text(lines(events), encoding="utf8")
+        self.settings = (TIME-1, set(), "")
+        self.run_scan()
+        tracked = self.tracked()
+        self.assertEqual((tracked[CHILD]["state"], tracked[CHILD]["localReplies"]), ("running", 3))
+        self.assertEqual(tracked[OTHER]["state"], "aborted")
+        self.assertFalse(self.sent)
+        with first.open("ab") as f:
+            f.write(b'{"type":')
+        self.run_scan()
+        self.assertEqual(self.tracked()[CHILD]["localReplies"], 3)
+        self.assertEqual(self.tracked()[CHILD]["state"], "unreadable")
+        self.assertFalse(self.sent)
+
+    def test_desktop_without_cli_still_records_children_and_never_dispatches(self):
+        self.add(CHILD)
+        folder = self.home / ".config" / "magpie"
+        folder.mkdir(parents=True)
+        (self.home / "usage.jsonl").rename(folder / "usage.jsonl")
+        spec = str(Path(review.__file__).resolve().parent)
+        opts = dict(idleReview=True, providers=["pirten"], reviewSince=TIME-1)
+        plugins = dict(plugins=[dict(spec=spec, options=opts)])
+        (folder / "plugins.json").write_text(json.dumps(plugins), encoding="utf8")
+        with patch.dict(os.environ, {"CODEX_HOME": str(self.home)}), \
+                patch.object(Path, "home", return_value=self.home), \
+                patch.object(sys, "argv", ["idle_review.py"]), \
+                patch.object(sys, "stdin", io.StringIO(str(TIME-1) + "\n")), \
+                patch.object(review, "deliver", side_effect=AssertionError("unexpected send")):
+            review.main()
+        self.assertEqual(self.tracked()[CHILD]["byProvider"]["pirten"]["replies"], 3)
+        self.assertFalse(self.ledger.exists())
+
+    def test_late_gateway_row_and_new_provider_are_rechecked_without_rollout_changes(self):
+        self.add(CHILD, n=2)
+        file = self.home / "usage.jsonl"
+        rows = list(review.records(file))
+        rows[-1]["provider"] = "other"
+        file.write_text(lines(rows[:1]), encoding="utf8")
+        self.run_scan()
+        self.assertEqual(self.tracked()[CHILD]["review"], "unverified")
+        self.assertFalse(self.sent)
+        file.write_text(lines(rows), encoding="utf8")
+        self.run_scan()
+        child = self.tracked()[CHILD]
+        self.assertEqual(child["review"], "unselected")
+        self.assertEqual(child["byProvider"]["pirten"]["replies"], 1)
+        self.assertEqual(child["byProvider"]["other"]["replies"], 1)
+        self.assertFalse(self.sent)
+        self.settings = (TIME-1, {"other"}, "")
+        self.run_scan()
+        self.assertEqual([t for t, _ in self.sent], [CHILD])
+
+    def test_archived_child_and_rotated_usage_counted_without_dispatch(self):
+        file = self.add(CHILD)
+        folder = self.home / "archived_sessions"
+        folder.mkdir()
+        path = file.rename(folder / file.name)
+        self.db.execute("update threads set rollout_path=?, archived=1", (str(path),))
+        self.db.commit()
+        archive = self.home / "usage-archive"
+        archive.mkdir()
+        log = self.home / "usage.jsonl"
+        with gzip.open(archive / "usage-000001.jsonl.gz", "wb") as gz:
+            gz.write(b"\0" + log.read_bytes())
+        log.write_bytes(b"")
+        self.run_scan()
+        tracked = self.tracked()[CHILD]
+        self.assertEqual(tracked["review"], "archived")
+        self.assertEqual(tracked["byProvider"]["pirten"]["replies"], 3)
+        self.assertFalse(self.sent)
+
+    def test_missing_early_reply_must_not_cause_a_false_shortfall(self):
+        self.add(CHILD, n=15, questions=2)
+        log = self.home / "usage.jsonl"
+        complete = log.read_bytes()
+        log.write_bytes(complete.split(b"\n", 1)[1])
+        self.run_scan()
+        self.assertEqual(self.tracked()[CHILD]["unmatchedReplies"], 1)
+        self.assertFalse(self.sent)
+        log.write_bytes(complete)
+        self.run_scan()
+        self.assertEqual(self.tracked()[CHILD]["review"], "complete")
+        self.assertFalse(self.sent)
+
+    def test_late_archive_is_rechecked_and_a_broken_archive_is_isolated(self):
+        self.add(CHILD, n=15, questions=2)
+        log = self.home / "usage.jsonl"
+        first, rest = log.read_bytes().split(b"\n", 1)
+        log.write_bytes(rest)
+        archive = self.home / "usage-archive"
+        archive.mkdir()
+        (archive / "usage-000001.jsonl.gz").write_bytes(b"broken")
+        self.run_scan()
+        self.assertEqual(self.tracked()[CHILD]["unmatchedReplies"], 1)
+        with gzip.open(archive / "usage-000002.jsonl.gz", "wb") as gz:
+            gz.write(first + b"\n")
+        self.run_scan()
+        self.assertEqual(self.tracked()[CHILD]["review"], "complete")
+        self.assertFalse(self.sent)
+
+    def test_provider_switch_is_checked_again_immediately_before_delivery(self):
+        self.add(CHILD, n=14, questions=2)
+        with patch.object(review, "next_commit", return_value="a"*40):
+            send = Mock()
+            review.scan(self.home, self.home, self.settings, self.cache, TIME + review.IDLE,
+                        send, lambda: False)
+        send.assert_not_called()
+        self.assertFalse(list(self.ledger.iterdir()))
+
+    def test_compressed_child_with_old_index_path_is_recorded(self):
+        try:
+            from compression import zstd
+        except ImportError:
+            self.skipTest("compressed Codex history needs Python 3.14")
+        path = self.add(CHILD)
+        path.with_suffix(".jsonl.zst").write_bytes(zstd.compress(path.read_bytes()))
+        path.unlink()
+        self.settings = (TIME-1, set(), "")
+        self.run_scan()
+        self.assertEqual(self.tracked()[CHILD]["byProvider"]["pirten"]["replies"], 3)
+        self.assertFalse(self.sent)
+
+    def test_missing_response_id_is_not_a_verified_shortfall(self):
+        path = self.add(CHILD, n=15, questions=2)
+        events = list(review.records(path))
+        first = next(e["payload"] for e in events if e["type"] == "token_usage_record")
+        del first["response_id"]
+        path.write_text(lines(events), encoding="utf8")
+        os.utime(path, (TIME / 1000, TIME / 1000))
+        self.run_scan()
+        self.assertFalse(self.sent)
+        entry = self.tracked()[CHILD]
+        self.assertEqual(entry["review"], "unverified")
+        self.assertEqual(entry["unmatchedReplies"], 1)
+
+    def test_corrupt_compressed_child_does_not_block_its_sibling(self):
+        path = self.add(CHILD, at=TIME+1)
+        path.with_suffix(".jsonl.zst").write_bytes(b"damaged frame")
+        path.unlink()
+        self.add(OTHER, n=15, questions=2)
+        self.run_scan()
+        entries = self.tracked()
+        self.assertEqual(entries[CHILD]["state"], "unreadable")
+        self.assertEqual(entries[OTHER]["review"], "complete")
+        self.assertFalse(self.sent)
+
+    def test_legacy_child_without_originator_is_counted_but_cannot_run(self):
+        path = self.add(CHILD)
+        events = list(review.records(path))
+        del events[0]["payload"]["originator"]
+        path.write_text(lines(events), encoding="utf8")
+        os.utime(path, (TIME / 1000, TIME / 1000))
+        self.db.execute("update threads set originator=null")
+        self.db.commit()
+        self.run_scan()
+        entry = self.tracked()[CHILD]
+        self.assertEqual(entry["localReplies"], 3)
+        self.assertEqual(entry["review"], "unverified")
+        self.assertFalse(self.sent)
+
+    def test_index_keeps_parent_even_without_a_history_and_cannot_authorize_sends(self):
+        missing = self.add(CHILD)
+        self.add(OTHER)
+        missing.unlink()
+        source = json.dumps({"subagent": {"thread_spawn": {"parent_thread_id": TURN}}})
+        self.db.execute("update threads set source=?", (source,))
+        self.db.commit()
+        self.run_scan()
+        entries = self.tracked()
+        self.assertEqual(entries[CHILD]["parent"], TURN)
+        self.assertEqual(entries[CHILD]["review"], "missing")
+        self.assertEqual(entries[OTHER]["review"], "unverified")
+        self.assertFalse(self.sent)
+
+    def test_legacy_spawn_without_thread_source_keeps_its_counts_read_only(self):
+        path = self.add(CHILD)
+        events = list(review.records(path))
+        del events[0]["payload"]["thread_source"]
+        path.write_text(lines(events), encoding="utf8")
+        os.utime(path, (TIME / 1000, TIME / 1000))
+        self.run_scan()
+        child = self.tracked()[CHILD]
+        self.assertEqual((child["parent"], child["localReplies"], child["review"]), (ROOT, 3, "unverified"))
+        self.assertFalse(self.sent)
+
+    def test_only_the_original_child_is_retried_until_both_thresholds_are_met(self):
+        self.add(CHILD, n=12, questions=1)
+        self.run_scan(send=lambda *a: "not-writable")
+        self.assertEqual(self.tracked()[CHILD]["review"], "not-writable")
+        self.assertFalse(self.sent)
+        self.run_scan()
+        at = TIME + review.IDLE + 1
+        self.add(CHILD, n=2, questions=1, turn=OTHER, at=at)
+        self.run_scan(at + review.IDLE - 1)
+        self.assertEqual(self.tracked()[CHILD]["byProvider"]["pirten"]["missingReplies"], 1)
+        self.run_scan(at + review.IDLE)
+        at += review.IDLE + 1
+        self.add(CHILD, n=1, questions=1, turn=ROOT, at=at)
+        self.run_scan(at + review.IDLE)
+        self.assertEqual([t for t, _ in self.sent], [CHILD, CHILD])
+        self.assertEqual(self.tracked()[CHILD]["review"], "complete")
 
     def test_parallel_children_and_main_do_not_share_counts(self):
         logs = [history(ROOT, 15, 2), history(CHILD, 14, 2), history(OTHER, 16, 1)]

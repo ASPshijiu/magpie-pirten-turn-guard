@@ -6,7 +6,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { branchPrompt, candidate, cleanupReadBrief, promptFor } from '../handoff.mjs'
 import { followUsage, handoffDelay } from '../pirten.hooks.mjs'
-import { helperResult, launchHandoff, launchPending, recoverWaiting, terminalArgs, transfer } from '../launch.mjs'
+import { helperResult, launchHandoff, launchPending, recoverFocus, recoverWaiting, terminalArgs, transfer } from '../launch.mjs'
 
 const time = new Date(2026, 0, 1, 12)
 const stamp = time.getTime().toString(16).padStart(12, '0')
@@ -825,5 +825,111 @@ test('Automatic mode can launch one separate tab after failed checks unless a dr
     assert.equal(await transfer(home, {...request, tabMode:'auto'}, run), expected, status)
     assert.equal(opened, expected === 'background-tab' ? 1 : 0, status)
     if (opened) assert.equal(await transfer(home, request, () => assert.fail('duplicate')), 'duplicate')
+  }
+})
+
+test('A verified idle limit stays pending past five minutes, then continues exactly once in place', async () => {
+  let clock = 0, keys = 0, checks = 0, hiccups = 0
+  const options = {tabMode:'same', current: () => true}
+  const forbidden = () => assert.fail('must not open a new tab')
+  const run = (...args) => launchHandoff(...args, () => {
+    checks++
+    if (clock >= 345000 && !hiccups) {
+      hiccups++
+      return 29 // transient attach failure after five minutes
+    }
+    if (clock < 8 * 60000 + 19000) return helperResult(25, 'pirten-frame=-1,36,3 footer 42\n')
+    assert.equal(options.focusPid, 42)
+    keys++
+    return 0
+  }, forbidden)
+  const status = await launchPending({}, {}, '', options, run, ms => {
+    assert.ok(clock < 550000)
+    clock += ms
+  }, () => clock, forbidden)
+  assert.equal(status, 'same-tab')
+  assert.equal(keys, 1)
+  assert.equal(hiccups, 1)
+  assert.ok(checks < 45)
+})
+
+test('A draft, changed writer or takeover stops a prolonged focus wait without key input', async () => {
+  for (const end of ['draft','pid','takeover']) {
+    let clock = 0
+    const options = {tabMode:'same', current: () => clock < 330000 || end !== 'takeover'}
+    const run = (...args) => launchHandoff(...args, () => {
+      if (clock >= 330000 && end === 'draft') return 22
+      const pid = clock >= 330000 ? 43 : 42
+      return helperResult(25, 'pirten-frame=-1,36,3 footer ' + pid + '\n')
+    }, () => assert.fail('new tab'))
+    const result = await launchPending({}, {}, '', options, run, ms => {
+      assert.ok(clock < 400000)
+      clock += ms
+    }, () => clock)
+    assert.equal(result, end === 'draft' ? 'composer-not-empty' : 'session-changed')
+    assert.ok(clock >= 330000)
+  }
+  for (const text of ['pirten-frame=-1,36,3 footer 0', 'arbitrary 42', 'pirten-frame=-1,36,3 footer 42\nsecret']) {
+    assert.equal(helperResult(25, text), 25)
+  }
+})
+
+test('Reload can resume only the original unsent focus wait, never a draft, changed turn or completed /new', async t => {
+  const dead = String(spawnSync(process.execPath, ['-e', ''], {windowsHide:true}).pid)
+  const providers = new Set([row.provider])
+  for (const end of ['ready', 'started', 'claimed', 'closed', 'user', 'wrong-turn']) {
+    const {home, file} = await fixture(t)
+    const writer = path.join(home, 'thread-writer-locks', id + '.lock')
+    await mkdir(path.dirname(writer))
+    await writeFile(writer, '')
+    const root = path.join(home, 'pirten-handoff')
+    const marker = path.join(root, id + '.focus.json')
+    const lock = path.join(root, id, 'launch.lock')
+    const unsent = path.join(root, id, 'launch.unsent')
+    const original = {...request, tabMode:'same'}
+    let focus
+    // Capture the real pre-key files at the first sleep, then simulate host exit.
+    await transfer(home, original, async (turn, brief, saved, options) => {
+      await options.saveFocus(42)
+      focus = JSON.parse(await readFile(marker, 'utf8'))
+      assert.deepEqual(await recoverFocus(home, providers), [], 'owner alive')
+      assert.equal(focus.pid, 42)
+      assert.equal(focus.turn, 'task')
+      assert.equal(focus.owner, String(process.pid))
+      return 'composer-not-focused'
+    })
+    await assert.rejects(readFile(marker), {code:'ENOENT'})
+    await writeFile(lock, dead)
+    focus.owner = dead
+    if (end === 'wrong-turn') focus.turn = 'other'
+    await writeFile(marker, JSON.stringify(focus))
+    if (end !== 'claimed') await writeFile(unsent, '')
+    if (end === 'closed') await rm(writer)
+    if (end === 'user') await appendFile(file, started)
+    assert.deepEqual(await recoverFocus(home, new Set(['other'])), [])
+    const pending = await recoverFocus(home, providers)
+    if (end === 'claimed' || end === 'closed') {
+      assert.deepEqual(pending, [])
+      continue
+    }
+    assert.equal(pending.length, 1)
+    if (end === 'started') await rm(unsent)
+    let launches = 0
+    const run = async (turn, brief, saved, options) => {
+      assert.equal(options.focusPid, 42)
+      assert.equal(options.tabMode, 'same')
+      assert.equal(await readFile(unsent, 'utf8'), '')
+      launches++
+      await rm(unsent)
+      return 'same-tab'
+    }
+    const resume = pending[0]
+    assert.equal(await transfer(home, {...resume, tabMode:'auto'}, run),
+      end === 'user' ? 'skipped' : 'session-changed')
+    const result = await transfer(home, {...resume, tabMode:'same'}, run)
+    assert.equal(result, {ready:'same-tab', started:'duplicate', user:'skipped', 'wrong-turn':'session-changed'}[end])
+    assert.equal(launches, end === 'ready' ? 1 : 0)
+    if (end === 'ready') assert.deepEqual(await recoverFocus(home, providers), [])
+    if (end === 'started') await assert.rejects(readFile(unsent), {code:'ENOENT'})
   }
 })

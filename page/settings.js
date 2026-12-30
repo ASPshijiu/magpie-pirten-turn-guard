@@ -1,16 +1,58 @@
 const fields = document.querySelector('fieldset')
 const enabled = document.querySelector('#enabled')
 const protectTools = document.querySelector('#protect-tools')
+const protectReplies = document.querySelector('#protect-replies')
+const protectSubagents = document.querySelector('#protect-subagents')
+const protectMagpie = document.querySelector('#protect-magpie')
 const idleReview = document.querySelector('#idleReview')
 const reviewRepo = document.querySelector('#reviewRepo')
 const askBranch = document.querySelector('#askBranch')
 const providers = document.querySelector('#providers')
+const availableProviders = document.querySelector('#available-providers')
+const providerChoices = document.querySelector('#provider-choices')
+const selectedEmpty = document.querySelector('#selected-empty')
 const providerStatus = document.querySelector('#provider-status')
 const retryProviders = document.querySelector('#retry-providers')
 const delay = document.querySelector('#delay')
 const tabMode = document.querySelector('#tabMode')
 const status = document.querySelector('output')
+const tabs = [...document.querySelector('.settings-tabs').querySelectorAll('[role="tab"]')]
 let options = {}
+
+function selectTab(next) {
+  for (const tab of tabs) {
+    const active = tab === next
+    tab.setAttribute('aria-selected', String(active))
+    tab.tabIndex = active ? 0 : -1
+    document.querySelector('#' + tab.getAttribute('aria-controls')).hidden = !active
+  }
+}
+
+for (const [index, tab] of tabs.entries()) {
+  tab.addEventListener('click', () => selectTab(tab))
+  tab.addEventListener('keydown', event => {
+    let next
+    switch (event.key) {
+      case 'ArrowRight':
+        next = tabs[(index + 1) % tabs.length]
+        break
+      case 'ArrowLeft':
+        next = tabs[(index + tabs.length - 1) % tabs.length]
+        break
+      case 'Home':
+        next = tabs[0]
+        break
+      case 'End':
+        next = tabs.at(-1)
+        break
+      default:
+        return
+    }
+    event.preventDefault()
+    selectTab(next)
+    next.focus()
+  })
+}
 
 function selected() {
   return new Set(Array.isArray(options.providers) ? options.providers : [options.provider].filter(Boolean))
@@ -18,7 +60,11 @@ function selected() {
 
 function render() {
   enabled.checked = options.enabled !== false
-  if (protectTools) protectTools.checked = options.protectTools !== false
+  const tools = options.protectTools !== false
+  if (protectTools) protectTools.checked = tools
+  if (protectReplies) protectReplies.checked = options.protectReplies ?? tools
+  if (protectSubagents) protectSubagents.checked = options.protectSubagents ?? tools
+  if (protectMagpie) protectMagpie.checked = options.protectMagpie === true
   if (idleReview) idleReview.checked = options.idleReview === true
   if (reviewRepo) reviewRepo.value = options.reviewRepo || ''
   askBranch.checked = options.askBranch === true
@@ -27,9 +73,16 @@ function render() {
   tabMode.value = ['auto', 'new'].includes(options.tabMode) ? options.tabMode : 'same'
   tabMode.disabled = !enabled.checked
   delay.disabled = !enabled.checked
-  for (const button of providers.querySelectorAll('button')) {
-    button.setAttribute('aria-pressed', String(selected().has(button.dataset.provider)))
+  const ids = selected()
+  for (const button of [...providers.querySelectorAll('button'), ...availableProviders.querySelectorAll('button')]) {
+    const active = ids.has(button.dataset.provider)
+    button.setAttribute('aria-pressed', String(active))
+    const list = active ? providers : availableProviders
+    if (button.parentElement !== list) list.append(button)
   }
+  selectedEmpty.hidden = providers.childElementCount > 0
+  providerChoices.hidden = availableProviders.childElementCount === 0
+  if (providerChoices.hidden) providerChoices.open = false
 }
 
 function showProviders(list) {
@@ -40,18 +93,24 @@ function showProviders(list) {
     choices.set(item.id, name && name !== item.id ? `${name}（${item.id}）` : item.id)
   }
   for (const id of selected()) if (!choices.has(id)) choices.set(id, id)
+  availableProviders.replaceChildren()
   providers.replaceChildren(...Array.from(choices, ([id, name]) => {
     const button = document.createElement('button')
     button.type = 'button'
     button.dataset.provider = id
     button.textContent = name
-    button.addEventListener('click', () => {
+    button.addEventListener('click', async () => {
       const ids = selected()
       if (!ids.delete(id)) ids.add(id)
       const next = { ...options, providers: [...ids] }
-      if (next.idleReview && !selected().size && ids.size) next.reviewSince = Date.now()
+      if (next.idleReview && !next.reviewSince && ids.size) next.reviewSince = Date.now()
       delete next.provider
-      save(next)
+      await save(next)
+      if (button.parentElement === availableProviders && !providerChoices.open) {
+        providerChoices.querySelector('summary').focus()
+      } else {
+        button.focus()
+      }
     })
     return button
   }))
@@ -110,6 +169,9 @@ fields.addEventListener('change', () => {
   const next = { ...options, enabled: enabled.checked, askBranch: askBranch.checked,
     protectTools: protectTools ? protectTools.checked : options.protectTools !== false,
     delaySeconds: Number(delay.value), tabMode: tabMode.value }
+  if (protectReplies) next.protectReplies = protectReplies.checked
+  if (protectSubagents) next.protectSubagents = protectSubagents.checked
+  if (protectMagpie) next.protectMagpie = protectMagpie.checked
   if (idleReview && reviewRepo) {
     next.idleReview = idleReview.checked
     next.reviewRepo = reviewRepo.value.trim().replace(/^"(.+)"$/, '$1')

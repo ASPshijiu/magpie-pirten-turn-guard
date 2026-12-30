@@ -53,6 +53,34 @@ test('settings save activation, repository override and the empty-directory defa
   assert.equal(options.reviewSince,0)
 })
 
+test('tool calls and results, replies and delegated messages obey all eight switch combinations', () => {
+  const value = 'api_key=' + secret
+  const masked = 'api_key=[已隐藏敏感值]'
+  const notice = text => '<subagent_notification>' + JSON.stringify({status:{completed:text}}) + '</subagent_notification>'
+  const history = (tool, reply, delegated) => ({input:[
+    {type:'function_call', arguments:JSON.stringify({cmd:tool})},
+    {type:'custom_tool_call', input:tool},
+    {type:'function_call_output', output:tool},
+    {type:'custom_tool_call_output', output:[{type:'input_text', text:tool}]},
+    {role:'assistant', content:[{type:'output_text', text:reply}]},
+    {role:'user', content:notice(delegated)},
+    {role:'user', content:value}
+  ]})
+  for (let bits = 0; bits < 8; bits++) {
+    const options = {...ctx.options, enabled:false, protectTools:!!(bits & 1),
+      protectReplies:!!(bits & 2), protectSubagents:!!(bits & 4)}
+    const body = history(value, value, value)
+    assert.equal(onProvider(body, {...ctx, options}), bits ? body : undefined)
+    assert.deepEqual(body, history(bits & 1 ? masked : value, bits & 2 ? masked : value, bits & 4 ? masked : value))
+    const task = {input:[{role:'user', content:value}]}
+    onProvider(task, {...ctx, options, kind:'collab_spawn'})
+    assert.equal(task.input[0].content, bits & 4 ? masked : value)
+  }
+  const legacy = history(value, value, value)
+  assert.equal(onProvider(legacy, {...ctx, options:{...ctx.options, protectTools:false}}), undefined)
+  assert.deepEqual(legacy, history(value, value, value))
+})
+
 test('delegated prompts and nested result messages are masked without rewriting ordinary user text', () => {
   const wrap = json => '<subagent_notification>\n' + JSON.stringify(json) + '\n</subagent_notification>'
   const notice = {agent_path:child, status:{completed:content}}
@@ -79,6 +107,16 @@ test('delegated prompts and nested result messages are masked without rewriting 
   }
 })
 
+test('tracking stays scheduled with an empty provider selection while idle review is enabled', () => {
+  const pipe = new PassThrough()
+  const worker = Object.assign(new EventEmitter(), {stdin:pipe, stdout:new PassThrough()})
+  const scheduler = reviewScheduler(() => worker, () => 1, () => {})
+  scheduler({providers:[], idleReview:true, reviewSince:456})
+  assert.equal(String(pipe.read()), '456\n')
+  scheduler({providers:[], idleReview:false})
+  assert.equal(pipe.writable, false)
+})
+
 test('an idle worker stays scheduled after 20 minutes, restarts after exit, stops on disable and never overlaps', () => {
   let tick, stopped = 0
   const workers = [], writes = []
@@ -90,7 +128,6 @@ test('an idle worker stays scheduled after 20 minutes, restarts after exit, stop
   }, (fn, ms) => { tick = fn; assert.equal(ms,30000); return 42 }, id => { assert.equal(id,42); stopped++ })
   const options = {...ctx.options, idleReview:true, reviewSince:123}
   scheduler(ctx.options)
-  scheduler({...options,providers:[]})
   assert.equal(workers.length,0)
   scheduler(options)
   tick()

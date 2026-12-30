@@ -179,6 +179,104 @@ test('A JSON result in a command log keeps the rest of the row after redaction',
 const first = '{{' + 'LOCAL_SAMPLE_a2b3c4d5' + '}}'
 const second = '{{' + 'SAMPLE_67abcdef' + '}}'
 
+test('Magpie protection removes reversible values only on the opted-in provider copy', () => {
+  const unselected = {id:'other'}
+  const body = {input:[{role:'user',content:first}], instructions:'before ' + second}
+  const off = {...context.options, enabled:false, protectTools:false}
+  const options = {...off, protectMagpie:true}
+  for (const patch of [{options:off}, {options:{...off,protectMagpie:false}},
+    {provider:unselected}, {agent:'claude'}, {protocol:'chat'}, {options:{...options,providers:[]}}]) {
+    const copy = structuredClone(body)
+    assert.equal(onProvider(copy, {...context,options,...patch}),undefined)
+    assert.deepEqual(copy, body)
+  }
+  for (const id of ['pirten','p2']) {
+    const ctx = {...context,options,provider:{id}}
+    const copy = structuredClone(body)
+    assert.ok(onProvider(copy,ctx))
+    assert.ok(copy.input[0].content.trim())
+    assert.ok(!JSON.stringify(copy).includes(first) && !JSON.stringify(copy).includes(second))
+    assert.equal(onProvider(copy,ctx),undefined)
+    const plain = {input:'prefix ' + first + ' end'}
+    assert.ok(onProvider(plain,ctx))
+    assert.ok(plain.input.startsWith('prefix ') && plain.input.endsWith(' end') && !plain.input.includes(first))
+  }
+})
+
+test('the full Responses body includes tool schemas, nested user notifications and structured output', () => {
+  const ctx = {...context,options:{...context.options,protectMagpie:true}}
+  const preserved = '{{template}} {{NAME_0189abcd}} {{not_a_native_value}}'
+  const notice = JSON.stringify({agent_id:'child',status:{completed:'see ' + first}})
+  const args = '{"id":1234567890123456789,"price":1.20,"path":"' + second + '"}'
+  const body = {
+    instructions:'Read ' + first, metadata:{note:second},
+    tools:[{type:'function', name:'read', parameters:{type:'object',properties:{
+      path:{type:'string',description:'Read ' + second}, name:{description:first}}}}],
+    input:[
+      {role:'developer',content:[{type:'input_text',text:preserved + ' ' + second}]},
+      {role:'user',content:'<subagent_notification>\n' + notice + '\n</subagent_notification>'},
+      {type:'function_call',name:'read',call_id:'a',arguments:args},
+      {type:'function_call_output',call_id:'a',output:[{type:'input_text',text:first}]},
+      {type:'custom_tool_call',call_id:'b',input:'read ' + second},
+      {type:'custom_tool_call_output',call_id:'b',output:{items:[{text:first}]}},
+      {type:'reasoning',encrypted_content:own,summary:[{type:'summary_text',text:first}]},
+      {role:'assistant',content:[{type:'output_text',text:second}]}
+    ]
+  }
+  assert.ok(onProvider(body,ctx))
+  assert.ok(!JSON.stringify(body).includes(first) && !JSON.stringify(body).includes(second))
+  assert.ok(body.input[0].content[0].text.startsWith(preserved))
+  assert.equal(JSON.parse(body.input[1].content.split('\n')[1]).agent_id,'child')
+  assert.equal(typeof JSON.parse(body.input[2].arguments).path,'string')
+  assert.ok(body.input[2].arguments.includes('1234567890123456789,"price":1.20'))
+  assert.deepEqual(body.input.slice(2,6).map(i => i.call_id),['a','a','b','b'])
+  assert.equal(body.input[6].encrypted_content,own)
+  assert.equal(onProvider(body,ctx),undefined)
+})
+
+test('Magpie protection recognizes only the actual working directory, including serialized Windows paths', () => {
+  const ctx = {...context,options:{...context.options,protectMagpie:true}}
+  const root = '{{' + 'LOCAL_ROOT_abcd2345' + '}}'
+  for (const cwd of [root, 'D:\\work (1)\\' + first]) {
+    const item = {type:'function_call', arguments:JSON.stringify({cwd, file:cwd+'\\src\\app.js', other:cwd+'-old'})}
+    const body = {input:[{role:'user',content:[{type:'input_text',text:
+      '<environment_context>\n<cwd>' + cwd + '</cwd>\n</environment_context>'}]},item]}
+    assert.ok(onProvider(body,ctx))
+    const result = JSON.parse(item.arguments)
+    assert.equal(result.cwd,'.')
+    assert.equal(result.file,'.\\src\\app.js')
+    assert.notEqual(result.other,'.-old')
+    assert.ok(!JSON.stringify(body).includes(root) && !JSON.stringify(body).includes(first))
+  }
+})
+
+test('Magpie protection leaves media, signatures, call references and ordinary text untouched', () => {
+  const ctx = {...context,options:{...context.options,protectMagpie:true}}
+  const body = {input:[
+    {type:'message',role:'user',content:[{type:'input_image',image_url:'data:image/png;base64,AAA='}]},
+    {type:'reasoning',encrypted_content:first,signature:second},
+    {type:'function_call_output',call_id:first,output:'normal {{template}}'}
+  ]}
+  const copy = structuredClone(body)
+  assert.equal(onProvider(copy,ctx),undefined)
+  assert.deepEqual(copy,body)
+})
+
+test('Magpie IP aliases are removed at host boundaries only', () => {
+  const host = 'public-ip-' + 'abcdefgh'
+  const ordinary = ['my-' + host, host + '.example', 'service.' + host, host + '_test', 'abcdefgh'].join(' ')
+  const body = {input:[{role:'user',content:ordinary + '\n' + host + ':443 ' + host.toUpperCase() + '.'}]}
+  const original = structuredClone(body)
+  assert.equal(onProvider(body, context),undefined)
+  assert.deepEqual(body,original)
+  const ctx = {...context,options:{...context.options,protectMagpie:true}}
+  assert.ok(onProvider(body,ctx))
+  const [kept, masked] = body.input[0].content.split('\n')
+  assert.equal(kept,ordinary)
+  assert.ok(!masked.toLowerCase().includes(host) && masked.includes(':443'))
+  assert.equal(onProvider(body,ctx),undefined)
+})
+
 function checkPlaceholders(source, expected) {
   const item = {type:'function_call_output', output:source}
   const body = {input:[item]}

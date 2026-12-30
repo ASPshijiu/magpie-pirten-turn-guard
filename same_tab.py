@@ -268,6 +268,10 @@ def classic_footer(line):
                     r"\d+(?:\.\d+)?(?:%|/\d+)(?:\s|$)", line, re.I) is not None
 
 
+def native_status(line):
+    return re.fullmatch(r"GPT-[\w. -]+ · [\w. -]+ · .+", line.strip())
+
+
 def known_status_row(line):
     """When inferring the input position, account for every row below it."""
     text = line.strip()
@@ -275,7 +279,7 @@ def known_status_row(line):
     warning = r"⚠\ufe0f?\s*\d+ warnings?\s*·\s*f2 to view"
     return (not text or re.fullmatch(shortcut + r"(?:\s+" + warning + r")?", text)
             or re.fullmatch(warning, text)
-            or re.fullmatch(r"GPT-[\w. -]+ · [\w. -]+ · .+", text)
+            or native_status(text) or text == "← for agents"
             or re.fullmatch(r"(?:→\s*)?[\w.-]+(?:/[\w.-]+)+", text)
             or (re.match(r"(?:→\s*)?workbuddy(?:-ai)?(?:/\S+)?\s+", text, re.I)
                 and re.search(r"\bcredits\s+\d+(?:\.\d+)?(?:%|/\d+)", text, re.I)))
@@ -344,7 +348,12 @@ def composer_frame(x, rows, footer, visible, expected=None):
         if not idle and bottom[:divider].strip() != SIDEBAR_HINT:
             return unfocused
     else:
-        # With no sidebar, require Codex's own footer or its /new completion.
+        # The shortcut row can disappear while the native status stays.
+        # Only trust that status at the physical caret of the empty prompt,
+        # never to infer a parked cursor or to ignore an unrecognised row.
+        if (expected is None and pane[-1].strip() == "› Ask Codex to do anything"
+                and pane_x == pane[-1].index("›") + 2 and any(native_status(line) for line in status)):
+            return frame
         if not any(classic_footer(line) for line in status):
             if pane[-1].strip() != "› /new" or pane_x != pane[-1].index("›") + 6:
                 return unfocused
@@ -1049,13 +1058,31 @@ def default_route_matches(home, model):
             and profile.get("model_provider", config.get("model_provider")) == "magpie")
 
 
-def report_frame():
-    """Log the frame's shape after a failed check. Numbers only, never text."""
+def report_frame(pid, model, reason):
+    """Report only shape and a fixed reason. A PID permits waiting, never typing."""
     try:
-        x, above, below = screen()
+        frame = screen()
     except OSError:
         return
-    print("pirten-frame=%d,%d,%d" % (x, len(above), len(below)), file=sys.stderr, flush=True)
+    x, above, below = frame
+    _, rows, footer = conversation(frame)
+    shape = "pirten-frame=%d,%d,%d" % (x, len(above), len(below))
+    # This is a fresh read. Do not extend the wait for a changed view, draft,
+    # ambiguous owner, or a generic background result (e.g. a route change).
+    if (reason in (NOT_FOCUSED, BACKGROUND) and rows
+            and rows[-1].strip() == "› Ask Codex to do anything" and limit_visible(rows)
+            and not any(line.lstrip().startswith("›") for line in footer)
+            and composer_status(frame, model, check_error=True) == NOT_FOCUSED):
+        if history_navigation(rows, footer) is not None:
+            cause = "history"
+        elif not all(known_status_row(line) for line in footer):
+            cause = "footer"
+        elif x < 0:
+            cause = "hidden"
+        else:
+            cause = "caret"
+        shape += " %s %d" % (cause, pid)
+    print(shape, file=sys.stderr, flush=True)
 
 
 def main(saved, model, prompt, question=None, command=()):
@@ -1096,6 +1123,9 @@ def main(saved, model, prompt, question=None, command=()):
         pid = codex_owner(rollout)
         if not pid or codex_owner(locks / (sid + ".lock")) != pid:
             return UNAVAILABLE
+        pinned = os.environ.get("PIRTEN_GUARD_PID")
+        if pinned and str(pid) != pinned:
+            return CHANGED
         if not os.environ.get("PIRTEN_GUARD_PROVIDER"):
             marker = None
     kernel.FreeConsole()
@@ -1119,7 +1149,7 @@ def main(saved, model, prompt, question=None, command=()):
         except ConsoleError as exc:
             return io_failure(exc.stage, exc.code, before_input=True)
         if reason:
-            report_frame()
+            report_frame(pid, model, reason)
             return reason
         # Check the source and any draft first. Do not consume launch.unsent:
         # launchHandoff must revalidate the source and claim it for the tab.
