@@ -22,10 +22,14 @@ import same_tab
 IDLE = 30 * 60 * 1000
 MIN_QUESTIONS = 2
 MIN_REPLIES = 15
+# A review takes several replies of its own; near the 100-call limit it would only hit it.
+REVIEW_HEADROOM = 10
+RETRY = 10 * 60 * 1000
+PER_PASS = 3  # after a long sleep many threads fall due at once
 UUID = re.compile(r"[a-f0-9]{8}-[a-f0-9]{4}-7[a-f0-9]{3}-[a-f0-9]{4}-[a-f0-9]{12}")
 SHA = re.compile(r"(?:[a-f0-9]{40}|[a-f0-9]{64})")
 CONTEXT = re.compile(r"^(?:# AGENTS\.md instructions|Sent by Codex from task |"
-                     r"<(?:environment_context|turn_aborted|subagent_notification|codex_delegation|"
+                     r"<(?:environment_context|turn_aborted|subagent_notification|external_browser_tabs|codex_delegation|"
                      r"permissions instructions|collaboration_mode|system_reminder|send_user_message))")
 HIDDEN = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
@@ -48,7 +52,7 @@ class Target:
 
     @property
     def needs_review(self):
-        return self.replies < 100 and (
+        return self.replies <= 100 - REVIEW_HEADROOM and (
             self.replies < MIN_REPLIES or self.questions < MIN_QUESTIONS or not self.tools or not self.pair)
 
 
@@ -117,11 +121,15 @@ def summarize(events, thread, index, observation=None):
             src = p.get("source")
             # Some old child histories lack a client name. Their counts are
             # useful, but a partial identity must never authorize a review.
-            trusted &= p.get("originator") in ("codex-tui", "Codex Desktop")
+            # "pirten_guard" marks a continuation thread this plugin prepared.
+            origin = p.get("originator")
+            trusted &= origin in ("codex-tui", "Codex Desktop", "codex_work_desktop", "pirten_guard")
             if not trusted and observation is None:
                 return
-            cli = p.get("originator") == "codex-tui"
-            if src == ("cli" if cli else "vscode") and p.get("thread_source") in (None, "user"):
+            # A continuation opened in the terminal is delivered like any CLI thread;
+            # deliver() still requires that the console process owns it.
+            cli = origin in ("codex-tui", "pirten_guard")
+            if src == ("cli" if origin == "codex-tui" else "vscode") and p.get("thread_source") in (None, "user"):
                 parent = None
             elif isinstance(src, dict) and p.get("thread_source") in ("subagent", None):
                 trusted &= p.get("thread_source") == "subagent"
@@ -244,7 +252,7 @@ def candidates(home, since):
     db = home / "state_5.sqlite"
     with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True, timeout=2)) as conn:
         rows = conn.execute("""SELECT id, rollout_path FROM threads
-            WHERE archived=0 AND updated_at_ms>=? AND originator IN ('codex-tui','Codex Desktop')
+            WHERE archived=0 AND updated_at_ms>=? AND originator IN ('codex-tui','Codex Desktop','codex_work_desktop','pirten_guard')
             AND model_provider='magpie' AND (source IN ('cli','vscode') OR thread_source='subagent')
             ORDER BY updated_at_ms""", (since,)).fetchall()
     for tid, name in rows:
@@ -306,7 +314,7 @@ def child_usage(folder, cache, stamp):
                     # Missing responses stay unverified. Other archives and
                     # the live file remain useful for independent children.
                     continue
-        cache["past"] = usage_index(row for row in retired() if row.get("kind") == "collab_spawn")
+        cache["past"] = usage_index(row for row in retired() if row.get("kind") in (None, "", "collab_spawn"))
         cache["archives"] = archives
     file = folder / "usage.jsonl"
     current = usage_index(gateway_rows(file)) if current_stamp else {}
@@ -527,7 +535,10 @@ class AppServer:
     def read(self):
         try:
             for line in self.process.stdout:
-                msg = json.loads(line)
+                try:
+                    msg = json.loads(line)
+                except ValueError:
+                    continue  # a stray warning line does not end the session
                 if "id" in msg or msg.get("method") == "turn/completed":
                     self.messages.put(msg)
         except (OSError, ValueError):
@@ -565,14 +576,29 @@ class AppServer:
             finally:
                 self.close()
         threading.Thread(target=wait).start()
+        limit = threading.Timer(30 * 60, self.close)
+        limit.daemon = True
+        limit.start()
         self.owned = False
 
     def close(self):
-        self.process.stdin.close()
+        try:
+            self.process.stdin.close()
+        except OSError:
+            pass
         try:
             self.process.wait(5)
         except subprocess.TimeoutExpired:
             self.process.terminate()
+            self.process.wait(5)
+
+
+def surface(home, thread):
+    """The window recorded for a continuation this plugin prepared."""
+    try:
+        return json.loads((home / "pirten-handoff" / "successors" / (thread + ".json")).read_text(encoding="utf-8"))["surface"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
 
 
 def deliver(home, codex, file, target, prompt, claim, current):
@@ -580,7 +606,8 @@ def deliver(home, codex, file, target, prompt, claim, current):
     lock = locks / (target.thread + ".lock")
     pid = same_tab.codex_owner(lock)
     # The visible CLI can only be used for an exclusively owned main thread.
-    if pid and target.cli and not target.parent and same_tab.codex_owner(file) == pid:
+    if pid and target.cli and not target.parent and surface(home, target.thread) != "desktop" \
+            and same_tab.codex_owner(file) == pid:
         same_tab.kernel.FreeConsole()
         if not same_tab.kernel.AttachConsole(pid):
             return "busy"
@@ -611,7 +638,7 @@ def config(folder):
         opts = plugin.get("options") or {}
         providers = opts.get("providers", [opts["provider"]] if opts.get("provider") else [])
         since = opts.get("reviewSince")
-        if (plugin.get("disabled") or opts.get("idleReview") is not True or not isinstance(since, int)
+        if (plugin.get("off") or plugin.get("disabled") or opts.get("idleReview") is not True or not isinstance(since, int)
                 or since <= 0 or not isinstance(providers, list)
                 or not all(isinstance(x, str) and x for x in providers)):
             return
@@ -631,10 +658,11 @@ def scan(home, folder, settings, cache, now, send, active):
     ledger.mkdir(parents=True, exist_ok=True)
     children = cache["children"]
     updates = {}
+    sent = 0
     for tid, file in candidates(home, since):
         try:
             stamp = version(file)
-            if stamp == cache.get(tid) or now - stamp[1] // 1000000 < IDLE:
+            if stamp == cache.get(tid) or now - stamp[1] // 1000000 < IDLE or now < cache.get(("retry", tid), 0):
                 continue
             # A saved observation can never authorize a send. Verify the live
             # history with the latest successful provider, including reroutes.
@@ -680,7 +708,12 @@ def scan(home, folder, settings, cache, now, send, active):
                 updates[tid] = status
             if status in ("submitted", "already-sent", "unconfirmed"):
                 cache[tid] = stamp
+            elif status == "no-commit":
+                cache["retry", tid] = now + RETRY
             log(tid, status)
+            sent += status in ("submitted", "unconfirmed")
+            if sent >= PER_PASS:
+                break
         except (OSError, ImportError, EOFError, ValueError, KeyError, TypeError, AttributeError, queue.Empty,
                 sqlite3.Error, subprocess.SubprocessError) as exc:
             log(tid, type(exc).__name__)
@@ -707,6 +740,7 @@ def main():
         try:
             settings = config(folder)
             if not settings or line.strip() != str(settings[0]):
+                print("stopped", flush=True)
                 return
             now = int(time.time() * 1000)
             if codex:

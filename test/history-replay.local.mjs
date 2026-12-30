@@ -6,7 +6,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { candidate, findRollout, readHandoff } from '../handoff.mjs'
 import { onProvider } from '../privacy.middleware.mjs'
-import { helperResult, launchHandoff, launchPending, terminalArgs, transfer } from '../launch.mjs'
+import { helperResult, launchHandoff, launchPending, transfer } from '../launch.mjs'
 import { followUsage, handoffDelay } from '../pirten.hooks.mjs'
 
 const codexHome = process.env.CODEX_HOME || path.join(os.homedir(), '.codex')
@@ -118,8 +118,8 @@ async function replay(row, expected, checkDuplicate, checkLaunch) {
       assert.equal(Object.hasOwn(stored, 'sourceLog'), false)
       return 'launched'
     }
-    assert.equal(await transfer(root, request, launch), expected ? 'launched' : 'skipped', label)
-    if (checkDuplicate) assert.equal(await transfer(root, request, launch), 'duplicate', label)
+    assert.equal(await transfer(root, {...request, queue: false}, launch), expected ? 'launched' : 'skipped', label)
+    if (checkDuplicate) assert.equal(await transfer(root, {...request, queue: false}, launch), 'duplicate', label)
     assert.equal(launches, expected ? 1 : 0, label)
     return true
   } finally {
@@ -180,7 +180,6 @@ finally:
     await writeFile(path.join(root, 'thread-writer-locks', request.id + '.lock'), '')
     let clock = 0
     const checks = []
-    const forbidden = () => assert.fail('opened another terminal')
     const consoleReplay = (turn, brief, saved, options) => launchHandoff(turn, brief, saved, options, () => {
       const [code, ms, keys, diagnostic] = JSON.parse(execFileSync('py',
         ['-3', '-I', '-B', '-c', script, import.meta.dirname, saved, turn.model, String(clock), row.err, String(recoverAt), String(options.focusPid || '')],
@@ -190,9 +189,11 @@ finally:
       assert.ok(clock < recoverAt + 35000)
       if (code === 25) assert.match(diagnostic, /^pirten-frame=-1,36,3 footer 42/)
       return helperResult(code, diagnostic)
-    }, forbidden)
-    const launch = (...args) => launchPending(...args, consoleReplay, ms => { clock += ms }, () => clock, forbidden)
-    const results = await Promise.all([transfer(root, request, launch), transfer(root, request, launch)])
+    })
+    const launch = (...args) => launchPending(...args, consoleReplay, ms => { clock += ms }, () => clock)
+    // Replays the /new path; the queued handoff needs a Codex app server.
+    const typed = {...request, queue: false}
+    const results = await Promise.all([transfer(root, typed, launch), transfer(root, typed, launch)])
     assert.deepEqual(results.sort(), ['duplicate', 'same-tab'])
     assert.ok(clock >= recoverAt)
     assert.deepEqual(checks.at(-1), [0, 4])
@@ -205,67 +206,6 @@ finally:
 test('Dec 30 10:47 limit waits in the original tab for verified focus', t => replayFocus(t, '01a2c4b2-', '10:47', 2000))
 test('Dec 30 17:08 limit waits in the original tab for verified focus', t => replayFocus(t, '01a2c607-', '17:08', 499000))
 
-
-test('Dec 30 navigation replay: one isolated handoff through both helpers, with no keys or real tab', async t => {
-  const row = failures.find(r => r.session.startsWith('01a2c4a4-') && /250\s*K\s*上限/i.test(r.err))
-  assert.ok(row, 'missing the 68.7s handoff sample')
-  // Only the numeric result crosses the process boundary. TerminalReplay
-  // replaces the kernel, console, keyboard, writer checks and clock.
-  const script = `
-import json, sys
-sys.path.insert(0, sys.argv[1])
-from test_same_tab import TerminalReplay
-case = TerminalReplay()
-case.setUp()
-try:
-    case.frame = case.browsing()
-    result = case.prepare()
-    print(json.dumps(dict(code=result, ms=round(case.time * 1000), keys=len(case.sent))))
-finally:
-    case.doCleanups()
-`
-  const frame = JSON.parse(execFileSync('py', ['-3', '-I', '-B', '-c', script, import.meta.dirname],
-    {windowsHide: true, encoding: 'utf8', timeout: 30000}))
-  assert.equal(frame.code, 28)
-  assert.equal(frame.keys, 0)
-  assert.ok(frame.ms <= 1600)
-  await replay(row, true, false, async (root, request, result) => {
-    const log = path.join(root, 'usage.jsonl')
-    const writer = path.join(root, 'thread-writer-locks', request.id + '.lock')
-    await mkdir(path.dirname(writer))
-    await writeFile(writer, '')
-    await writeFile(log, '')
-    const events = []
-    const readNew = followUsage(log, event => events.push(event))
-    await writeFile(log, serialize([row, row]))
-    let clock = request.ended + 820
-    await readNew(clock, new Set([row.provider]))
-    assert.deepEqual(events, [request, request])
-    clock += handoffDelay(request.ended, 3, clock)
-    const opened = []
-    const fakeTab = (turn, brief, saved, ask) => {
-      assert.equal(brief.source, row.session)
-      assert.equal(brief.cwd, root)
-      const args = terminalArgs(turn, brief, saved, ['codex.exe'], ask)
-      assert.equal(args[args.indexOf('-m') + 1], request.model)
-      assert.equal(args[args.indexOf('-C') + 1], root)
-      assert.ok(args.at(-1).includes(row.session))
-      opened.push(clock)
-    }
-    const consoleReplay = (turn, brief, saved, options) => launchHandoff(turn, brief, saved, options, () => {
-      clock += frame.ms
-      return frame.code
-    }, fakeTab)
-    const launch = (turn, brief, saved, options) => launchPending(turn, brief, saved, options,
-      consoleReplay, ms => { clock += ms }, () => clock, fakeTab)
-    const results = await Promise.all(events.map(event => transfer(root, {...event, tabMode:'auto'}, launch)))
-    assert.deepEqual(results.sort(), ['background-tab', 'duplicate'])
-    assert.equal(opened.length, 1)
-    const elapsed = opened[0] - Date.parse(result.brief.stoppedAt)
-    assert.ok(elapsed >= 2800 && elapsed <= 5000, 'virtual delay including saved 3s wait: ' + elapsed)
-    t.diagnostic('navigation virtual delay=' + elapsed + 'ms, tabs=' + opened.length + ', keys=' + frame.keys)
-  })
-})
 
 for (const [title, pattern, expected] of [
   ['100-call', /100\s*(?:次|轮)上限/, true],
@@ -312,7 +252,7 @@ test('replays sensitive-content stops without a handoff and checks repeated comm
     for (const input of [command.input, command.input.replace(sample, marker)]) {
       const item = {type:command.type, input, call_id:command.call_id}
       const body = {input:[item]}
-      const ctx = {agent:'codex',protocol:'responses',provider:{id:row.provider},
+      const ctx = {agent:'codex',protocol:'responses',provider:{id:row.provider},session:row.session,
         options:{providers:[row.provider],protectTools:true}}
       assert.ok(onProvider(body,ctx), '工具调用未经过脱敏')
       assert.ok(!item.input.includes(sample) && !item.input.includes(scheme), '命令中仍有重复样例或认证方案')
@@ -344,7 +284,7 @@ test('replays real tool outputs and removes only copied supplier references', as
         {type: 'custom_tool_call_output', call_id: item.call_id, output: structuredClone(item.output)}
       ]}
       const result = onProvider(body, {
-        agent: 'codex', protocol: 'responses', provider: {id: 'p2'},
+        agent: 'codex', protocol: 'responses', provider: {id: 'p2'}, session: row.session,
         options: {enabled: true, providers: ['p2'], protectTools: true}
       })
       assert.equal(referenceCount(JSON.stringify(result?.input?.[1]?.output ?? body.input[1].output)), 0,
@@ -381,7 +321,7 @@ test('replays inline header redaction on the original tool outputs', async () =>
       const text = () => Array.isArray(item.output) ? item.output.map(p => p.text).join('\n') : item.output
       if (!header.test(text())) continue
       hits++
-      const context = {agent:'codex', protocol:'responses', provider:{id:row.provider},
+      const context = {agent:'codex', protocol:'responses', provider:{id:row.provider}, session:row.session,
         options:{providers:[row.provider], protectTools:true}}
       // The local rollout precedes Magpie's native masking. Exercise both stages of the same sample.
       const marker = '{{' + 'SAMPLE_abcd2345' + '}}'
@@ -434,7 +374,7 @@ test('replays the whole request behind each content rejection and leaves no head
     const dirty = items => items.filter(item => visibleText(item).some(text => header.test(text)))
     for (const item of dirty(input)) carried.add(kind(item))
     const calls = input.filter(item => item.type === 'function_call' && parses(item.arguments))
-    onProvider({input}, {agent:'codex', protocol:'responses', provider:{id:row.provider},
+    onProvider({input}, {agent:'codex', protocol:'responses', provider:{id:row.provider}, session:row.session,
       options:{providers:[row.provider], protectTools:true}})
     for (const item of calls) assert.ok(parses(item.arguments), '调用参数不再是合法 JSON')
     for (const item of dirty(input)) leaks.push(row.session.slice(-8) + ' ' + row.t.slice(5, 16) + ' ' + kind(item))

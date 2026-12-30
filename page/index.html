@@ -39,12 +39,16 @@
           <input id="askBranch" type="checkbox" role="switch">
         </label>
         <label>
-          <span>新会话打开位置</span>
-          <select id="tabMode">
-            <option value="same">仅原标签页</option>
-            <option value="auto">优先当前，后台另开标签页</option>
-            <option value="new">新标签页</option>
-          </select>
+          <span>排队交接，终端里只敲一条 /resume</span>
+          <input id="queueHandoff" type="checkbox" role="switch" checked>
+        </label>
+        <label>
+          <span>接续会话被供应商拒绝后，停止自动接续</span>
+          <input id="stopOnRejection" type="checkbox" role="switch" checked>
+        </label>
+        <label>
+          <span>停止后，恢复自动接续</span>
+          <button id="resumeStopped" type="button">恢复</button>
         </label>
         <label>
           <span>报错后等待</span>
@@ -57,12 +61,17 @@
           </select>
         </label>
         <details>
+          <summary>停止保护什么时候触发？</summary>
+          <p>接续会话在你发出自己的消息之前就被所选供应商拒绝，例如脱敏占位符、历史引用无效，或成功回复不到 3 次就撞上限。触发后所有自动接续暂停，点「恢复」继续。插件自己没能送达不算。</p>
+        </details>
+        <details>
           <summary>什么时候会自动接续？</summary>
           <p>所选供应商返回 HTTP 400，且同一条 Codex 会话因百次调用上限或接近 250K 上下文上限被要求新开会话时，插件会自动接续。普通限流和网络错误会跳过。</p>
         </details>
         <details>
           <summary>新会话会接到哪些内容？</summary>
-          <p>默认在原标签页用 <code>/new</code> 接续。确认输入框为空但暂时失焦时，插件会等焦点恢复。有草稿时最多等 5 分钟。原会话有新消息或已关闭时停止。</p>
+          <p>插件先建好新会话，把交接提示放进它的消息队列，再在原标签页敲 <code>/resume</code> 切过去，切过去后才开始执行。关闭排队交接，或开启分支提问时，改用 <code>/new</code> 加粘贴。Codex 桌面端会直接打开新会话。</p>
+          <p>确认输入框为空但暂时失焦时，插件会等焦点恢复。有草稿时最多等 5 分钟。原会话有新消息或已关闭时停止。插件不会在看不见的后台替你运行任务。</p>
           <p>Codex 自动加载项目指令和环境信息。插件在本机读取 Git 分支，默认只发一条交接提示。开启额外提问后，先发「查询当前git分支」，等回答结束再发交接提示。</p>
           <p>交接文件暂存在 Codex 数据目录下的 <code>pirten-handoff</code> 文件夹。新会话完整读取并继续工作后，插件会自动删除这份文件。</p>
         </details>
@@ -83,12 +92,16 @@
       </section>
       <section id="privacy-panel" class="settings-panel" role="tabpanel" aria-labelledby="privacy-tab" hidden>
         <label>
-          <span>加强工具调用脱敏</span>
+          <span>加强工具结果脱敏</span>
           <input id="protect-tools" type="checkbox" role="switch" checked>
         </label>
         <label>
-          <span>加强模型回复脱敏</span>
-          <input id="protect-replies" type="checkbox" role="switch" checked>
+          <span>改写历史里的工具调用参数</span>
+          <input id="rewrite-tool-calls" type="checkbox" role="switch">
+        </label>
+        <label>
+          <span>改写历史里的模型回复</span>
+          <input id="rewrite-replies" type="checkbox" role="switch">
         </label>
         <label>
           <span>加强子代理消息脱敏</span>
@@ -99,13 +112,15 @@
           <input id="protect-magpie" type="checkbox" role="switch">
         </label>
         <details class="privacy-help">
-          <summary>这四项脱敏分别处理什么？</summary>
-          <p>这四项只处理发给所选供应商的内容，本地文件和聊天记录保持原样。</p>
+          <summary>这五项分别处理什么？</summary>
+          <p>这五项只处理发给所选供应商的内容，本地文件和聊天记录保持原样。模型生成的内容默认原样回传，避免供应商的历史校验认为它被改过。会话进行中切换开关也会改变已发出的历史，建议在新会话里改。</p>
           <dl>
-            <dt>加强工具调用脱敏</dt>
-            <dd>检查工具的调用参数和返回结果，隐藏识别出的密码、密钥等信息。命令中含有认证头时，可能会隐藏整段命令，不影响本机执行。</dd>
-            <dt>加强模型回复脱敏</dt>
-            <dd>再次发送对话历史时，插件会隐藏模型先前回复中识别出的敏感信息，例如配置片段里的数据库密码。</dd>
+            <dt>加强工具结果脱敏</dt>
+            <dd>工具返回结果第一次发出前就隐藏识别出的密码、密钥等信息，之后每次重发保持一致。</dd>
+            <dt>改写历史里的工具调用参数</dt>
+            <dd>默认关闭。开启后检查模型此前生成的调用参数，命令中含有认证头时可能隐藏整段命令，不影响本机执行。</dd>
+            <dt>改写历史里的模型回复</dt>
+            <dd>默认关闭。开启后再次发送历史时隐藏模型先前回复中识别出的敏感信息，例如配置片段里的数据库密码。</dd>
             <dt>加强子代理消息脱敏</dt>
             <dd>检查分派给子代理的任务和它回传的结果，隐藏其中的敏感信息，保留子代理编号。你在主会话中发送的普通消息不受这一项影响。</dd>
             <dt>加强 Magpie 脱敏</dt>

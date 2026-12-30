@@ -6,6 +6,7 @@ import { setTimeout as sleep } from 'node:timers/promises'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { branchPrompt, findRollout, isModelRoute, promptFor, readHandoff } from './handoff.mjs'
+import { findDesktopCodex, handoffStarted, openDesktopThread, successorFor } from './successor.mjs'
 
 const helper = fileURLToPath(new URL('./same_tab.py', import.meta.url))
 const python = path.join(process.env.SystemRoot || 'C:\\Windows', 'py.exe')
@@ -23,8 +24,8 @@ async function currentBranch(cwd) {
   }
 }
 
-// Exists from the lock's creation until the first key or the new tab. Whoever
-// sends must remove it first.
+// Exists from the lock's creation until the first key or the desktop link.
+// Whoever sends must remove it first.
 const unsentMarker = saved => path.join(path.dirname(saved), 'launch.unsent')
 
 // A restarted host leaves its lock behind. It may be taken over only while the
@@ -47,26 +48,6 @@ function helperArgs(turn, brief, file, askBranch) {
   return args
 }
 
-export function terminalArgs(turn, brief, file, codex, askBranch = false) {
-  const { cwd, source } = brief
-  const sandbox = turn.sandbox_policy?.type
-  const args = ['-w', '0', 'new-tab', '--title', 'Pirten百轮守护', '-d', cwd,
-    ...(askBranch === true ? [python, ...helperArgs(turn, brief, file, true)] : []),
-    ...codex, '-C', cwd,
-    '-m', turn.model, '-c', 'model_provider=magpie']
-  if (!isModelRoute(turn.model) || !path.isAbsolute(cwd) ||
-      !['read-only', 'workspace-write', 'danger-full-access'].includes(sandbox) ||
-      !['never', 'on-request'].includes(turn.approval_policy)) throw new Error('unsupported-profile')
-  // Keep CLI defaults for unrestricted sessions. Never elevate a more restricted session.
-  if (sandbox !== 'danger-full-access') args.push('-s', sandbox)
-  if (turn.approval_policy === 'on-request') args.push('-a', 'on-request')
-  if (/^[a-z-]+$/.test(turn.effort || '')) args.push('-c', 'model_reasoning_effort=' + turn.effort)
-  if (askBranch !== true) args.push(promptFor(source, file))
-  // Windows Terminal treats semicolons as command separators even inside arguments.
-  if (args.some(arg => /[;\r\n\0]/.test(arg))) throw new Error('unsupported-path')
-  return args
-}
-
 export function findCodex(search = process.env.PATH || '') {
   const dirs = search.split(path.delimiter).map(dir => dir.replaceAll('"', '')).filter(dir => path.isAbsolute(dir))
   const native = dirs.map(dir => path.join(dir, 'codex.exe')).find(existsSync)
@@ -77,26 +58,14 @@ export function findCodex(search = process.env.PATH || '') {
   if (node && script) return [node, script]
 }
 
-export function openTerminal(turn, brief, file, askBranch = false) {
-  const wt = path.join(process.env.LOCALAPPDATA, 'Microsoft', 'WindowsApps', 'wt.exe')
-  const codex = findCodex()
-  if (!codex || !existsSync(wt)) throw new Error('cli-missing')
-  // Fall back to a direct handoff if the optional queue helper is unavailable.
-  const args = terminalArgs(turn, brief, file, codex, askBranch === true && existsSync(python))
-  return new Promise((resolve, reject) => {
-    const child = spawn(wt, args, { stdio: 'ignore', windowsHide: true, shell: false })
-    child.once('error', reject)
-    child.once('exit', code => code === 0 ? resolve() : reject(new Error('terminal-exit')))
-  })
-}
-
-function switchTab(turn, brief, saved, askBranch, provider, resume = '', focusPid) {
+function switchTab(turn, brief, saved, askBranch, provider, resume = '', focusPid, successor) {
   if (!existsSync(python)) return Promise.resolve(26)
   const args = helperArgs(turn, brief, saved, askBranch)
   return new Promise((resolve, reject) => {
     const child = spawn(python, args, { stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true, shell: false,
       env: { ...process.env, PIRTEN_GUARD_PROVIDER: provider || '', PIRTEN_GUARD_RESUME: resume,
-        PIRTEN_GUARD_PID: String(focusPid || ''), PIRTEN_GUARD_UNSENT: unsentMarker(saved) } })
+        PIRTEN_GUARD_PID: String(focusPid || ''), PIRTEN_GUARD_UNSENT: unsentMarker(saved),
+        PIRTEN_GUARD_SUCCESSOR: successor || '' } })
     let diagnostic = ''
     child.stderr.on('data', chunk => {
       if (diagnostic.length < 64) diagnostic += chunk.subarray(0, 64).toString('ascii')
@@ -132,6 +101,7 @@ export function helperResult(code, diagnostic) {
 
 // Only fixed labels leave the helper. Never log terminal rows or drafts.
 const switchFailures = new Map([
+  [9, 'resume-unconfirmed'],
   [10, 'terminal-unavailable'],
   [13, 'new-command-not-recognized'],
   [14, 'new-command-changed'],
@@ -152,53 +122,36 @@ const switchFailures = new Map([
   [29, 'terminal-attach-retry']
 ])
 
-export async function launchHandoff(turn, brief, file, options = {}, same = switchTab, separate = openTerminal) {
+export async function launchHandoff(turn, brief, file, options = {}, same = switchTab) {
   const askBranch = options.askBranch === true
-  async function startTab(status) {
-    if (options.claimTab && !options.claimTab()) return 'duplicate'
-    await separate(turn, brief, file, askBranch)
-    return status
+  const result = await same(turn, brief, file, askBranch, options.provider, '', options.focusPid, options.successor)
+  const code = result?.code ?? result
+  if ((code === 25 || code === 28) && result?.pid) {
+    if (options.focusPid && options.focusPid !== result.pid) return 'session-changed'
+    options.focusPid = result.pid
+    return 'waiting-for-focus'
   }
-  if (options.tabMode !== 'new') {
-    const result = await same(turn, brief, file, askBranch, options.provider, '', options.focusPid)
-    const code = result?.code ?? result
-    if ((code === 25 || code === 28) && result?.pid && options.tabMode !== 'auto') {
-      if (options.focusPid && options.focusPid !== result.pid) return 'session-changed'
-      options.focusPid = result.pid
-      return 'waiting-for-focus'
-    }
-    if (code === 0) return 'same-tab'
-    // Only the helper can prove a live background source, before sending
-    // any keys. Never launch on a single failed check or a partial switch.
-    // launchPending decides what happens after the retries run out.
-    if (code === 28 && options.tabMode === 'auto') {
-      if (!options.backgroundCurrent || !await options.backgroundCurrent()) return 'session-changed'
-      return startTab('background-tab')
-    }
-    if (code === 11) return 'busy'
-    if (switchFailures.has(code)) return switchFailures.get(code)
-    if (typeof code === 'string' && code.startsWith('terminal-io-')) return code
-    if (code === 12) throw new Error('same-tab-incomplete')
-    return Number.isInteger(code) ? 'helper-exit-' + code : 'helper-stopped'
-  }
-  return startTab('new-tab')
+  // With a prepared thread the helper only types /resume into the same window.
+  if (code === 0) return options.successor ? 'resumed' : 'same-tab'
+  if (code === 11) return 'busy'
+  if (switchFailures.has(code)) return switchFailures.get(code)
+  if (typeof code === 'string' && code.startsWith('terminal-io-')) return code
+  if (code === 12) throw new Error('same-tab-incomplete')
+  return Number.isInteger(code) ? 'helper-exit-' + code : 'helper-stopped'
 }
 
 // Retry only failures that occurred BEFORE the first key. Keep the same
-// exclusive launch.lock across retries. No second attempt after /new or wt.
+// exclusive launch.lock across retries. No second attempt after a key.
 const retryable = new Set(['layout-unrecognized', 'composer-not-empty',
   'composer-not-focused', 'limit-not-visible', 'model-mismatch', 'terminal-attach-retry',
   'same-tab-not-ready', 'waiting-for-focus'])
 const transientView = new Set(['layout-unrecognized', 'composer-not-focused', 'terminal-attach-retry'])
 
 export async function launchPending(turn, brief, saved, options, launch = launchHandoff,
-    pause = sleep, now = Date.now, separate = openTerminal) {
-  // Only auto mode has a short deadline and can fall back to another tab.
-  // Otherwise keep the same launch lock while the original composer recovers.
-  const allowFallback = options.tabMode === 'auto'
-  const start = now()
-  const pendingUntil = start + 5 * 60_000
-  let deadline = allowFallback ? start + 1500 : pendingUntil
+    pause = sleep, now = Date.now) {
+  // Keep the same launch lock while the original composer recovers.
+  const pendingUntil = now() + 5 * 60_000
+  let deadline = pendingUntil
   let delay = 150
   let sawDraft = false
   let watching = Boolean(options.focusPid)
@@ -220,7 +173,7 @@ export async function launchPending(turn, brief, saved, options, launch = launch
     // A confirmed empty composer at the limit is a live wait, not a
     // generic failure. Keep checking only this writer, even after five
     // minutes. A draft permanently removes this exception for this turn.
-    const waiting = status === 'waiting-for-focus' && options.focusPid && !allowFallback && !sawDraft
+    const waiting = status === 'waiting-for-focus' && options.focusPid && !sawDraft
     if (waiting) {
       if (!watching) await options.saveFocus?.(options.focusPid)
       watching = true
@@ -243,24 +196,35 @@ export async function launchPending(turn, brief, saved, options, launch = launch
     if (!waiting && now() > latestStart) break
     delay = Math.min(delay * 2, 15000)
   }
-  // Every attempt stopped before the first key. Continue without reading the
-  // screen, as long as the source is still open and stopped at the same limit.
-  if (!allowFallback || sawDraft || !options.backgroundCurrent || !await options.backgroundCurrent()) return status
-  if (options.claimTab && !options.claimTab()) return 'duplicate'
-  await separate(turn, brief, saved, options.askBranch === true)
-  return 'background-tab'
+  return status
 }
 
-export async function transfer(home, request, launch = launchPending) {
+// The desktop app has no console. Opening the prepared thread makes it run the
+// queued handoff there, so nothing runs before the user's window shows it.
+export async function launchDesktop(home, brief, thread, options, open = openDesktopThread, pause = sleep) {
+  if (!await options.current()) return 'session-changed'
+  if (!options.claim()) return 'duplicate'
+  for (let attempt = 0; attempt < 3; attempt++) {
+    await open(thread)
+    for (let poll = 0; poll < 20; poll++) {
+      await pause(1000)
+      if (await handoffStarted(home, thread, brief.source)) return 'desktop'
+    }
+    if (options.active && !options.active()) break
+  }
+  return 'desktop-not-opened'
+}
+
+export async function transfer(home, request, launch = launchPending, prepare = successorFor,
+    desktop = launchDesktop) {
   const file = await findRollout(home, request.id)
   if (!file) return 'missing'
   const result = await readHandoff(home, file, request)
   if (!result) return 'skipped'
-  const { turn, brief } = result
+  const { turn, brief, surface } = result
   let { version } = result
   const recovery = request.focus
-  if (recovery && (recovery.turn !== turn.turn_id || recovery.stoppedAt !== brief.stoppedAt ||
-      request.tabMode !== 'same')) return 'session-changed'
+  if (recovery && (recovery.turn !== turn.turn_id || recovery.stoppedAt !== brief.stoppedAt)) return 'session-changed'
   if (!(await stat(brief.cwd)).isDirectory()) return 'missing-directory'
   const folder = path.join(home, 'pirten-handoff', brief.source)
   await mkdir(folder, { recursive: true, mode: 0o700 })
@@ -279,6 +243,8 @@ export async function transfer(home, request, launch = launchPending) {
     // for a reader that took over while this attempt was waiting.
     if (await readFile(lock, 'utf8') !== owner) return
     if (existsSync(focusFile)) await clearFocus()
+    // Once a key or link was sent the lock stays: one handoff per old session.
+    if (!existsSync(unsentMarker(saved))) return
     await rm(unsentMarker(saved), { force: true })
     await unlink(lock)
   }
@@ -325,7 +291,7 @@ export async function transfer(home, request, launch = launchPending) {
       return info.size === version.size && info.mtimeMs === version.mtimeMs &&
         (!request.active || request.active())
     }
-    function claimTab() {
+    function claim() {
       // Compete with claim_typing() in the helper using a single atomic unlink.
       // A surviving helper may have claimed it during the last source check.
       try {
@@ -336,21 +302,37 @@ export async function transfer(home, request, launch = launchPending) {
         throw error
       }
     }
-    async function backgroundCurrent() {
-      const writer = path.join(home, 'thread-writer-locks', request.id + '.lock')
-      if (!existsSync(writer) || !await current()) return false
-      // Revalidate the last turn and its exact error after the console wait.
-      // A visible pane, or a 400 on its own, is never sufficient evidence.
-      const latest = await readHandoff(home, file, request)
-      if (!latest || latest.brief.stoppedAt !== brief.stoppedAt || latest.turn.turn_id !== turn.turn_id) return false
-      return await readFile(lock, 'utf8') === owner && await current() && existsSync(writer) && existsSync(saved)
-    }
     if (!await current()) {
       await release()
       return 'continued'
     }
-    const status = await launch(turn, brief, saved, { provider: request.provider, tabMode: request.tabMode, askBranch: request.askBranch === true,
-      current, refresh, backgroundCurrent, claimTab, claimed: () => !existsSync(unsentMarker(saved)),
+    // Prepare the new thread before anything is sent. The handoff waits in its
+    // queue, so only /resume has to be typed. The branch question needs /new.
+    let successor
+    if (surface === 'desktop' || (request.askBranch !== true && request.queue !== false)) {
+      try {
+        const codex = surface === 'desktop' ? findCodex() || await findDesktopCodex() : findCodex()
+        successor = await prepare(home, {turn, brief, surface, prompt: promptFor(brief.source, saved)}, codex)
+      } catch (error) {
+        console.warn('[pirten-handoff]', brief.source.slice(0, 8),
+          /^[a-z-]+$/.test(error.message) ? error.message : 'app-server-failed')
+        if (surface === 'desktop') {
+          await release()
+          return 'app-server-failed'
+        }
+      }
+    }
+    if (successor?.started) {
+      await release()
+      return 'already-continued'
+    }
+    if (surface === 'desktop') {
+      const opened = await desktop(home, brief, successor.thread, {current, claim, active: request.active})
+      if (opened === 'session-changed') await release()
+      return opened
+    }
+    const status = await launch(turn, brief, saved, { provider: request.provider, askBranch: request.askBranch === true,
+      successor: successor?.thread, current, refresh, claimed: () => !existsSync(unsentMarker(saved)),
       focusPid: recovery?.pid, saveFocus, clearFocus })
     if (existsSync(focusFile)) await clearFocus()
     const helperFailure = typeof status === 'string' && /^(?:terminal-io-|helper-)/.test(status)

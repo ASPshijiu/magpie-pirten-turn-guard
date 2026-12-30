@@ -7,8 +7,9 @@ import { promptFor } from '../handoff.mjs'
 const reference = 'pirten_ref:' + 'v1:' + 'a-B_7'.repeat(10)
 const own = 'pirten_ref:' + 'v1:' + 'q'.repeat(50)
 const line = JSON.stringify({type: 'reasoning', encrypted_content: reference})
+// A thread from before model output stopped being rewritten by default.
 const context = {
-  agent: 'codex', protocol: 'responses', provider: {id: 'p2'},
+  agent: 'codex', protocol: 'responses', provider: {id: 'p2'}, session: '01a00000-0000-7000-8000-000000000001',
   options: {enabled: true, providers: ['p2', 'pirten'], protectTools: true}
 }
 
@@ -362,3 +363,91 @@ test('Text parts preserve the exact identifiers needed for a local reply round t
   assert.equal(reply.replace(/\{\{[^{}]+\}\}/g, key => lookup.get(key)), 'local-two\nlocal-one\ncookie=local-two')
   assert.equal(onProvider(body, context), undefined)
 })
+
+test('New sessions return model output as received and clean local tool output every time', () => {
+  // protectReplies was stored by older settings pages and does not apply here.
+  const current = {...context, session: '01b00000-0000-7000-8000-000000000001', options: {...context.options, protectReplies: true}}
+  const secret = 'api_key=' + ['offline', 'value'].join('-')
+  const body = () => ({input: [
+    {type: 'function_call', arguments: JSON.stringify({cmd: secret})},
+    {type: 'custom_tool_call', input: secret},
+    {role: 'assistant', content: [{type: 'output_text', text: secret}]},
+    {type: 'function_call_output', output: secret}
+  ]})
+  const first = body()
+  assert.ok(onProvider(first, current))
+  assert.deepEqual(first.input.slice(0, 3), body().input.slice(0, 3))
+  assert.equal(first.input[3].output.includes('offline-value'), false)
+  const again = body()
+  onProvider(again, current)
+  assert.deepEqual(again, first)
+  // prompt_cache_key carries the thread id when the session id is absent.
+  const keyed = {...body(), prompt_cache_key: '01b00000-0000-7000-8000-000000000001'}
+  onProvider(keyed, {...current, session: undefined})
+  assert.deepEqual(keyed.input, first.input)
+  const asked = body()
+  assert.ok(onProvider(asked, {...current, options: {...context.options, rewriteToolCalls: true, rewriteReplies: true}}))
+  assert.equal(JSON.stringify(asked).includes('offline-value'), false)
+})
+
+test('Requests from the plugin app-server client are cleaned like Codex requests', () => {
+  const body = {input: [{type: 'function_call_output', output: 'api_key=' + ['offline', 'value'].join('-')}]}
+  assert.ok(onProvider(body, {...context, agent: 'pirten_guard'}))
+  assert.equal(body.input[0].output.includes('offline-value'), false)
+})
+
+test('New sessions mask structured results, continuations and every notification block', () => {
+  const current = {...context, session: '01b00000-0000-7000-8000-000000000001'}
+  const secret = ['offline', 'value'].join('-')
+  const run = (items, ctx = current) => {
+    const body = {input: structuredClone(items)}
+    onProvider(body, ctx)
+    const again = structuredClone(body)
+    assert.equal(onProvider(again, ctx), undefined, 'masking is stable')
+    return body.input
+  }
+  const output = text => ({type: 'function_call_output', output: text})
+  const field = name => '{"' + name + '":"' + secret + '"}'
+  const header = 'Author' + 'ization'
+  const cases = [
+    field('api_key'), field('token'), '[' + field('secret') + ']', 'result ' + field('api_key') + '\n' + field('database_url'),
+    '{"api_key": 123456, "name": "kept"}', '"api_key": "' + secret + '"},', '"token": "' + secret + '"]',
+    header + ': "Bear' + 'er " +\n    + "' + secret + '"', '[\n  "data": [\n  {\n    "token": "' + secret + '"\n  }\n'
+  ]
+  for (const text of cases) {
+    const [item] = run([output(text)])
+    assert.equal(item.output.includes(secret) || item.output.includes('123456'), false, text)
+  }
+  assert.equal(run([output('"api_key": "' + secret + '"},')])[0].output.endsWith('},'), true)
+  assert.deepEqual(JSON.parse(run([output('{"api_key": 123456, "name": "kept"}')])[0].output).name, 'kept')
+  const prose = '## ' + header + ':\n\n正文保持原样'
+  assert.ok(run([output(prose)])[0].output.endsWith('\n\n正文保持原样'))
+  const notice = value => '<subagent_notification>' + JSON.stringify({status: {completed: field(value)}}) + '</subagent_notification>'
+  const [note] = run([{type: 'message', role: 'user', content: [{type: 'input_text', text: 'a ' + notice('api_key') + notice('token') + ' b'}]}])
+  assert.equal(note.content[0].text.includes(secret), false)
+  assert.ok(note.content[0].text.startsWith('a <subagent_notification>') && note.content[0].text.endsWith('</subagent_notification> b'))
+})
+
+test('New sessions mask values nested under credential keys and stay fast on deep structures', () => {
+  const current = {...context, session: '01b00000-0000-7000-8000-000000000001'}
+  const secret = ['offline', 'value'].join('-')
+  const output = text => {
+    const body = {input: [{type: 'function_call_output', output: text}]}
+    onProvider(body, current)
+    return body.input[0].output
+  }
+  for (const text of [JSON.stringify({api_key: {value: secret}}, null, 2), JSON.stringify({token: [secret]}, null, 2),
+    '{"token": {"value": "' + secret + '"}}', '"token": "' + secret + '"}, // keep']) {
+    const out = output(text)
+    assert.equal(out.includes(secret), false, text)
+    if (text.startsWith('{')) JSON.parse(out)
+    if (text.endsWith('keep')) assert.ok(out.endsWith('}, // keep'))
+  }
+  const schema = JSON.stringify({properties: {password: {type: 'string', description: 'the login secret'}}}, null, 2)
+  assert.equal(output(schema), schema)
+  const started = Date.now()
+  output('token\n' + '[\n'.repeat(4000) + ']\n'.repeat(4000))
+  onProvider({input: [{type: 'message', role: 'user', content: '<subagent_notification> token=x\n'.repeat(20000)}]}, current)
+  assert.ok(Date.now() - started < 5000, 'slow: ' + (Date.now() - started))
+})
+

@@ -1,7 +1,11 @@
 const fields = document.querySelector('fieldset')
 const enabled = document.querySelector('#enabled')
 const protectTools = document.querySelector('#protect-tools')
-const protectReplies = document.querySelector('#protect-replies')
+const rewriteToolCalls = document.querySelector('#rewrite-tool-calls')
+const rewriteReplies = document.querySelector('#rewrite-replies')
+const queueHandoff = document.querySelector('#queueHandoff')
+const stopOnRejection = document.querySelector('#stopOnRejection')
+const resumeStopped = document.querySelector('#resumeStopped')
 const protectSubagents = document.querySelector('#protect-subagents')
 const protectMagpie = document.querySelector('#protect-magpie')
 const idleReview = document.querySelector('#idleReview')
@@ -14,7 +18,6 @@ const selectedEmpty = document.querySelector('#selected-empty')
 const providerStatus = document.querySelector('#provider-status')
 const retryProviders = document.querySelector('#retry-providers')
 const delay = document.querySelector('#delay')
-const tabMode = document.querySelector('#tabMode')
 const status = document.querySelector('output')
 const tabs = [...document.querySelector('.settings-tabs').querySelectorAll('[role="tab"]')]
 let options = {}
@@ -62,7 +65,10 @@ function render() {
   enabled.checked = options.enabled !== false
   const tools = options.protectTools !== false
   if (protectTools) protectTools.checked = tools
-  if (protectReplies) protectReplies.checked = options.protectReplies ?? tools
+  if (rewriteToolCalls) rewriteToolCalls.checked = options.rewriteToolCalls === true
+  if (rewriteReplies) rewriteReplies.checked = options.rewriteReplies === true
+  queueHandoff.checked = options.queueHandoff !== false
+  stopOnRejection.checked = options.stopOnRejection !== false
   if (protectSubagents) protectSubagents.checked = options.protectSubagents ?? tools
   if (protectMagpie) protectMagpie.checked = options.protectMagpie === true
   if (idleReview) idleReview.checked = options.idleReview === true
@@ -70,8 +76,7 @@ function render() {
   askBranch.checked = options.askBranch === true
   askBranch.disabled = !enabled.checked
   delay.value = String(options.delaySeconds || 1)
-  tabMode.value = ['auto', 'new'].includes(options.tabMode) ? options.tabMode : 'same'
-  tabMode.disabled = !enabled.checked
+  queueHandoff.disabled = !enabled.checked
   delay.disabled = !enabled.checked
   const ids = selected()
   for (const button of [...providers.querySelectorAll('button'), ...availableProviders.querySelectorAll('button')]) {
@@ -168,18 +173,21 @@ async function save(next) {
 fields.addEventListener('change', () => {
   const next = { ...options, enabled: enabled.checked, askBranch: askBranch.checked,
     protectTools: protectTools ? protectTools.checked : options.protectTools !== false,
-    delaySeconds: Number(delay.value), tabMode: tabMode.value }
-  if (protectReplies) next.protectReplies = protectReplies.checked
+    delaySeconds: Number(delay.value), queueHandoff: queueHandoff.checked, stopOnRejection: stopOnRejection.checked }
+  delete next.tabMode
+  if (rewriteToolCalls) next.rewriteToolCalls = rewriteToolCalls.checked
+  if (rewriteReplies) next.rewriteReplies = rewriteReplies.checked
   if (protectSubagents) next.protectSubagents = protectSubagents.checked
   if (protectMagpie) next.protectMagpie = protectMagpie.checked
   if (idleReview && reviewRepo) {
     next.idleReview = idleReview.checked
-    next.reviewRepo = reviewRepo.value.trim().replace(/^"(.+)"$/, '$1')
+    next.reviewRepo = reviewRepo.value.trim().replace(/^(["'])(.+)\1$/, '$2')
     if (!next.idleReview) next.reviewSince = 0
     else if (!options.idleReview || !options.reviewSince) next.reviewSince = Date.now()
   }
   save(next)
 })
 retryProviders.addEventListener('click', loadProviders)
+resumeStopped.addEventListener('click', () => save({ ...options, resumeAfterStop: Date.now() }))
 
 init()

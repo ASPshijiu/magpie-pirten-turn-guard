@@ -3,8 +3,9 @@ import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
 import { onProvider } from '../privacy.middleware.mjs'
 
+// A thread from before model output stopped being rewritten by default.
 const context = {
-  protocol:'responses', agent:'codex', provider:{id:'pirten'},
+  protocol:'responses', agent:'codex', provider:{id:'pirten'}, session:'01a00000-0000-7000-8000-000000000001',
   options:{enabled:false, protectTools:true, providers:['pirten', 'p2']}
 }
 // Build the mock field in memory. Never paste the original command or its sample into a fixture.

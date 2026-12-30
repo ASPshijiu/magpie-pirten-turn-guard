@@ -33,6 +33,32 @@ function maskAssignment(line, prefix, value) {
   return prefix + (jsonString ? JSON.stringify(masked) + jsonString[2] : masked)
 }
 
+function maskMember(line, prefix, value) {
+  // The opening of a multi-line object or array is not the value itself.
+  if (/^[\[{]{1,2}[\]}]?,?$/.test(value.trim())) return line
+  const closed = /^("(?:[^"\\]|\\.)*")(\s*[,}\]].*)$/.exec(value)
+  return closed ? maskAssignment(prefix + closed[1], prefix, closed[1]) + closed[2] : maskAssignment(line, prefix, value)
+}
+
+// Mask the values inside a structure held by a credential key. Schema wording stays.
+function maskLeaves(root) {
+  const pending = [root]
+  let changed = false
+  while (pending.length) {
+    const object = pending.pop()
+    for (const key of Object.keys(object)) {
+      const value = object[key]
+      if (value && typeof value === 'object') pending.push(value)
+      else if (typeof value === 'string' && value !== hidden && !/^(?:type|title|description|format)$/.test(key) &&
+               !/^(?:string|number|integer|boolean|object|array|null)?$/i.test(value)) {
+        object[key] = value.startsWith(numberTag) ? hidden : maskValue(value)
+        if (object[key] !== value) changed = true
+      }
+    }
+  }
+  return changed
+}
+
 // Tool text can contain a verbatim copy of a different thread's JSONL.
 // These are plain text copies, not the active reasoning.encrypted_content.
 // Keep the reference prefix out of the replacement as well.
@@ -75,20 +101,92 @@ function maskHeaders(text) {
   const result = maskHeaderJson(text)
   if (result !== undefined) return result
   text = maskLogRecords(text)
+  return maskHeaderLines(text, false)
+}
 
-  let continued = false
-  return text.replace(/[^\r\n]+/g, line => {
-    if (!line.trim()) return line
+// Something that can continue a header value after a blank line.
+const valueLike = /^\s*(?:["'\x60+]|(?:Bearer|Basic)\b|[A-Za-z0-9+/_.=-]{16,}\s*$)/i
+
+function maskHeaderLines(text, strict) {
+  let continued = false, masked = false, gap = false, last = 0
+  return text.replace(/[^\r\n]+/g, (line, offset) => {
+    gap = gap || /\n[^\S\n]*\n/.test(text.slice(last, offset))
+    last = offset + line.length
+    if (!line.trim()) {
+      gap = true
+      return line
+    }
+    // Prose after a blank line is not the header's value.
+    if (strict && continued && gap && !valueLike.test(line)) continued = false
+    gap = false
     if (!continued && line !== text && /authorization/i.test(line)) {
       const row = maskHeaderJson(line)
       if (row !== undefined) return row
     }
     const field = headerAssignment.exec(line) || headerSetter.exec(line)
-    if (!continued && !field) return line
+    // A value can also continue with a leading operator on the next line.
+    const trailing = strict && masked && /^\s*\+\s*["'\x60]/.test(line)
+    masked = continued || !!field || trailing
+    if (!masked) return line
     const value = field ? line.slice(field.index + field[0].length) : line
     continued = !value.trim() || /[+\\(]\s*$/.test(value)
     return maskValue(line)
   })
+}
+
+// Blocks between standalone delimiters, including complete ones inside a block
+// whose end is missing.
+function jsonBlocks(text) {
+  const lines = /^[ \t]*[\[{][ \t]*\r?$|^[ \t]*[\]}][ \t]*,?[ \t]*\r?$/gm
+  const open = [], blocks = []
+  for (const hit of text.matchAll(lines)) {
+    const space = hit[0].search(/\S/)
+    if (/[\[{]/.test(hit[0])) {
+      open.push({start: hit.index + space, space})
+      continue
+    }
+    while (open.length && open[open.length - 1].space > space) open.pop()
+    if (open.length && open[open.length - 1].space === space) {
+      blocks.push({start: open.pop().start, stop: hit.index + space + 1})
+    }
+  }
+  return blocks.sort((a, b) => a.start - b.start || b.stop - a.stop)
+}
+
+// Cheap test before reading anything as JSON.
+const sensitiveWord = /secret|passw|passphrase|pwd|token|api[_-]?key|private[_-]?key|access[_-]?key|client[_-]?secret|connection[_-]?string|database[_-]?url|db[_-]?(?:host|user|url)|ssh[_-]?(?:host|user)|redis|cookie|authori[sz]ation|x-auth|密码|密钥|口令|账号|地址/i
+
+// Tool results of threads started after this release. Structured results are
+// read as JSON even without an authentication header in them.
+function protectStrict(text) {
+  if (!sensitiveWord.test(text)) return text
+  const clean = value => protect(value, true, true)
+  const whole = maskHeaderJson(text, clean, true)
+  if (whole !== undefined) return whole
+  let result = '', end = 0
+  for (const block of jsonBlocks(text)) {
+    if (block.start < end) continue
+    const record = text.slice(block.start, block.stop)
+    const masked = maskHeaderJson(record, clean, true)
+    if (masked === undefined) continue
+    result += text.slice(end, block.start) + masked
+    end = block.stop
+  }
+  let out = result + text.slice(end)
+  out = out.replace(/^.*[\]}][ \t]*,?[ \t]*\r?$/gm, line => {
+    if (!sensitiveWord.test(line)) return line
+    // A log prefix can come before the record on the same line.
+    const end = line.replace(/[ \t]*,?[ \t]*\r?$/, '').length
+    for (let at = 0, tries = 0; at < end && tries < 4; at++) {
+      if (line[at] !== '{' && line[at] !== '[') continue
+      tries++
+      const body = line.slice(at, end)
+      const masked = maskHeaderJson(body, clean, true)
+      if (masked !== undefined) return masked === body ? line : line.slice(0, at) + masked + line.slice(end)
+    }
+    return line
+  })
+  return /authorization/i.test(out) ? maskHeaderLines(out, true) : out
 }
 
 // Remove the header name too. Keep markers on their original record, even
@@ -126,17 +224,27 @@ const jsonToken = /"(?:[^"\\]|\\.)*"|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/g
 const taggedNumber = /"\\u0000pirten-number:([-+.\deE]+)"/g
 
 // Only a complete JSON result can be handled separately from surrounding log lines.
-function maskHeaderJson(text, cleanString = maskHeaders) {
+function maskHeaderJson(text, cleanString = maskHeaders, strict = false) {
   if (!/^\s*[\[{"]/.test(text)) return
   let changed = false
   try {
     JSON.parse(text) // Tagging numbers must never turn invalid text into JSON.
     const tagged = text.replace(jsonToken, token => token[0] === '"' ? token : JSON.stringify(numberTag + token))
     const result = JSON.parse(tagged, (key, value) => {
+      if (strict && value && typeof value === 'object' && key && (key + '=0').search(assignment) === 0) {
+        if (maskLeaves(value)) changed = true
+        return value
+      }
       if (value && typeof value === 'object' && !Array.isArray(value)) {
         const masked = maskHeaderFields(value)
         if (masked !== value) changed = true
         return masked
+      }
+      // A number under a credential key is a credential too.
+      if (strict && typeof value === 'string' && value.startsWith(numberTag) && key &&
+          (key + '=0').search(assignment) === 0) {
+        changed = true
+        return hidden
       }
       if (typeof value !== 'string' || value.startsWith(numberTag) || headerKey.test(key)) return value
       // Compacting JSON must not hide a sibling credential from the assignment rule below.
@@ -152,16 +260,21 @@ function maskHeaderJson(text, cleanString = maskHeaders) {
       return masked
     })
     return changed ? JSON.stringify(result).replace(taggedNumber, '$1') : text
-  } catch { /* A partial result stays in the multiline header scan. */ }
+  } catch (error) {
+    // Too deeply nested to walk: leave it for the line rules, do not rescan inside.
+    if (strict && error instanceof RangeError) return text
+    /* A partial result stays in the multiline header scan. */
+  }
 }
 
-function protect(text, maskSecrets) {
+function protect(text, maskSecrets, strict) {
   if (typeof text !== 'string' || !text) return text
   if (text.includes('pirten_ref:')) text = text.replace(copiedReference, '[已移除历史引用]')
   if (!maskSecrets) return text
   let out = text.includes('PRIVATE KEY') ? text.replace(privateKey, maskValue) : text
-  out = maskHeaders(out)
-  out = out.replace(assignment, maskAssignment)
+  out = strict ? protectStrict(out) : maskHeaders(out)
+  // Keep the closing bracket of a one-line member such as "token": "x"},
+  out = out.replace(assignment, strict ? maskMember : maskAssignment)
   if (out.includes('@')) out = out.replace(sshTarget, '$1' + hidden)
   if (out.includes('(fetch)') || out.includes('(push)')) {
     out = out.replace(remote, (_, prefix, url, suffix) => prefix + maskValue(url) + suffix)
@@ -209,8 +322,20 @@ function childRequest(body, ctx) {
 
 // Codex puts the assignment and the result notification in user-role items.
 // Redact the decoded result, keeping the notification envelope and agent ID.
-function delegatedText(text, child, secrets) {
+function delegatedText(text, child, secrets, strict) {
   if (typeof text !== 'string') return text
+  if (strict && secrets && text.includes('<subagent_notification>')) {
+    const open = '<subagent_notification>', close = '</subagent_notification>'
+    let result = '', end = 0
+    for (let start = text.indexOf(open); start >= 0; start = text.indexOf(open, end)) {
+      const stop = text.indexOf(close, start + open.length)
+      if (stop < 0) break
+      result += protect(text.slice(end, start), true, true) + open +
+        protect(text.slice(start + open.length, stop), true, true) + close
+      end = stop + close.length
+    }
+    if (end) return result + protect(text.slice(end), true, true)
+  }
   const notice = /^(\s*<subagent_notification>\s*)([\s\S]*?)(\s*<\/subagent_notification>\s*)$/.exec(text)
   if (notice) {
     const clean = value => protect(value, secrets)
@@ -218,6 +343,7 @@ function delegatedText(text, child, secrets) {
     return notice[1] + (result ?? clean(notice[2])) + notice[3]
   }
   if (!child) return text
+  if (strict) return protect(text, secrets, true)
   const structured = secrets ? maskHeaderJson(text, value => protect(value, true)) : undefined
   return structured ?? protect(text, secrets)
 }
@@ -279,16 +405,33 @@ function protectMagpieValues(body) {
   return changed
 }
 
+// Threads started before this release keep the earlier rewriting, so history
+// already sent for them does not change under the new defaults.
+const earlierDefaultsBefore = Date.UTC(2026, 11, 30, 17)
+
+// Codex thread ids are UUIDv7; prompt_cache_key carries the thread id.
+function threadOf(body, ctx) {
+  for (const id of [body?.prompt_cache_key, ctx.session]) {
+    if (typeof id === 'string' && /^[a-f0-9]{8}-[a-f0-9]{4}-7[a-f0-9]{3}-/i.test(id)) return id
+  }
+}
+
 export function onProvider(body, ctx) {
   const options = ctx.options || {}
-  if (ctx.protocol !== 'responses' || ctx.agent !== 'codex') return
-  // Older installs only stored protectTools for all three categories.
+  // "pirten_guard" is this plugin's own app-server client (idle review).
+  if (ctx.protocol !== 'responses' || (ctx.agent !== 'codex' && ctx.agent !== 'pirten_guard')) return
+  const thread = threadOf(body, ctx)
+  const earlier = !!thread && parseInt(thread.replace(/-/g, '').slice(0, 12), 16) < earlierDefaultsBefore
+  // Tool results originate here and are cleaned before they are first sent, the
+  // same way every time. Model output is returned as received unless asked.
   const maskTools = options.protectTools !== false
-  const maskReplies = options.protectReplies ?? maskTools
+  // New keys: earlier settings pages stored protectReplies without being asked.
+  const maskCalls = earlier ? maskTools : options.rewriteToolCalls === true
+  const maskReplies = earlier ? (options.protectReplies ?? maskTools) : options.rewriteReplies === true
   const maskSubagents = options.protectSubagents ?? maskTools
   const magpie = options.protectMagpie === true
   const handoff = options.enabled !== false
-  const cleanHistory = maskTools || maskReplies || maskSubagents || handoff
+  const cleanHistory = maskTools || maskCalls || maskReplies || maskSubagents || handoff
   if (!cleanHistory && !magpie) return
   const ids = Array.isArray(options.providers) ? options.providers : [options.provider]
   const id = ctx.provider && ctx.provider.id
@@ -298,10 +441,10 @@ export function onProvider(body, ctx) {
   const changed = { results: 0, calls: 0, replies: 0, delegated: 0 }
   // Handoff still removes copied references from results and delegated text.
   const filters = {
-    results: text => protect(text, maskTools),
+    results: text => protect(text, maskTools, !earlier),
     calls: (text, field) => protectArguments(text, field === 'arguments'),
     replies: text => protect(text, true),
-    delegated: text => delegatedText(text, child, maskSubagents)
+    delegated: text => delegatedText(text, child, maskSubagents, !earlier)
   }
   const clean = (holder, field, kind) => {
     const next = filters[kind](holder[field], field)
@@ -322,9 +465,9 @@ export function onProvider(body, ctx) {
       if (maskTools || handoff) cleanText(item, 'output', 'results')
     } else if (item.role === 'user') {
       if (maskSubagents || handoff) cleanText(item, 'content', 'delegated')
-    } else if (maskTools && item.type === 'custom_tool_call') {
+    } else if (maskCalls && item.type === 'custom_tool_call') {
       clean(item, 'input', 'calls')
-    } else if (maskTools && item.type === 'function_call') {
+    } else if (maskCalls && item.type === 'function_call') {
       clean(item, 'arguments', 'calls')
     } else if (maskReplies && item.role === 'assistant') {
       cleanText(item, 'content', 'replies')
@@ -334,7 +477,7 @@ export function onProvider(body, ctx) {
   const fields = magpie ? protectMagpieValues(body) : 0
   if (!results && !calls && !replies && !delegated && !fields) return
   // Counts only. This is how a live run can be confirmed without test requests.
-  const session = typeof ctx.session === 'string' && /^[a-f0-9]{8}-/i.test(ctx.session) ? ctx.session.slice(0, 8) : '-'
+  const session = thread ? thread.slice(0, 8) : '-'
   const counts = `results=${results} calls=${calls} replies=${replies} delegated=${delegated}`
   console.info?.('[pirten-privacy]', session, magpie ? counts + ' magpie=' + fields : counts)
   return body

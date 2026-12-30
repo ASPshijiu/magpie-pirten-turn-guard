@@ -11,10 +11,15 @@ test('the desktop sidebar can still load either cached entry after a plugin upgr
   // The desktop keeps an open index.html frame alive until its URL changes.
   assert.equal(pkg.magpie.page.file, 'page/providers.html')
   const html = await read(pkg.magpie.page.file)
-  assert.equal(pkg.magpie.options.tabMode, 'same')
+  assert.equal(pkg.magpie.options.queueHandoff, true)
+  assert.equal(pkg.magpie.options.stopOnRejection, true)
+  assert.equal(pkg.magpie.options.tabMode, undefined)
+  for (const [key, id] of [['rewriteToolCalls', 'rewrite-tool-calls'], ['rewriteReplies', 'rewrite-replies']]) {
+    assert.equal(pkg.magpie.options[key], false)
+    assert.match(html, new RegExp('<input id="' + id + '" type="checkbox" role="switch">'))
+  }
   for (const [key, id, label] of [
-    ['protectTools', 'protect-tools', '加强工具调用脱敏'],
-    ['protectReplies', 'protect-replies', '加强模型回复脱敏'],
+    ['protectTools', 'protect-tools', '加强工具结果脱敏'],
     ['protectSubagents', 'protect-subagents', '加强子代理消息脱敏']
   ]) {
     assert.equal(pkg.magpie.options[key], true)
@@ -28,10 +33,9 @@ test('the desktop sidebar can still load either cached entry after a plugin upgr
     assert.ok(html.includes('role="tabpanel" aria-labelledby="' + name + '-tab"'))
   }
   assert.match(html, /<details id="provider-choices"[^>]* hidden>/)
-  assert.match(html, /<option value="same">仅原标签页<\/option>/)
   assert.match(html, /所有子代理都记录，只有勾选的供应商才会自动补审/)
   assert.match(html, /2 次有效提问和 15 次助手回复/)
-  assert.match(html, /<option value="auto">优先当前，后台另开标签页<\/option>/)
+  assert.doesNotMatch(html, /tabMode|新标签页/)
   // Magpie retains the parsed sidebar URL while resolving files from the live package.
   for (const entry of ['page/index.html', 'page/providers.html']) {
     assert.ok(pkg.files.includes(entry), entry)
@@ -55,10 +59,11 @@ test('privacy help starts collapsed and explains each switch in display order', 
   assert.ok(help, 'collapsed help below the switches')
   const entries = [...help[1].matchAll(/<dt>([^<]+)<\/dt>\s*<dd>([\s\S]+?)<\/dd>/g)]
   assert.deepEqual(entries.map(entry => entry[1]), labels)
-  assert.match(entries[0][2], /参数.*返回结果/)
-  assert.match(entries[1][2], /历史.*回复/)
-  assert.match(entries[2][2], /任务.*回传/)
-  assert.match(entries[3][2], /占位符.*还原/)
+  assert.match(entries[0][2], /返回结果/)
+  assert.match(entries[1][2], /默认关闭.*调用参数/)
+  assert.match(entries[2][2], /默认关闭.*回复/)
+  assert.match(entries[3][2], /任务.*回传/)
+  assert.match(entries[4][2], /占位符.*还原/)
 })
 
 async function settingsPage(initial, list) {
@@ -158,12 +163,13 @@ test('feature buttons switch panels and support keyboard navigation without savi
   assert.equal(page.saved.length, 0)
 })
 
-test('the three masking switches inherit the old value and save independently', async () => {
-  const ids = ['#protect-tools', '#protect-replies', '#protect-subagents']
+test('local masking follows the old value while rewriting model output stays off until chosen', async () => {
+  const ids = ['#protect-tools', '#rewrite-tool-calls', '#rewrite-replies', '#protect-subagents']
   const states = page => ids.map(id => page.element(id).checked)
-  for (const legacy of [{}, {protectTools:true}, {protectTools:false}]) {
+  for (const legacy of [{}, {protectTools:true, protectReplies:true}, {protectTools:false}]) {
     let page = await settingsPage({providers:['p2'], ...legacy}, [])
-    const expected = ids.map(() => legacy.protectTools !== false)
+    const tools = legacy.protectTools !== false
+    const expected = [tools, false, false, tools]
     assert.deepEqual(states(page), expected)
     for (const [index, id] of ids.entries()) {
       expected[index] = !expected[index]
@@ -171,12 +177,12 @@ test('the three masking switches inherit the old value and save independently', 
       page.element('fieldset').handlers.change()
       await new Promise(resolve => setImmediate(resolve))
       const saved = page.saved.at(-1)
-      assert.deepEqual([saved.protectTools, saved.protectReplies, saved.protectSubagents], expected)
+      assert.deepEqual([saved.protectTools, saved.rewriteToolCalls, saved.rewriteReplies, saved.protectSubagents], expected)
       page = await settingsPage(saved, [])
       assert.deepEqual(states(page), expected)
     }
     page.failSaving()
-    page.element('#protect-replies').checked = !expected[1]
+    page.element('#rewrite-replies').checked = !expected[2]
     page.element('fieldset').handlers.change()
     await new Promise(resolve => setImmediate(resolve))
     assert.deepEqual(states(page), expected)
@@ -193,7 +199,9 @@ test('Magpie masking is opt-in, persists independently and rolls back a failed s
   page.element('fieldset').handlers.change()
   await new Promise(resolve => setImmediate(resolve))
   const saved = page.saved.at(-1)
-  assert.deepEqual(saved, {...original, askBranch:false, protectReplies:false, protectSubagents:false, protectMagpie:true})
+  const {tabMode, ...kept} = original
+  assert.deepEqual(saved, {...kept, askBranch:false, queueHandoff:true, stopOnRejection:true,
+    rewriteToolCalls:false, rewriteReplies:false, protectSubagents:false, protectMagpie:true})
   const loaded = await settingsPage(saved, [])
   const toggle = loaded.element('#protect-magpie')
   assert.equal(toggle.checked, true)
@@ -257,4 +265,13 @@ test('empty and legacy selections preserve provider identity and discoverability
   await legacy.button('p2').handlers.click()
   assert.deepEqual(legacy.saved.at(-1).providers, ['old-provider', 'p2'])
   assert.equal(Object.hasOwn(legacy.saved.at(-1), 'provider'), false)
+})
+
+test('resuming after a stop saves a later timestamp without touching other options', async () => {
+  const page = await settingsPage({providers: ['pirten'], delaySeconds: 3}, [])
+  const before = Date.now()
+  await page.element('#resumeStopped').handlers.click()
+  const saved = page.saved.at(-1)
+  assert.ok(saved.resumeAfterStop >= before)
+  assert.equal(saved.delaySeconds, 3)
 })

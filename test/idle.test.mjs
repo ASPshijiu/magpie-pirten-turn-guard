@@ -7,7 +7,8 @@ import { runInNewContext } from 'node:vm'
 import { reviewScheduler } from '../pirten.hooks.mjs'
 import { onProvider } from '../privacy.middleware.mjs'
 
-const ctx = {agent:'codex', protocol:'responses', provider:{id:'pirten'},
+// A thread from before model output stopped being rewritten by default.
+const ctx = {agent:'codex', protocol:'responses', provider:{id:'pirten'}, session:'01a00000-0000-7000-8000-000000000001',
   options:{enabled:true, providers:['pirten'], protectTools:true}}
 const parent = '01a22222-aaaa-7000-8000-000000000001'
 const child = parent.slice(0,-1) + '2'

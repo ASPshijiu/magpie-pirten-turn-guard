@@ -17,6 +17,8 @@ import same_tab as tab
 # Exercise the real reader only with a fake kernel and fake rows; setUp
 # replaces tab.screen itself for the higher level keyboard replays.
 read_screen = tab.screen
+send_keys = tab.send
+claim_first_key = tab.claim_typing
 MODEL = "pirten/example"
 QUESTION = "查询当前git分支"
 ERROR = "■ pirten: 本会话累计调用已达 100 次上限，请新开会话继续（前面已合格记录不受影响）"
@@ -994,9 +996,6 @@ class TerminalReplay(unittest.TestCase):
                 (folder / ("rollout-other-" + sid + ".jsonl")).touch()
                 self.assertEqual(tab.main(saved, MODEL, prompt), tab.UNAVAILABLE)
                 switch.assert_called_once()
-            with patch.object(tab, "new_tab", return_value=0) as new_tab:
-                self.assertEqual(tab.main(saved, MODEL, prompt, QUESTION, ("codex",)), 0)
-                new_tab.assert_called_once_with(("codex",), home / "thread-writer-locks", MODEL, QUESTION, prompt)
             self.assertEqual(self.sent, [])
 
     def run_limit_replay(self, home, sid, model, saved):
@@ -1401,6 +1400,145 @@ class TerminalReplay(unittest.TestCase):
                 patch.object(tab, "screen", side_effect=redraw):
             self.assertEqual(tab.switch(42, self.locks, MODEL, "交接内容"), tab.NEW_THREAD_TIMEOUT)
         self.assertEqual(self.sent, ["/new", "\r", "\r"])
+
+
+
+SUCCESSOR = "01a2c74f-c3b6-7990-99bd-280cc8aff729"
+# Screens captured from Codex 0.180.0 under a pseudo console, hidden cursor.
+STATUS = "  pirten/example xhigh · ~\\AppData\\Local\\Temp\\work · 修复接续 [[400]]"
+WARNING = "  ← for agents · ? for shortcuts                    ⚠ 1 warning · f2 to view"
+PICKER_DIRECTORY = [
+    "  Working directory · resume", "  Session = latest cwd recorded in the resumed session",
+    "  Current = your current working directory", "", "› 1. Use session directory (C:\\work2)",
+    "  2. Use current directory (C:\\work)", "  3. Always use session directory",
+    "  4. Always use current directory", "", "  enter continue · esc use session · ctrl+c quit",
+]
+
+
+class ResumeReplay(unittest.TestCase):
+    """The queued handoff path types only /resume and waits for the thread to load."""
+
+    def setUp(self):
+        for name in ("kernel", "rm"):
+            guard = patch.object(tab, name, object())
+            guard.start()
+            self.addCleanup(guard.stop)
+        self.time = 0
+        self.sent = []
+        self.loaded = False
+        self.picker = False
+        self.frame = (2, [ERROR, "", EMPTY], ["", STATUS, WARNING])
+        self.locks = Path("locks")
+        patches = patch.multiple(
+            tab, time=SimpleNamespace(monotonic=lambda: self.time, sleep=self.advance),
+            attached=lambda pid: pid == 42, screen=lambda expected=None: self.frame, send=self.send,
+            codex_owner=lambda file: 42 if self.loaded else None,
+        )
+        patches.start()
+        self.addCleanup(patches.stop)
+        claim = patch.object(tab, "claim_typing", return_value=True)
+        self.claim = claim.start()
+        self.addCleanup(claim.stop)
+
+    def advance(self, seconds):
+        self.time += seconds
+
+    def send(self, pid, text):
+        self.assertEqual(pid, 42)
+        self.sent.append(text)
+        if text != "\r":
+            self.frame = (2 + len(text), ["› " + text], ["", STATUS, "   ⚠ 1 warning · f2 to view"])
+        elif self.picker and len(self.sent) == 2:
+            self.frame = (0, PICKER_DIRECTORY[:1], PICKER_DIRECTORY[1:])
+        else:
+            self.loaded = True
+
+    def resume(self):
+        return tab.resume_successor(42, self.locks, MODEL, SUCCESSOR, lambda: True)
+
+    def test_types_one_command_and_waits_for_the_thread(self):
+        self.assertEqual(self.resume(), 0)
+        self.assertEqual(self.sent, ["/resume " + SUCCESSOR, "\r"])
+
+    def test_confirms_only_the_session_directory_question(self):
+        self.picker = True
+        self.assertEqual(self.resume(), 0)
+        self.assertEqual(self.sent, ["/resume " + SUCCESSOR, "\r", "\r"])
+
+    def test_draft_or_missing_limit_sends_nothing(self):
+        for frame in ((8, [ERROR, "", "› 草稿"], ["", STATUS]), (2, ["其他内容", "", EMPTY], ["", STATUS])):
+            self.frame = frame
+            self.assertNotEqual(self.resume(), 0)
+            self.assertEqual(self.sent, [])
+
+    def test_a_loaded_thread_is_not_typed_again(self):
+        self.loaded = True
+        self.assertEqual(self.resume(), 0)
+        self.assertEqual(self.sent, [])
+        self.claim.assert_not_called()
+
+    def test_enter_waits_for_an_exact_echo(self):
+        def mistyped(pid, text):
+            self.sent.append(text)
+            self.frame = (3, ["› /res"], ["", STATUS])
+        with patch.object(tab, "send", side_effect=mistyped):
+            self.assertEqual(self.resume(), tab.HANDOFF_UNCONFIRMED)
+        self.assertEqual(self.sent, ["/resume " + SUCCESSOR])
+
+    def test_unloaded_thread_is_reported(self):
+        def never(pid, text):
+            self.send(pid, text)
+            self.loaded = False
+        with patch.object(tab, "send", side_effect=never):
+            self.assertEqual(self.resume(), tab.RESUME_UNCONFIRMED)
+
+    def test_route_status_row_with_hidden_cursor_keeps_the_composer(self):
+        # 0.180 shows "provider/model effort · directory · title", which wraps when narrow.
+        wrapped = ["", "  pirten/example xhigh · ~\\AppData\\Local\\Temp\\pirten-term-",
+                   "  M7obqp\\work · PG-SRC", WARNING]
+        for footer in (["", STATUS, WARNING], wrapped):
+            frame = tab.composer_frame(2, [ERROR, "", EMPTY], footer, False)
+            self.assertEqual(tab.composer_status(frame, MODEL, check_error=True), 0, footer)
+        draft = ["  继续写的第二行", "", STATUS]
+        self.assertNotEqual(tab.composer_frame(2, [ERROR, "", "› 第一行"], draft, False)[0], 2)
+
+    def test_three_line_status_in_a_narrow_pane_still_types(self):
+        # 80x24: the title wraps the model row to three lines; one tail looks like a model name.
+        footer = ["", "  pirten/example xhigh · ~\\AppData\\work · 【Pirten", "  src/app.ts 自动接续 0123",
+                  "  请用 UTF-8…", WARNING]
+        self.assertEqual(tab.composer_status((2, [ERROR, "", EMPTY], footer), MODEL, check_error=True), 0)
+        self.assertEqual(tab.composer_status((2, [ERROR, "", EMPTY], ["", "other/model · x · y"]), MODEL), tab.WRONG_MODEL)
+        self.assertEqual(tab.composer_status((2, [ERROR, "", EMPTY], footer + ["  草稿"]), MODEL), tab.LAYOUT)
+
+    def test_status_row_that_wraps_after_the_separator(self):
+        footer = ["", "  pirten/example xhigh ·", "  ~\\AppData\\work · PG-SRC", "  [[400]]", WARNING]
+        frame = tab.composer_frame(2, [ERROR, "", EMPTY], footer, False)
+        self.assertEqual(tab.composer_status(frame, MODEL, check_error=True), 0)
+
+    def test_console_errors_before_the_first_key_stay_retryable(self):
+        with patch.object(tab, "typing_claimed", False):
+            self.assertEqual(tab.io_failure("read", 6, before_input=not tab.typing_claimed), 43)
+            with patch.dict(tab.os.environ, {"PIRTEN_GUARD_UNSENT": ""}):
+                self.assertTrue(claim_first_key())
+            self.assertTrue(tab.typing_claimed)
+
+    def test_a_slash_token_after_a_wrapped_row_is_not_another_model(self):
+        footer = ["", "  pirten/example xhigh · ~\\AppData\\work · 【Pirten", "  src/app.ts", WARNING]
+        self.assertEqual(tab.composer_status((2, [ERROR, "", EMPTY], footer), MODEL, check_error=True), 0)
+
+    def test_characters_outside_the_bmp_are_sent_as_two_units(self):
+        sent = []
+        kernel = Mock()
+        kernel.CreateFileW.return_value = 7
+        def write(handle, records, count, written):
+            sent.extend(records[i].char for i in range(count) if records[i].pressed)
+            written._obj.value = count
+            return 1
+        kernel.WriteConsoleInputW.side_effect = write
+        with patch.object(tab, "kernel", kernel), patch.object(tab, "send", send_keys), \
+                patch.object(tab, "attached", return_value=True):
+            tab.send(42, "a\U0001f525")
+        self.assertEqual([ord(c) for c in sent], [97, 0xD83D, 0xDD25])
 
 
 if __name__ == "__main__":

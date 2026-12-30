@@ -1,25 +1,25 @@
 {
   "name": "magpie-pirten-turn-guard",
-  "version": "1.8.11",
+  "version": "1.9.0",
   "private": true,
   "type": "module",
-  "description": "Pirten百轮守护 · Codex CLI 百次调用和 250K 上下文上限自动接续。",
+  "description": "Pirten百轮守护 · Codex CLI 和桌面端百次调用、250K 上下文上限自动接续。",
   "keywords": ["magpie-plugin", "magpie", "pirten", "codex", "windows-terminal"],
   "repository": {
     "type": "git",
     "url": "https://github.com/jliushi/magpie-pirten-turn-guard.git"
   },
-  "files": ["pirten.hooks.mjs", "privacy.middleware.mjs", "handoff.mjs", "launch.mjs", "same_tab.py", "idle_review.py", "page/index.html", "page/providers.html", "page/settings.js", "page/settings.css", "README.md"],
+  "files": ["pirten.hooks.mjs", "privacy.middleware.mjs", "handoff.mjs", "launch.mjs", "successor.mjs", "stop.mjs", "same_tab.py", "idle_review.py", "page/index.html", "page/providers.html", "page/settings.js", "page/settings.css", "README.md"],
   "magpie": {
     "name": "Pirten百轮守护",
     "summary": {
-      "zh": "Codex CLI 百轮和 250K 上限接续，支持主会话和子代理的空闲审查与脱敏。",
-      "en": "Continue Codex CLI work at the 100-call or 250K context limit, with an optional Git branch question before handoff."
+      "zh": "Codex CLI 和桌面端百轮、250K 上限接续，支持主会话和子代理的空闲审查与脱敏。",
+      "en": "Continue Codex CLI and desktop work at the 100-call or 250K context limit, and stop after a rejected continuation."
     },
     "hooks": "./pirten.hooks.mjs",
     "middleware": "./privacy.middleware.mjs",
     "permissions": ["providers:list"],
-    "options": { "enabled": true, "providers": [], "delaySeconds": 1, "tabMode": "same", "askBranch": false, "protectTools": true, "protectReplies": true, "protectSubagents": true, "protectMagpie": false, "idleReview": false, "reviewRepo": "", "reviewSince": 0 },
+    "options": { "enabled": true, "providers": [], "delaySeconds": 1, "queueHandoff": true, "stopOnRejection": true, "resumeAfterStop": 0, "askBranch": false, "protectTools": true, "rewriteToolCalls": false, "rewriteReplies": false, "protectSubagents": true, "protectMagpie": false, "idleReview": false, "reviewRepo": "", "reviewSince": 0 },
     "page": {
       "title": "Pirten百轮守护",
       "titles": { "zh": "Pirten百轮守护", "zh-TW": "Pirten百輪守護" },

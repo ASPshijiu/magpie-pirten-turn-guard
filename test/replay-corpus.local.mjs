@@ -9,8 +9,11 @@ import { onProvider } from '../privacy.middleware.mjs'
 import { candidate } from '../handoff.mjs'
 
 const { values } = parseArgs({options: {
-  session: {type:'string'}, category: {type:'string'}, 'protect-magpie': {type:'boolean'}
+  session: {type:'string'}, category: {type:'string'}, 'protect-magpie': {type:'boolean'}, 'as-new': {type:'boolean'}
 }})
+// Recorded threads predate the new defaults. --as-new replays them as threads started today.
+const asNew = values['as-new'] === true
+const newThread = '01b00000-0000-7000-8000-000000000000'
 const protectMagpie = values['protect-magpie'] === true
 const home = process.env.CODEX_HOME || path.join(os.homedir(), '.codex')
 const db = new DatabaseSync(path.join(home, 'pirten-replay', 'history.sqlite'), {readOnly:true})
@@ -33,7 +36,7 @@ function checkMarkers(row) {
   const text = markers.join('\n')
   const body = {input:[{type:'function_call_output', output:text}]}
   const ctx = {agent:'codex', protocol:'responses', provider:{id:row.provider},
-    options:{providers:[row.provider], protectTools:true}}
+    session:row.session, options:{providers:[row.provider], protectTools:true}}
   onProvider(body, ctx)
   const output = body.input[0].output
   assert.ok(output === text, 'Lost native mapping on route ' + row.route)
@@ -63,8 +66,9 @@ function checkAttempts() {
     const match = candidate(row, Date.parse(row.t) + Number(row.ms), row.provider)
     if (match) {
       assert.ok(row.status === 400 && row.upstream_status === 400 && row.agent === 'codex' &&
-        !row.kind && row.ep === '/v1/responses' && match.id === row.session, 'Unexpected handoff candidate')
-    } else if (!row.kind && ['turn_limit','context_limit'].includes(event.category) && row.session?.[14] === '7') {
+        !row.kind && row.ep.split(' → ')[0] === '/v1/responses' && match.id === row.session, 'Unexpected handoff candidate')
+    // The plugin's own review requests (agent pirten_guard) are never continued.
+    } else if (!row.kind && row.agent === 'codex' && ['turn_limit','context_limit'].includes(event.category) && row.session?.[14] === '7') {
       assert.fail('Missed local limit candidate on route ' + row.route_id)
     }
   }
@@ -72,14 +76,27 @@ function checkAttempts() {
   return attempts
 }
 
+const same = (a, b) => JSON.stringify(a) === JSON.stringify(b)
+
 function replay(input, instructions, session, provider) {
   // Rebuild the pre-masking view. Never carry a middleware edit to the next prefix.
   const body = {input:structuredClone(input), instructions}
-  const ctx = {agent:'codex', protocol:'responses', session, provider:{id:provider},
+  const ctx = {agent:'codex', protocol:'responses', session: asNew ? newThread : session, provider:{id:provider},
     options:{providers:[provider], protectTools:true, enabled:true, protectMagpie}}
   const result = onProvider(body, ctx)
   const output = (result || body).input
   assert.equal(output.length, input.length)
+  // The same history must come out the same way every time it is sent.
+  const again = {input:structuredClone(input), instructions}
+  assert.ok(same((onProvider(again, ctx) || again).input, output), 'Unstable output in ' + session)
+  // protectMagpie rewrites every field by design, so only check without it.
+  if (asNew && !protectMagpie) {
+    for (let i = 0; i < input.length; i++) {
+      if (['function_call', 'custom_tool_call'].includes(input[i].type) || input[i].role === 'assistant') {
+        assert.ok(same(output[i], input[i]), 'Model output rewritten in ' + session)
+      }
+    }
+  }
   for (let i = 0; i < input.length; i++) {
     const item = input[i]
     const next = output[i]
@@ -159,4 +176,4 @@ try {
   db.close()
 }
 console.table(Object.fromEntries([...labels].map(([label, counts]) => [label || 'success', counts])))
-console.log('Offline middleware replay, historical outcomes only', {protectMagpie, ...stats})
+console.log('Offline middleware replay, historical outcomes only', {protectMagpie, asNew, ...stats})

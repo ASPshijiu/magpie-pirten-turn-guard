@@ -1,11 +1,10 @@
-"""Send the handoff directly or wait for an optional branch query in the same Codex thread."""
+"""Continue in the same Codex window: /resume a prepared thread, or /new and type the handoff."""
 
 import ctypes as ct
 from datetime import datetime
 import json
 import os
 import re
-import subprocess
 import sys
 import time
 import unicodedata
@@ -16,6 +15,7 @@ kernel = ct.WinDLL("kernel32", use_last_error=True)
 kernel.CreateFileW.restype = w.HANDLE
 rm = ct.WinDLL("rstrtmgr")
 UUID = re.compile(r"[a-f0-9]{8}-[a-f0-9]{4}-7[a-f0-9]{3}-[a-f0-9]{4}-[a-f0-9]{12}")
+RESUME_UNCONFIRMED = 9  # /resume was submitted but the thread did not load here
 UNAVAILABLE = 10
 BUSY = 11
 NEW_ECHO_TIMEOUT = 13
@@ -32,7 +32,7 @@ NOT_EMPTY = 22
 NO_LIMIT = 23
 CHANGED = 24
 NOT_FOCUSED = 25
-BACKGROUND = 28  # source still open, no keystrokes sent, use an independent tab
+BACKGROUND = 28  # source still open, no keystrokes sent, the composer is not ours to type in
 ATTACH_RETRY = 29
 DIVIDERS = "│┃║▏▕"
 SIDEBAR_HINT = "ctrl+x a focus Command Center"
@@ -130,6 +130,9 @@ def io_failure(stage, code, before_input=False):
     return (40 if before_input else 30) + IO_STAGES[stage]
 
 
+typing_claimed = False  # set once this process may have sent a key
+
+
 def attached(pid):
     ids = (w.DWORD * 64)()
     count = kernel.GetConsoleProcessList(ids, len(ids))
@@ -201,8 +204,6 @@ def screen(expected=None):
                 raise
             cursor.visible = True
         left, top, right, bottom = info.window
-        # The fresh-thread title and directory are at the top of the viewport.
-        top = max(top, bottom - 119)
         rows = read_rows(handle, left, top, right - left + 1, bottom)
         after = ScreenInfo()
         checked("geometry", kernel.GetConsoleScreenBufferInfo, handle, ct.byref(after))
@@ -272,6 +273,11 @@ def native_status(line):
     return re.fullmatch(r"GPT-[\w. -]+ · [\w. -]+ · .+", line.strip())
 
 
+BARE_ROUTE = re.compile(r"[\w.-]+(?:/[\w.-]+)+")
+# The row can wrap right after a separator.
+MODEL_STATUS = re.compile(r"(?:→\s*)?[\w.-]+(?:/[\w.-]+)+(?: [a-z]+)? ·(?: .+)?")
+
+
 def known_status_row(line):
     """When inferring the input position, account for every row below it."""
     text = line.strip()
@@ -283,6 +289,50 @@ def known_status_row(line):
             or re.fullmatch(r"(?:→\s*)?[\w.-]+(?:/[\w.-]+)+", text)
             or (re.match(r"(?:→\s*)?workbuddy(?:-ai)?(?:/\S+)?\s+", text, re.I)
                 and re.search(r"\bcredits\s+\d+(?:\.\d+)?(?:%|/\d+)", text, re.I)))
+
+
+def status_rows(lines):
+    """known_status_row() for every line, allowing Codex's own model status row
+    ("provider/model effort · directory · title") and its wrapped remainder."""
+    wrapped = False
+    for line in lines:
+        text = line.strip()
+        if MODEL_STATUS.fullmatch(text):
+            wrapped = True
+        elif not text:
+            wrapped = False
+        elif not wrapped and not known_status_row(line):
+            return False
+    return True
+
+
+def status_heads(lines):
+    """Footer lines without the wrapped remainder of a model status row."""
+    wrapped = False
+    for line in lines:
+        text = line.strip()
+        if not text:
+            wrapped = False
+        elif MODEL_STATUS.fullmatch(text):
+            wrapped = True
+        elif wrapped and (BARE_ROUTE.fullmatch(text) or not known_status_row(line)):
+            continue
+        else:
+            wrapped = False
+        yield line
+
+
+def wrapped_status(footer):
+    """One unbroken block under the composer whose model row wrapped. Blank
+    padding or anything else in a tall footer does not qualify."""
+    body = footer[1:] if footer and not footer[0].strip() else footer
+    block = []
+    for line in body:
+        if not line.strip():
+            break
+        block.append(line)
+    return (len(block) == sum(bool(line.strip()) for line in footer) and len(block) <= 4
+            and len(list(status_heads(block))) < len(block) and status_rows(block))
 
 
 def parked_composer(x, rows, footer, expected=None):
@@ -300,7 +350,7 @@ def parked_composer(x, rows, footer, expected=None):
     end = start + 1
     while end < len(pane) and pane[end].strip():
         end += 1
-    if not all(known_status_row(line) for line in pane[end:]):
+    if not status_rows(pane[end:]):
         return None
     caret = pane[start].index("›") + (6 if expected == "/new" else 2)
     if expected == "/new":
@@ -327,7 +377,7 @@ def composer_frame(x, rows, footer, visible, expected=None):
     unfocused = -1, rows, footer
     if not pane or pane_x < 0:
         return unfocused
-    if not all(known_status_row(line) for line in status):
+    if not status_rows(status):
         return unfocused
     # Only after this helper typed something. The slash menu and a filled
     # composer hide the idle sidebar shortcut. Keep the strict idle checks
@@ -412,7 +462,7 @@ def unfocused_target(frame):
     if browsing is None or not stopped:
         return LAYOUT
     status = [line for line in lines[start + 1:browsing] if line.strip()]
-    if not status or not all(known_status_row(line) for line in status):
+    if not status or not status_rows(status):
         return LAYOUT
     return BACKGROUND
 
@@ -423,9 +473,10 @@ def composer_status(frame, model, expected=None, check_error=False):
         return NOT_FOCUSED
     # Only a model label at the start of a status row identifies the model.
     # Quota text, shortcuts and directory names may also contain slashes.
-    if not rows or any(line.strip() for line in footer[4:]):
+    # A narrow pane wraps the model status row to three lines.
+    if not rows or (any(line.strip() for line in footer[4:]) and not wrapped_status(footer)):
         return LAYOUT
-    for line in footer:
+    for line in status_heads(footer):
         label = re.match(r"^\s*(?:→\s*)?([\w.-]+(?:/[\w.-]+)+)(?=\s|$)", line)
         if label and label[1] != model and not re.fullmatch(r"\d+/\d+", label[1]):
             # quota_line can report a background memory job in the same
@@ -532,7 +583,7 @@ def extended_idle_footer(frame, model):
     status = [line.strip() for line in footer if line.strip()]
     if not 1 <= len(status) <= 4:
         return False
-    if not all(known_status_row(line) for line in status):
+    if not status_rows(status):
         return False
     # Keep the standard caret, error and model checks. Only remove vertical padding.
     return any(classic_footer(line) for line in status) and composer_status(
@@ -600,8 +651,10 @@ def send(pid, text):
     # The attached console handles the input even when another tab has focus.
     handle = w.HANDLE(checked("input", kernel.CreateFileW, "CONIN$", CONSOLE_ACCESS, 3, None, 3, 0, None))
     try:
+        # A key event carries one UTF-16 code unit; split characters outside the BMP.
+        raw = text.encode("utf-16-le", "surrogatepass")
         events = []
-        for char in text:
+        for char in (chr(int.from_bytes(raw[i:i + 2], "little")) for i in range(0, len(raw), 2)):
             code = 13 if char == "\r" else 0xE7
             events.extend(Key(1, down, 1, code, 0, char, 0) for down in (True, False))
         records = (Key * len(events))(*events)
@@ -658,7 +711,7 @@ def welcome_page(frame, cwd):
             header.append(line)
     else:
         return False
-    if (len(header) < 2 or not re.fullmatch(r">_ OpenAI Codex \(v[\d.]+\)", header[0])
+    if (len(header) < 2 or not re.fullmatch(r">_ OpenAI Codex \(v[\w.+-]+\)", header[0])
             or not same_directory(header[1], cwd)):
         return False
     # Tips and warnings below the header vary from run to run. A thread with
@@ -676,7 +729,7 @@ def welcome_below_cursor(frame, cwd, model, expected):
     while end < len(below) and below[end].strip():
         end += 1
     pane, status = rows + below[:end], below[end:]
-    if not all(known_status_row(line) for line in status):
+    if not status_rows(status):
         return False
     intact = (end == start + 1 and below[start].strip() == "› Ask Codex to do anything"
               if expected is None else matches_echo(pane, expected))
@@ -712,7 +765,7 @@ def input_status(pid, locks, lock, model, current, expected=None, replacement=No
             if not welcome_page(frame, replacement["cwd"]):
                 return NEW_WRITER_TIMEOUT
             if (composer_status(frame, model) != 0
-                    or not all(known_status_row(line) for line in conversation(frame)[2])):
+                    or not status_rows(conversation(frame)[2])):
                 return NEW_THREAD_ACTIVE
             peers.update(extra)
             rechecking = True
@@ -736,7 +789,7 @@ def input_status(pid, locks, lock, model, current, expected=None, replacement=No
             status = composer_status(frame, model, expected)
             if status == 0:
                 # A returned caret can be on the first line of a changed draft.
-                if (rechecking or peers) and not all(known_status_row(line) for line in conversation(frame)[2]):
+                if (rechecking or peers) and not status_rows(conversation(frame)[2]):
                     return NEW_COMPOSER_TIMEOUT
                 return 0
             if status != NOT_FOCUSED or time.monotonic() >= deadline:
@@ -746,7 +799,7 @@ def input_status(pid, locks, lock, model, current, expected=None, replacement=No
             _, rows, footer = conversation(frame)
             intact = (rows and rows[-1].strip() == "› Ask Codex to do anything"
                       if expected is None else matches_echo(rows, expected))
-            if not intact or not all(known_status_row(line) for line in footer):
+            if not intact or not status_rows(footer):
                 return NEW_COMPOSER_TIMEOUT
             if not require_welcome and replacement and welcome_page(frame, replacement.get("cwd")):
                 require_welcome = True
@@ -808,7 +861,7 @@ def branch_state(file, sid, model, question):
             elif event["type"] == "response_item" and kind == "message" and data.get("role") == "user":
                 parts = [part.get("text", "").strip() for part in data.get("content", [])]
                 text = "\n".join(part for part in parts if not re.match(
-                    r"^(?:# AGENTS\.md instructions(?: for |\s*<INSTRUCTIONS>)|<environment_context>)", part
+                    r"^(?:# AGENTS\.md instructions(?: for |\s*<INSTRUCTIONS>)|<environment_context>|<turn_aborted>|<subagent_notification>|<external_browser_tabs)", part
                 )).strip()
                 if not text and not any(part.get("type") == "input_image" for part in data.get("content", [])):
                     continue
@@ -931,8 +984,69 @@ def finish_replacement(pid, locks, new_lock, model, prompt, question, marker=Non
     return queued_handoff(pid, new_lock, model, question, prompt)
 
 
+def resume_echoed(frame, command):
+    """The composer holds exactly the command, with only status rows below it."""
+    _, rows, footer = conversation(frame)
+    lines = rows + footer
+    start = next((i for i in reversed(range(len(lines))) if lines[i].lstrip().startswith("› ")), None)
+    if start is None:
+        return False
+    end = start + 1
+    while end < len(lines) and lines[end].strip():
+        end += 1
+    typed = lines[start].lstrip()[2:] + "".join(lines[start + 1:end])
+    return "".join(typed.split()) == "".join(command.split()) and status_rows(lines[end:])
+
+
+def resume_picker(frame):
+    """Only confirm /resume's directory question with the session directory highlighted."""
+    _, rows, footer = conversation(frame)
+    lines = [" ".join(row.split()) for row in rows + footer if row.strip()]
+    return (bool(lines) and lines[-1].startswith("enter continue") and "Working directory · resume" in lines
+            and any(line.startswith("› 1. Use session directory (") for line in lines))
+
+
+def resume_successor(pid, locks, model, successor, current):
+    """Show the prepared thread in this window. Codex then runs its queued handoff."""
+    target = locks / (successor + ".lock")
+    owner = codex_owner(target)
+    if owner:
+        return 0 if owner == pid else NEW_THREAD_ACTIVE
+    if not current():
+        return CHANGED
+    status = composer_status(screen(), model, check_error=True)
+    if status:
+        return status
+    if not claim_typing():
+        return CHANGED
+    command = "/resume " + successor
+    send(pid, command)
+    if not wait_for(lambda: resume_echoed(screen(command), command), 6):
+        return HANDOFF_UNCONFIRMED
+    time.sleep(0.25)
+    if not current() or not resume_echoed(screen(command), command):
+        return HANDOFF_UNCONFIRMED
+    send(pid, "\r")
+    confirmed = False
+
+    def loaded():
+        nonlocal confirmed
+        if codex_owner(target) == pid:
+            return True
+        if not confirmed and attached(pid) and resume_picker(screen()):
+            time.sleep(0.15)
+            if attached(pid) and resume_picker(screen()):
+                send(pid, "\r")
+                confirmed = True
+        return None
+
+    return 0 if wait_for(loaded, 30) else RESUME_UNCONFIRMED
+
+
 def claim_typing():
     """Only one helper may type. A missing marker means another already did."""
+    global typing_claimed
+    typing_claimed = True
     marker = os.environ.get("PIRTEN_GUARD_UNSENT")
     if not marker:
         return True
@@ -990,39 +1104,6 @@ def switch(pid, locks, model, prompt, still_current=lambda: True, *, question=No
     return finish_replacement(pid, locks, new_lock, model, prompt, question, marker, brief=brief)
 
 
-def new_tab(command, locks, model, question, prompt):
-    # Windows Terminal starts this helper in its new console. Codex inherits it.
-    # The CLI may run via node, so bind to the writer in this console only.
-    before = set(locks.glob("*.lock"))
-    child = subprocess.Popen([*command, question])
-
-    try:
-        deadline = time.monotonic() + 30
-        while child.poll() is None and time.monotonic() < deadline:
-            created = set(locks.glob("*.lock")) - before
-            targets = []
-            for lock in created:
-                if UUID.fullmatch(lock.stem):
-                    pid = codex_owner(lock)
-                    if pid and attached(pid):
-                        targets.append((pid, lock))
-            if targets:
-                if len(targets) == 1:
-                    pid, lock = targets[0]
-                    queued_handoff(pid, lock, model, question, prompt)
-                break
-            time.sleep(0.2)
-    except (OSError, ValueError, KeyboardInterrupt):
-        # Leave the interactive Codex process in control if the queue was cancelled.
-        pass
-    while child.poll() is None:
-        try:
-            child.wait()
-        except KeyboardInterrupt:
-            continue
-    return child.returncode
-
-
 def rollout_paths(home, sid):
     created = datetime.fromtimestamp(int(sid.replace("-", "")[:12], 16) / 1000)
     folder = home / "sessions" / created.strftime("%Y/%m/%d")
@@ -1075,7 +1156,7 @@ def report_frame(pid, model, reason):
             and composer_status(frame, model, check_error=True) == NOT_FOCUSED):
         if history_navigation(rows, footer) is not None:
             cause = "history"
-        elif not all(known_status_row(line) for line in footer):
+        elif not status_rows(footer):
             cause = "footer"
         elif x < 0:
             cause = "hidden"
@@ -1085,7 +1166,7 @@ def report_frame(pid, model, reason):
     print(shape, file=sys.stderr, flush=True)
 
 
-def main(saved, model, prompt, question=None, command=()):
+def main(saved, model, prompt, question=None):
     sid = saved.parent.name
     if not UUID.fullmatch(sid) or saved.name != "brief.json" or saved.parents[1].name != "pirten-handoff":
         return BUSY
@@ -1097,16 +1178,17 @@ def main(saved, model, prompt, question=None, command=()):
     if brief["source"] != sid:
         return BUSY
     locks = saved.parents[2] / "thread-writer-locks"
-    if command:
-        return new_tab(command, locks, model, question, prompt)
     rollout = source_rollout(saved.parents[2], sid)
     if not rollout:
         return UNAVAILABLE
     version = rollout_version(rollout)
     if brief.get("sourceBytes", version[0]) != version[0]:
         return CHANGED
+    successor = os.environ.get("PIRTEN_GUARD_SUCCESSOR")
     marker = saved.parents[1] / (sid + ".waiting.json")
     resume = os.environ.get("PIRTEN_GUARD_RESUME")
+    if successor and (not UUID.fullmatch(successor) or successor == sid or resume):
+        return BUSY
     if resume:
         pending = json.loads(resume)
         target = pending["target"]
@@ -1130,7 +1212,8 @@ def main(saved, model, prompt, question=None, command=()):
             marker = None
     kernel.FreeConsole()
     if not kernel.AttachConsole(pid):
-        return ATTACH_RETRY
+        # An elevated or vanished console never attaches, so do not wait for it.
+        return UNAVAILABLE if ct.get_last_error() in (5, 87) else ATTACH_RETRY
     try:
         if resume:
             return finish_replacement(pid, locks, new_lock, model, prompt, question, marker, resume, brief)
@@ -1142,6 +1225,18 @@ def main(saved, model, prompt, question=None, command=()):
                 and codex_owner(rollout) == pid
                 and rollout_version(rollout) == version
             )
+
+        if successor:
+            # /resume keeps the thread's own model and replaces only the view,
+            # so neither the default route nor other writers matter here.
+            try:
+                reason = wait_for_composer(pid, model, rollout, version)
+            except ConsoleError as exc:
+                return io_failure(exc.stage, exc.code, before_input=True)
+            if reason:
+                report_frame(pid, model, reason)
+                return reason
+            return resume_successor(pid, locks, model, successor, still_current)
 
         same_route = default_route_matches(saved.parents[2], model)
         try:
@@ -1163,9 +1258,12 @@ def main(saved, model, prompt, question=None, command=()):
 if __name__ == "__main__":
     question = sys.argv[4] if len(sys.argv) > 4 else None
     try:
-        status = main(Path(sys.argv[1]), sys.argv[2], sys.argv[3], question, sys.argv[5:])
+        status = main(Path(sys.argv[1]), sys.argv[2], sys.argv[3], question)
     except ConsoleError as exc:
-        status = io_failure(exc.stage, exc.code)
+        status = io_failure(exc.stage, exc.code, before_input=not typing_claimed)
+    except RuntimeError:
+        # Codex closed or took only part of the input, after the first key.
+        status = HANDOFF_UNCONFIRMED
     except OSError as exc:
         status = io_failure("file", getattr(exc, "winerror", None) or 0)
     sys.exit(status)
