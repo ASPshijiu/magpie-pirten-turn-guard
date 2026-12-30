@@ -236,7 +236,8 @@ test('Belay 只在独立授权并核实摘要、原失败轮次和接手回执�
     assert.fail(reason+' '+logs.join(','))
   }
   const delayed=['late-exit','long-wait','reload','race','cancel-wait','config-changed','reader-continued','reader-missing',
-    'chain','wrong-chain','no-chain','prior-turn','wrong-owner']
+    'chain','wrong-chain','no-chain','prior-turn','wrong-owner',
+    'middle-limit','middle-compact','middle-fault','middle-unconfirmed','middle-queued','middle-wrong-prompt','middle-resumed','middle-cycle']
   for(const reason of ['ok','working',...delayed,'branch','default','disable','disabled-at-launch','config-off',
     'cancel','manual','resume','changed','new-segment','queued','questions','goal','background','unknown',
     'failed-child','later-turn','wrong-child-turn','changed-entry','other-reader','changed-prompt','changed-brief','wrong-token',
@@ -320,6 +321,27 @@ test('Belay 只在独立授权并核实摘要、原失败轮次和接手回执�
       if(reason==='cancel-wait')start(id)
       if(reason==='config-changed')await writeFile(config,'{"disabled":true}')
       if(reason==='reader-missing')child.provider_session_id=id
+      if(reason.startsWith('middle-')){
+        // A 的命令先退出。B 也到达上限，已交给 C，但 B 还在等自己的命令。
+        const successor=reader.slice(0,-1)+'4'
+        const last={...child,id:'00000000-0000-4000-8000-000000000003',provider_session_id:successor,status:'working'}
+        threads.push(last)
+        child.status='error'
+        child.background_tasks=[{entry:'another-command'}]
+        child.last_turn={status:'failed',fault:{text:reason==='middle-fault'?'network':reason==='middle-compact'?compact:limit}}
+        nextLog.at(-1).body.status='failed'
+        if(reason==='middle-queued')child.queue=[{}]
+        if(reason==='middle-resumed')nextLog.push({turn:1,body:{type:'user',provider_turn:'other'}})
+        const folder=path.join(home,'pirten-handoff',reader)
+        await mkdir(folder)
+        const prompt=promptFor(reader,path.join(folder,'brief.json'))
+        const follow=[{session_id:last.id,turn:0,body:{type:'user',provider_turn:'second',
+          text:reason==='middle-wrong-prompt'?'其他任务':prompt}}]
+        const entries=api.entries
+        api.entries=(ws,sid)=>sid===last.id?follow:entries(ws,sid)
+        if(reason!=='middle-unconfirmed')await writeFile(path.join(folder,'launch.lock'),
+          JSON.stringify({reader:reason==='middle-cycle'?id:successor,digest:'b'.repeat(64)}),{mode:0o600})
+      }
       if(reason.endsWith('chain')){
         const successor=reader.slice(0,-1)+'4'
         child.id='00000000-0000-4000-8000-000000000003'
@@ -347,7 +369,8 @@ test('Belay 只在独立授权并核实摘要、原失败轮次和接手回执�
       await tick(guard,5001)
       await until(async()=>!(await queue.pending()).length,reason)
     }
-    const removed=['ok','working','late-exit','branch','long-wait','reload','race','reader-continued','chain','prior-turn'].includes(reason)
+    const removed=['ok','working','late-exit','branch','long-wait','reload','race','reader-continued','chain','prior-turn',
+      'middle-limit','middle-compact'].includes(reason)
     if(reason==='manual')await until(()=>logs.includes('belay-source-gone'),reason)
     const uncertain=['lost-response','not-deleted'].includes(reason)
     if(removed||uncertain)await until(()=>logs.includes(removed?'belay-deleted':'belay-delete-unconfirmed'),reason)
@@ -359,6 +382,7 @@ test('Belay 只在独立授权并核实摘要、原失败轮次和接手回执�
     for(let i=0;i<30;i++)await new Promise(resolve=>setImmediate(resolve))
     assert.deepEqual(writes.filter(x=>x[0]==='delete'),removed||uncertain?[['delete','project-a',original.id]]:[],reason)
     assert.ok(threads.includes(child),reason)
+    if(reason.startsWith('middle-'))assert.equal(threads.length,removed?2:3,reason)
     options.enabled=false;start(reader)
   }
 })

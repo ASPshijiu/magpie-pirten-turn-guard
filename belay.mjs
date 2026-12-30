@@ -188,53 +188,43 @@ export async function launchBelay(turn,brief,saved,options) {
   }
 }
 
-// 等待期间接手会话可能再次到达上限并已被删除。只沿已确认的交接收据
-// 查找同一工作区内仍在执行的后继，不能用项目名或相似标题替代凭证。
-async function nextReader(home,client,ticket,list) {
-  const seen=new Set([ticket.source])
-  let parent=ticket.reader
-  while (!seen.has(parent)) {
-    seen.add(parent)
-    const dir=path.join(home,'pirten-handoff',parent)
-    const {reader,digest}=JSON.parse(await localFile(path.join(dir,'launch.lock')))
-    if (!sessionId.test(reader) || seen.has(reader) || !/^[0-9a-f]{64}$/.test(digest)) return
-    const matches=list.filter(s=>s.provider_session_id===reader)
-    if (matches.length>1) return
-    const child=matches[0]
-    if (child) {
-      const entries=await client.entries(ticket.belay.ws,child.id)
-      const prompt=promptFor(parent,path.join(dir,'brief.json'))
-      if (!entries.some(e=>e.session_id===child.id && e.body?.type==='user' && e.body.provider_turn && e.body.text===prompt)) return
-      return child
-    }
-    parent=reader
-  }
-}
-
-// 首次确认时提示必须仍是接手的当前轮次。长命令退出后允许已经成功
-// 完成交接的会话继续其他轮次，仍需核对原始消息。
+// 原会话和中间会话的命令可能以任意顺序退出。只有首次接手已经核实，
+// 才能沿收据寻找后继。中间会话还在时，必须核对交接消息和限额失败轮次。
 async function readerAccepted(home,client,ticket) {
   const {source,reader,readerTurn,cwd,belay:proof}=ticket
   const {ws,readerId,entryId,entryTurn,settings}=proof
   const list=await client.sessions(ws)
-  const matches=list.filter(s=>s.provider_session_id===reader)
-  if (matches.length>1) return
-  let child=matches[0]
-  if (child) {
-    if (child.id!==readerId) return
-    const entries=await client.entries(ws,readerId)
-    const sent=entries.find(e=>e.id===entryId)
-    if (!sent || sent.session_id!==readerId || sent.turn!==entryTurn || sent.body?.type!=='user' ||
-        sent.body.provider_turn!==readerTurn || sent.body.text!==promptFor(source,path.join(home,'pirten-handoff',source,'brief.json'))) return
-    if (entries.at(-1)?.turn!==entryTurn || entries.findLast(e=>e.body?.type==='user')!==sent) {
-      if (!ticket.verifiedReader || !entries.some(e=>e.turn===entryTurn && e.body?.type==='turn' && e.body.status==='completed')) return
+  const follow=ticket.verifiedReader && ticket.runningCommands?.length>0
+  const seen=new Set([source])
+  let parent=source, current=reader
+  while (!seen.has(current)) {
+    seen.add(current)
+    const matches=list.filter(s=>s.provider_session_id===current)
+    if (matches.length>1) return
+    const child=matches[0]
+    if (child) {
+      const direct=current===reader
+      if ((direct && child.id!==readerId) || !eligible(child,{cwd,model:settings.model}) || !sameSettings(child,proof)) return
+      const entries=await client.entries(ws,child.id)
+      const prompt=promptFor(parent,path.join(home,'pirten-handoff',parent,'brief.json'))
+      const sent=entries.find(e=>e.session_id===child.id && e.body?.type==='user' && e.body.provider_turn && e.body.text===prompt &&
+        (!direct || (e.id===entryId && e.turn===entryTurn && e.body.provider_turn===readerTurn)))
+      if (!sent) return
+      const last=entries.at(-1), user=entries.findLast(e=>e.body?.type==='user')
+      if (last.turn!==sent.turn || user!==sent) {
+        if (!follow || !entries.some(e=>e.turn===sent.turn && e.body?.type==='turn' && e.body.status==='completed')) return
+      }
+      if (child.status==='working' || (child.status==='idle' && child.last_turn?.status==='completed')) return child
+      const fault=child.last_turn?.fault?.text
+      if (child.status!=='error' || child.last_turn?.status!=='failed' || last.body?.type!=='turn' || last.body.status!=='failed' ||
+          user!==sent || sent.turn!==last.turn || !(handoffError(fault) || handoffError(fault,'compact'))) return
     }
-  } else if (ticket.verifiedReader && ticket.runningCommands?.length) {
-    child=await nextReader(home,client,ticket,list)
+    if (!follow) return
+    parent=current
+    const receipt=JSON.parse(await localFile(path.join(home,'pirten-handoff',parent,'launch.lock')))
+    if (typeof receipt.reader!=='string' || !sessionId.test(receipt.reader) || !/^[0-9a-f]{64}$/.test(receipt.digest)) return
+    current=receipt.reader
   }
-  if (!eligible(child,{cwd,model:settings.model}) || !sameSettings(child,proof) ||
-      !(child.status==='working' || (child.status==='idle' && child.last_turn?.status==='completed'))) return
-  return child
 }
 
 // 只有在收到真实交接回执后才登记等待。恢复时再次确认两边的身份与原失败轮次。
