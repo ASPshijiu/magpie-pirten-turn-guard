@@ -1,9 +1,10 @@
 const onMac = /Mac/i.test(navigator.platform || navigator.userAgent)
 document.querySelectorAll(onMac ? '.windows' : '.mac').forEach(item => { item.hidden = true })
-if (onMac) document.querySelector('h1').textContent = 'Pirten百轮守护 · CodexHost'
+if (onMac) document.querySelector('h1').textContent = 'Pirten百轮守护 · CodexHost / Belay'
 
 const fields = document.querySelector('fieldset')
 const enabled = document.querySelector('#enabled')
+const belay = document.querySelector('#belay')
 const protectTools = document.querySelector('#protect-tools')
 const askBranch = document.querySelector('#askBranch')
 const continueGoal = document.querySelector('#continueGoal')
@@ -22,6 +23,7 @@ function selected() {
 
 function render() {
   enabled.checked = options.enabled !== false
+  if (belay) belay.checked = options.belay === true
   if (protectTools) protectTools.checked = options.protectTools !== false
   askBranch.checked = options.askBranch === true
   askBranch.disabled = !enabled.checked
@@ -113,6 +115,7 @@ async function save(next) {
 
 fields.addEventListener('change', () => {
   save({ ...options, enabled: enabled.checked, askBranch: askBranch.checked, archiveOriginal: archiveOriginal.checked,
+    ...(belay ? {belay: belay.checked} : {}),
     continueGoal: continueGoal.checked,
     protectTools: protectTools ? protectTools.checked : options.protectTools !== false,
     delaySeconds: Number(delay.value), tabMode: tabMode.value })

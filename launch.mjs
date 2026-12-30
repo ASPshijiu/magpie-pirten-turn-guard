@@ -7,6 +7,7 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { branchPrompt, findRollout, isModelRoute, promptFor, readHandoff } from './handoff.mjs'
 import { archiveChannel, launchCodexHost, sourceGoal } from './codexhost.mjs'
+import { launchBelay } from './belay.mjs'
 
 const helper = fileURLToPath(new URL('./same_tab.py', import.meta.url))
 const python = path.join(process.env.SystemRoot || 'C:\\Windows', 'py.exe')
@@ -204,12 +205,17 @@ export async function launchPending(turn, brief, saved, options, launch = launch
   return 'background-tab'
 }
 
-export async function transfer(home, request, launch = request.target === 'codexhost' ? launchCodexHost : launchPending, connect = archiveChannel) {
-  const file = await findRollout(home, request.id)
+export async function transfer(home, request, launch, connect = archiveChannel) {
+  const belay = request.target === 'belay'
+  launch ??= belay ? launchBelay : request.target === 'codexhost' ? launchCodexHost : launchPending
+  const file = await findRollout(home, request.id, request.target)
   if (!file) return 'missing'
   const result = await readHandoff(home, file, request)
   if (!result) return 'skipped'
   const { turn, brief } = result
+  if (belay && (result.goal.triggered || result.goal.updated || result.goal.status && result.goal.status !== 'complete')) {
+    return 'belay-goal-stopped'
+  }
   let { version, sourceDigest, runningCommands } = result
   if (!(await stat(brief.cwd)).isDirectory()) return 'missing-directory'
   const goal = request.target === 'codexhost'
@@ -226,7 +232,7 @@ export async function transfer(home, request, launch = request.target === 'codex
     // cleanupReadBrief may already have replaced the PID with the receipt
     // for a reader that took over while this attempt was waiting.
     if (await readFile(lock, 'utf8') !== owner) return
-    if (request.target === 'codexhost') {
+    if (request.target === 'codexhost' || belay) {
       if (!rejected && !existsSync(unsentMarker(saved))) return
       await rm(saved, { force: true })
     }
@@ -264,6 +270,7 @@ export async function transfer(home, request, launch = request.target === 'codex
         (!request.active || request.active())
     }
     async function current() {
+      if (belay && await findRollout(home, request.id, 'belay') !== file) return false
       const info = await stat(file)
       if (info.size > version.size) return refresh()
       return info.size === version.size && info.mtimeMs === version.mtimeMs &&
@@ -299,11 +306,12 @@ export async function transfer(home, request, launch = request.target === 'codex
         reader, readerTurn, ...(goal ? { goal } : {}) })
     }
     const status = await launch(turn, brief, saved, { provider: request.provider, tabMode: request.tabMode, askBranch: request.askBranch === true,
+      ...(belay ? {belayConnect:request.belayConnect,kind:request.kind} : {}),
       current, refresh, backgroundCurrent, claimTab, onHandoff, saveBrief,
       questionTurns: result.questionTurns, connect: () => connect(home) })
     const helperFailure = typeof status === 'string' && /^(?:terminal-io-|helper-)/.test(status)
     const rejected = request.target === 'codexhost' && /^codexhost-start-rejected-/.test(status)
-    if (rejected || status === 'busy' || status === 'codexhost-unavailable' || status === 'codexhost-question-pending' ||
+    if (belay || rejected || status === 'busy' || status === 'codexhost-unavailable' || status === 'codexhost-question-pending' ||
         helperFailure || [...switchFailures.values()].includes(status)) {
       await release(rejected)
     }

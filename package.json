@@ -3,23 +3,23 @@
   "version": "1.8.10-codexhost.7",
   "private": true,
   "type": "module",
-  "description": "Pirten百轮守护 · macOS CodexHost 和 Windows Codex CLI 百次调用和 250K 上下文上限自动接续。",
-  "keywords": ["codexhost", "macos", "magpie-plugin", "magpie", "pirten", "codex", "windows-terminal"],
+  "description": "Pirten百轮守护 · macOS CodexHost、Belay 和 Windows Codex CLI 百次调用和 250K 上下文上限自动接续。",
+  "keywords": ["codexhost", "belay", "macos", "magpie-plugin", "magpie", "pirten", "codex", "windows-terminal"],
   "repository": {
     "type": "git",
     "url": "https://github.com/jliushi/magpie-pirten-turn-guard.git"
   },
-  "files": ["pirten.hooks.mjs", "privacy.middleware.mjs", "handoff.mjs", "launch.mjs", "codexhost.mjs", "same_tab.py", "page/index.html", "page/providers.html", "page/settings.js", "page/settings.css", "README.md"],
+  "files": ["pirten.hooks.mjs", "privacy.middleware.mjs", "handoff.mjs", "launch.mjs", "codexhost.mjs", "same_tab.py", "page/index.html", "page/providers.html", "page/settings.js", "page/settings.css", "README.md", "belay.mjs"],
   "magpie": {
     "name": "Pirten百轮守护 · CodexHost",
     "summary": {
-      "zh": "百次调用或 250K 上限后自动接续。Mac 上也支持压缩被拒时接续，可选目标模式、分支查询和自动归档。",
-      "en": "Continue at the 100-call or 250K limit. On Mac, also handle explicit compaction refusals, with optional native goal continuation, Git branch checks and archiving."
+      "zh": "在原客户端接续 Codex 会话。Mac 支持 CodexHost 和 Belay，目标接续和自动归档仅适用于 CodexHost。",
+      "en": "Continue Codex sessions in CodexHost or Belay on Mac, or in Codex CLI on Windows. Goals and archiving are available in CodexHost."
     },
     "hooks": "./pirten.hooks.mjs",
     "middleware": "./privacy.middleware.mjs",
     "permissions": ["providers:list"],
-    "options": { "enabled": true, "providers": [], "delaySeconds": 3, "tabMode": "same", "askBranch": false, "continueGoal": false, "archiveOriginal": false, "protectTools": true },
+    "options": { "enabled": true, "providers": [], "delaySeconds": 3, "tabMode": "same", "askBranch": false, "continueGoal": false, "archiveOriginal": false, "protectTools": true, "belay": false },
     "page": {
       "title": "Pirten百轮守护 · CodexHost",
       "titles": { "zh": "Pirten百轮守护 · CodexHost", "zh-TW": "Pirten百輪守護 · CodexHost" },

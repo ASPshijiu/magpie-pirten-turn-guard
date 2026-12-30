@@ -1,0 +1,226 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import {appendFile, mkdir, mkdtemp, readFile, realpath, rm, writeFile} from 'node:fs/promises'
+import path from 'node:path'
+import os from 'node:os'
+import {branchPrompt, candidate, cleanupReadBrief, findRollout, promptFor, readHandoff} from '../handoff.mjs'
+import {createGuard} from '../pirten.hooks.mjs'
+import {onProvider} from '../privacy.middleware.mjs'
+import {transfer} from '../launch.mjs'
+
+const date = new Date(2026,11,30,13)
+const stamp = date.getTime().toString(16).padStart(12,'0')
+const id = stamp.slice(0,8)+'-'+stamp.slice(8)+'-7000-8000-000000000011'
+const reader = id.slice(0,-1)+'2'
+const model = 'pirten/gpt-6.3-astra'
+const limit = 'pirten: 当前会话已达 100 轮上限，请新开会话继续'
+const compact = 'pirten: 本站不支持上下文压缩，请直接新开一个会话继续'
+const row = {agent:'belay',session:id,native_session:id,t:date,ms:0,req:model,provider:'pirten',
+  ep:'/backend-api/codex/responses',status:400,upstream_status:400,client_ip:'127.0.0.1',err:limit}
+const request = {target:'belay',id,model,provider:'pirten',ended:+date}
+const record = (type,payload)=>JSON.stringify({timestamp:date,type,payload})+'\n'
+const user = text=>record('response_item',{type:'message',role:'user',content:[{type:'input_text',text}]})
+const meta = (id,cwd)=>record('session_meta',{id,session_id:id,cwd,source:'vscode',originator:'belay',model_provider:'openai'})
+const turn = (cwd,turn_id)=>record('event_msg',{type:'task_started',turn_id})+
+  record('turn_context',{cwd,turn_id,model,effort:'max',approval_policy:'never',sandbox_policy:{type:'danger-full-access'}})
+const end = (message=limit)=>record('event_msg',{type:'task_complete',turn_id:'first',error:{message}})
+
+async function fixture(t){
+  const home=await mkdtemp(path.join(await realpath(os.tmpdir()),'pirten-belay-'))
+  t.after(()=>rm(home,{recursive:true,force:true}))
+  const dir=path.join(home,'sessions','2026','12','30'),cwd=path.join(home,'中文 工作树')
+  await mkdir(dir,{recursive:true});await mkdir(cwd)
+  const file=path.join(dir,'rollout-2026-12-30T13-00-00-'+id+'.jsonl')
+  const log=meta(id,cwd)+turn(cwd,'first')+user('保留我的修改')
+  const saved=path.join(home,'pirten-handoff',id,'brief.json')
+  await writeFile(file,log+end())
+  return {home,dir,cwd,file,log,saved}
+}
+
+test('Belay 只处理选中线路的本地 Codex 会话，拒绝无会话探测、占位符拦截及跨客户端记录',()=>{
+  const pick=(change={},target='belay')=>candidate({...row,...change},+date,'pirten',target)
+  assert.deepEqual(pick(),request)
+  assert.deepEqual(pick({ep:'/v1/responses',kind:'compact',err:compact}),{...request,kind:'compact'})
+  for(const change of [{agent:'codex'},{client_ip:'10.1.1.1'},{session:undefined},{native_session:reader},
+    {kind:'thread_sample'},{kind:'compact'},{provider:'other'},{upstream_status:429},{status:502},
+    {err:'本站仅支持带工具调用的编程 Agent 客户端'},{err:'请关闭脱敏代理后新开会话'},{err:'请新开会话'}]){
+    assert.equal(pick(change),undefined)
+  }
+  for(const target of ['codexhost','cli'])assert.equal(pick({},target),undefined)
+})
+
+test('Belay 恢复时使用新的分段记录，不能把后缀当成另一条会话',async t=>{
+  const {home,file,log}=await fixture(t)
+  const resumed=file.replace('13-00-00','13-00-04').replace('.jsonl','_'+reader+'.jsonl')
+  await writeFile(resumed,log.replace('保留我的修改','接着做')+end(compact))
+  const found=await findRollout(home,id,'belay')
+  assert.equal(found,resumed)
+  assert.equal(await findRollout(home,reader,'belay'),undefined)
+  assert.equal(await findRollout(home,id,'codexhost'),file)
+  const parsed=await readHandoff(home,found,{...request,kind:'compact'})
+  assert.equal(parsed.brief.user[0].text,'接着做')
+  for(const next of [log.replace('belay','codexhost_identity_reader'),log.replace('never','ask'),log.replace('danger-full-access','read-only')]){
+    await writeFile(resumed,next+end())
+    assert.equal(await readHandoff(home,resumed,request),undefined)
+  }
+})
+
+test('选中 Belay 时同样保护工具输出，保留原生脱敏标记和用户正文',()=>{
+  for(const enabled of [false,true]){
+    const marker='{{LOCAL_SAMPLE_67abcdef}}'
+    const text='pirten_ref:v1:'+'xyz'.repeat(12)+' '+marker
+    const body={input:[{type:'message',role:'user',content:text},{type:'function_call_output',output:text}]}
+    onProvider(body,{agent:'belay',protocol:'responses',provider:{id:'pirten'},options:{providers:['pirten'],belay:enabled}})
+    assert.equal(body.input[0].content,text)
+    assert.equal(body.input[1].output,enabled?'[已移除历史引用] '+marker:text)
+  }
+})
+
+function server(cwd) {
+  const settings={model,effort:'max',approvals:'full',extended_context:true,speed:'priority'}
+  const original={id:'00000000-0000-4000-8000-000000000001',provider_session_id:id,cwd,settings,
+    provider:'codex',mode:'solo',status:'error',last_turn:{status:'failed',fault:{kind:'provider',text:limit}}}
+  const sourceLog=[{turn:7,body:{type:'user',provider_turn:'first'}},{turn:7,body:{type:'turn',status:'failed'}}]
+  const nextLog=[],writes=[],threads=[original]
+  const api={
+    workspaces:async()=>[{id:'project-a',root:'/project',sessions:threads.length}],
+    sessions:async ws=>{assert.equal(ws,'project-a');return structuredClone(threads)},
+    entries:async (_,thread)=>thread===original.id?sourceLog:nextLog,
+    create:async (ws,data)=>{
+      writes.push(['create',ws,data])
+      const child={...data,id:'00000000-0000-4000-8000-000000000002',status:'idle'}
+      threads.push(child);return child
+    },
+    title:async (_,thread,title)=>{
+      writes.push(['title',thread,title]);return Object.assign(threads[1],{title,provider_session_id:reader})
+    },
+    send:async (_,thread,text)=>{
+      writes.push(['send',thread,text])
+      const entry={session_id:thread,id:'e'+nextLog.length,turn:0,body:{type:'user',text}}
+      nextLog.push(entry,{turn:0,body:{type:'turn',status:'completed'}})
+      threads[1].last_turn={status:'completed'}
+      return entry
+    }
+  }
+  return {api,original,sourceLog,nextLog,writes,threads}
+}
+
+test('在 Belay 原工作区的新会话接续，保留工作树和模型设置，确认读取后才清理摘要',async t=>{
+  for(const askBranch of [false,true]){
+    const {home,dir,cwd,saved}=await fixture(t)
+    const {api,writes,original}=server(cwd)
+    const invoke=()=>transfer(home,{...request,askBranch,belayConnect:async()=>api},undefined,()=>assert.fail('不应连接 CodexHost'))
+    assert.equal(await invoke(),'belay-started')
+    assert.equal(writes[0][1],'project-a')
+    assert.equal(writes[0][2].cwd,cwd)
+    assert.deepEqual(writes[0][2].settings,original.settings)
+    assert.deepEqual(writes.filter(x=>x[0]==='send').map(x=>x[2]),[...(askBranch?[branchPrompt]:[]),promptFor(id,saved)])
+    assert.equal(await invoke(),'duplicate')
+    const body=await readFile(saved,'utf8')
+    const file=path.join(dir,'rollout-test-'+reader+'.jsonl')
+    await writeFile(file,meta(reader,cwd)+(askBranch?user(branchPrompt):'')+turn(cwd,'next')+user(promptFor(id,saved))+
+      record('response_item',{type:'custom_tool_call_output',output:body}))
+    assert.equal(await cleanupReadBrief(home,reader,'belay'),'waiting')
+    await appendFile(file,record('token_usage_record',{thread_id:reader,turn_id:'next'}))
+    assert.equal(await cleanupReadBrief(home,reader,'belay',()=>assert.fail('不应在 CodexHost 归档')),'removed')
+    await assert.rejects(readFile(saved),{code:'ENOENT'})
+    assert.equal(JSON.parse(await readFile(path.join(path.dirname(saved),'launch.lock'))).reader,reader)
+  }
+})
+
+test('Belay 的活动、权限、服务、轮次和发送结果不明时不误接、不重复提交',async t=>{
+  for(const reason of ['working','non-codex','multiple','wrong-turn','team','goal','resume','permissions','model','queued',
+    'inaccessible','other-turn','create-lost','send-lost','changed','interrupted','branch-failed','child-message','new-segment']){
+    const {home,file,cwd,log}=await fixture(t)
+    const {api,writes,original,sourceLog,nextLog,threads}=server(cwd)
+    if(reason==='working')original.status='working'
+    if(reason==='non-codex')original.provider='claude'
+    if(reason==='multiple')threads.push({...original,id:reader})
+    if(reason==='wrong-turn')sourceLog[0].body.provider_turn='other'
+    if(reason==='team')original.mode='team'
+    if(reason==='goal')original.goal={status:'active'}
+    if(reason==='resume')original.failure_resume={at:date}
+    if(reason==='permissions')original.settings.approvals='ask'
+    if(reason==='model')original.settings.model='elsewhere/gpt-6.3-astra'
+    if(reason==='queued')original.queue=[{}]
+    if(reason==='inaccessible')api.workspaces=async()=>{throw Error('private detail')}
+    if(reason==='other-turn')sourceLog.push({turn:8,body:{type:'user'}})
+    if(reason==='create-lost')api.create=async()=>{writes.push(['create']);throw Error('timeout')}
+    const send=api.send
+    api.send=async(...args)=>{
+      const entry=await send(...args)
+      if(reason==='send-lost')throw Error('timeout')
+      if(reason==='changed')await appendFile(file,user('停止'))
+      if(reason==='interrupted')original.status='working'
+      if(reason==='branch-failed')threads[1].status='error'
+      if(reason==='child-message')nextLog.push({turn:1,body:{type:'user',text:'先停下'}})
+      if(reason==='new-segment')await writeFile(file.replace('13-00-00','13-00-01').replace('.jsonl','_'+reader+'.jsonl'),log)
+      return entry
+    }
+    const invoke=()=>transfer(home,{...request,askBranch:true,belayConnect:async()=>api})
+    const status=await invoke()
+    assert.notEqual(status,'belay-started',reason)
+    assert.doesNotMatch(status,/private detail/)
+    if(['create-lost','send-lost'].includes(reason))assert.equal(await invoke(),'duplicate',reason)
+    const handed=['send-lost','changed','interrupted','branch-failed','child-message','new-segment'].includes(reason)
+    assert.deepEqual(writes.filter(x=>x[0]==='send').map(x=>x[2]),handed?[branchPrompt]:[],reason)
+    if(!handed&&reason!=='create-lost')assert.deepEqual(writes,[],reason)
+  }
+})
+
+test('Magpie 在 Belay 首次请求时从日志末尾监控，关闭或恢复原任务时取消，接续不调用 CodexHost', {timeout:5000},async t=>{
+  const {home,dir,cwd,saved}=await fixture(t)
+  const {api,writes}=server(cwd)
+  const usage=path.join(home,'usage.jsonl'),line=JSON.stringify(row)+'\n'
+  await writeFile(usage,line)
+  const sent=Promise.withResolvers(),send=api.send
+  api.send=async(...args)=>{const answer=await send(...args);sent.resolve();return answer}
+  const guard=createGuard({home,usage,platform:'darwin',belayConnect:async()=>api,
+    connect:()=>assert.fail('Belay 不能调用 CodexHost')})
+  t.mock.timers.enable({apis:['Date','setInterval','setTimeout'],now:+date})
+  const start=(belay,session=id)=>guard.onRequest({}, {agent:'belay',session,protocol:'responses',
+    options:{belay,providers:['pirten'],enabled:true,continueGoal:true,archiveOriginal:true}})
+  const tick=async ms=>{t.mock.timers.tick(ms);await guard.poll()}
+  start(false);await appendFile(usage,line);await tick(4000)
+  start(true);await tick(4000)
+  await appendFile(usage,line);await tick(1000);start(true);await tick(4000)
+  await appendFile(usage,line);await tick(1000);start(false,reader);await tick(4000)
+  assert.equal(writes.length,0)
+  start(true);await appendFile(usage,line);await tick(1000);await tick(3000);await sent.promise
+  assert.deepEqual(writes.map(x=>x[0]),['create','title','send'])
+  start(true,reader)
+  await writeFile(path.join(dir,'rollout-reader-'+reader+'.jsonl'),meta(reader,cwd)+turn(cwd,'handoff')+
+    user(promptFor(id,saved))+record('response_item',{type:'custom_tool_call_output',output:await readFile(saved,'utf8')})+
+    record('token_usage_record',{thread_id:reader,turn_id:'handoff'}))
+  await appendFile(usage,JSON.stringify({...row,status:200,upstream_status:200,session:reader,native_session:reader})+'\n')
+  await tick(1000);await tick(1600)
+  for(let n=0;n<200;n++){
+    if (!await readFile(saved).catch(()=>null)) break
+    await new Promise(resolve=>setImmediate(resolve))
+  }
+  await assert.rejects(readFile(saved),{code:'ENOENT'})
+  guard.onRequest({},{agent:'codex',protocol:'responses',options:{enabled:false}})
+})
+
+test('Belay 开关单独保存，默认关闭，安装包含本机通道',async()=>{
+  const read=file=>readFile(new URL('../'+file,import.meta.url),'utf8')
+  const pkg=JSON.parse(await read('package.json'))
+  assert.equal(pkg.magpie.options.belay,false)
+  assert.ok(pkg.files.includes('belay.mjs'))
+  assert.match(await read('page/index.html'),/id="belay" type="checkbox"/)
+  assert.match(await read('page/settings.js'),/belay\.checked = options\.belay === true/)
+  assert.match(await read('page/settings.js'),/belay: belay\.checked/)
+})
+
+test('Belay 使用相同服务路由下的原生模型名，按当前推理设置接续，拒绝切换到其他线路',async t=>{
+  const {home,file,cwd,log}=await fixture(t)
+  const bare='gpt-6.3-astra'
+  const {api,writes,original}=server(cwd)
+  original.settings.model=bare
+  original.settings.effort='persistent'
+  await writeFile(file,log.replace(model,bare)+end())
+  assert.equal(await readHandoff(home,file,{...request,model:'other/'+bare}),undefined)
+  assert.equal(await transfer(home,{...request,belayConnect:async()=>api}),'belay-started')
+  assert.equal(writes[0][2].settings.effort,'persistent')
+  assert.equal(writes[0][2].settings.model,bare)
+})

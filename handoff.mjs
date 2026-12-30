@@ -14,8 +14,8 @@ const handoffTag = /^【Pirten 自动接续 ([0-9a-f-]+)】/
 export const branchPrompt = '查询当前git分支'
 const seconds = 1000
 
-export function isLocalCodexUsage(row) {
-  return row?.agent === 'codex' && sessionId.test(row.session) &&
+export function isLocalCodexUsage(row, target) {
+  return row?.agent === (target === 'belay' ? 'belay' : 'codex') && sessionId.test(row.session) &&
     (!row.client_ip || ['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(row.client_ip)) &&
     (!row.native_session || row.native_session === row.session)
 }
@@ -26,8 +26,9 @@ export function isCli(meta, id) {
 }
 
 function matchesSession(meta, id, target) {
-  if (target !== 'codexhost') return isCli(meta, id)
-  return meta?.id === id && meta.source === 'vscode' && meta.originator === 'codexhost_identity_reader' &&
+  if (target !== 'codexhost' && target !== 'belay') return isCli(meta, id)
+  const originator = target === 'belay' ? 'belay' : 'codexhost_identity_reader'
+  return meta?.id === id && meta.source === 'vscode' && meta.originator === originator &&
     ['openai', 'magpie'].includes(meta.model_provider) && (!meta.thread_source || meta.thread_source === 'user')
 }
 
@@ -40,32 +41,50 @@ export function isModelRoute(model) {
   return typeof model === 'string' && /^[\w.-]+(?:\/[\w.-]+)+$/.test(model)
 }
 
+export function handoffError(message, kind) {
+  return typeof message === 'string' && (kind === 'compact' ? compactRefusal.test(message) :
+    callLimitError.test(message) || contextLimitError.test(message))
+}
+
 // Match the supplier that served the request and keep the model Codex asked for.
 export function candidate(row, now, provider, target) {
-  if (!provider || !isLocalCodexUsage(row) || row.provider !== provider ||
+  if (!provider || !isLocalCodexUsage(row,target) || row.provider !== provider ||
       row.status !== 400 || row.upstream_status !== 400) return
+  const mac = target === 'codexhost' || target === 'belay'
+  if (target === 'belay' && !handoffError(row.err,row.kind)) return
   // CodexHost tags automatic compaction separately, even when it ends the
   // user's current turn. Other background work and generic 400s stay excluded.
-  const compact = target === 'codexhost' && row.kind === 'compact' &&
+  const compact = mac && row.kind === 'compact' &&
     typeof row.err === 'string' && compactRefusal.test(row.err)
   if (row.kind && !compact) return
-  if (row.ep !== '/v1/responses' && !(target === 'codexhost' && row.ep === '/backend-api/codex/responses')) return
+  if (row.ep !== '/v1/responses' && !(mac && row.ep === '/backend-api/codex/responses')) return
   const model = row.req || (row.model && provider + '/' + row.model)
   if (!isModelRoute(model)) return
   const ended = Date.parse(row.t) + Number(row.ms)
   if (!Number.isFinite(ended) || Math.abs(now - ended) > 60 * seconds) return
-  return { id: row.session, provider, model, ended, ...(target === 'codexhost' ? { target } : {}),
+  return { id: row.session, provider, model, ended, ...(mac ? { target } : {}),
     ...(compact ? { kind: 'compact' } : {}) }
 }
 
 // Codex CLI uses the local date at thread creation, also encoded in its UUIDv7.
-export async function findRollout(home, id) {
+export async function findRollout(home, id, target) {
   if (!sessionId.test(id)) return
   const created = new Date(parseInt(id.replaceAll('-', '').slice(0, 12), 16))
   const date = [created.getFullYear(), created.getMonth() + 1, created.getDate()]
     .map(n => String(n).padStart(2, '0'))
   const folder = path.join(home, 'sessions', ...date)
   const names = await readdir(folder)
+  // Belay 重启 Codex 后以原线程编号加新的会话编号另写一份记录。
+  // 只按前一个编号匹配，最新一段不符合条件时也不能退回到旧的失败轮次。
+  if (target === 'belay') {
+    const matches = names.filter(name => {
+      if (!name.startsWith('rollout-') || !name.endsWith('.jsonl')) return false
+      const [base, suffix, ...rest] = name.slice(0,-6).split('_')
+      return base.endsWith('-'+id) && !rest.length && (suffix === undefined || sessionId.test(suffix))
+    }).sort()
+    if (matches.length) return path.join(folder,matches.at(-1))
+    return
+  }
   const file = names.find(name => name.startsWith('rollout-') && name.endsWith('-' + id + '.jsonl'))
   if (file) return path.join(folder, file)
 }
@@ -160,7 +179,7 @@ async function previousBrief(home, id, cwd, reader, recorded) {
 // Never remove the brief just because a tab opened or the prompt was submitted.
 // Wait for both the complete read and a subsequent model response in this thread.
 export async function cleanupReadBrief(home, reader, target, onReceipt) {
-  const file = await findRollout(home, reader)
+  const file = await findRollout(home, reader, target)
   if (!file) return 'waiting'
   let meta, parent, turn, promptTurn, prompt
   const recorded = new Set()
@@ -430,17 +449,19 @@ export async function readHandoff(home, file, request) {
     if (lastTool && p.call_id === lastTool.id && p.type.endsWith('_output')) lastTool.resultLine = line
   }
   const error = end?.payload.error?.message || ''
-  const expectedError = request.kind === 'compact'
-    ? request.target === 'codexhost' && compactRefusal.test(error)
-    : callLimitError.test(error) || contextLimitError.test(error)
+  const mac = request.target === 'codexhost' || request.target === 'belay'
+  const expectedError = (mac || request.kind !== 'compact') && handoffError(error,request.kind)
+  // Belay 使用本机默认模型时，Magpie 可能只在请求日志里补上供应商前缀。
+  const bareModel = request.target === 'belay' && /^[\w.-]+$/.test(turn?.model || '') &&
+    request.model === request.provider + '/' + turn.model
   if (!meta || !turn || !started || !end || started !== end.payload.turn_id ||
-      turn.turn_id !== started || turn.model !== request.model ||
+      turn.turn_id !== started || (turn.model !== request.model && !bareModel) ||
       !expectedError ||
       !Number.isFinite(Date.parse(end.timestamp)) ||
       Math.abs(Date.parse(end.timestamp) - request.ended) > 10 * seconds) return
 
   const cwd = turn.cwd || meta.cwd
-  if (request.target === 'codexhost') {
+  if (mac) {
     // The external CLI has no flags to carry over a restricted permission profile.
     if (turn.sandbox_policy?.type !== 'danger-full-access' || turn.approval_policy !== 'never' ||
         !path.isAbsolute(cwd) || cwd !== meta.cwd || /[\r\n\0]/.test(cwd)) return
@@ -472,7 +493,7 @@ export async function readHandoff(home, file, request) {
     omittedMessages: (prior?.omittedMessages || 0) + Math.max(0, user.length - 24),
     progress: progress.slice(-12), files: [...files].slice(0, 80), lastTool, lastCommand
   }
-  if (request.target === 'codexhost' && prior?.pendingQuestions?.length) brief.pendingQuestions = prior.pendingQuestions
+  if (mac && prior?.pendingQuestions?.length) brief.pendingQuestions = prior.pendingQuestions
   return { brief, turn, version, goal, runningCommands: [...runningCommands], sourceDigest: hash?.digest('hex'),
     questionTurns: userInTurn && !goal.triggered && !goal.updated ? questionTurns : null }
 }

@@ -187,7 +187,7 @@ const isText = part => part && (part.type === 'input_text' || part.type === 'tex
 
 export function onProvider(body, ctx) {
   const options = ctx.options || {}
-  if (ctx.protocol !== 'responses' || ctx.agent !== 'codex') return
+  if (ctx.protocol !== 'responses' || (ctx.agent !== 'codex' && !(ctx.agent === 'belay' && options.belay === true))) return
   const maskSecrets = options.protectTools !== false
   if (!maskSecrets && options.enabled === false) return
   const ids = Array.isArray(options.providers) ? options.providers : [options.provider]

@@ -11,7 +11,7 @@
 <body>
   <main>
     <h1>Pirten百轮守护</h1>
-    <p class="mac">达到百轮或 250K 上限，或供应商拒绝压缩并要求新开会话时，在原目录接续任务。</p>
+    <p class="mac">达到百轮或 250K 上限，或供应商拒绝压缩并要求新开会话时，在原客户端和原目录继续任务。</p>
     <p class="windows">Codex CLI 触发百次调用或 250K 上下文上限后，在原工作目录自动接续任务。</p>
     <fieldset disabled>
       <section class="provider-settings" aria-labelledby="provider-title">
@@ -28,6 +28,11 @@
         <span>自动接续 Codex 会话</span>
         <input id="enabled" type="checkbox" role="switch">
       </label>
+      <label class="mac">
+        <span>同时支持本机 Belay 的 Codex 会话</span>
+        <input id="belay" type="checkbox" role="switch">
+      </label>
+      <p class="mac">Belay 使用上方选中的供应商和已配对的本机连接。只接续独立会话，保留旧会话。目标接续和自动归档仅适用于 CodexHost。</p>
       <label>
         <span>接续前多发一句「查询当前git分支」</span>
         <input id="askBranch" type="checkbox" role="switch">
@@ -65,7 +70,7 @@
     </details>
     <details class="mac" open>
       <summary>如何找到接续对话？</summary>
-      <p>保持 CodexHost 运行，在原项目下找「Pirten 接续 · 项目名 · 编号」。新对话沿用原模型和推理强度。若原对话有新消息，插件会停止交接。</p>
+      <p>在 CodexHost 原项目或 Belay 原工作区内找「Pirten 接续 · 项目名 · 编号」。新对话沿用原模型和推理强度。若原对话有新消息，插件会停止交接。</p>
       <p>普通对话中，如果你在旧的异步提问后又发了新一轮要求，接续时会带上未答问题，先继续其他已确认的工作。此时原对话会保留，不会自动归档。</p>
       <p>开启自动归档后，新对话读完摘要并收到后续模型响应，插件才会归档原对话。普通对话还有构建或模拟器在运行时，插件每 5 秒检查一次，等命令全部退出后再自动归档。</p>
       <p>原对话有新消息或排队消息时会跳过。插件看不到未发送的草稿，请先保存重要内容。已归档的对话可恢复。</p>
@@ -73,7 +78,7 @@
     <details>
       <summary>什么时候会自动接续？</summary>
       <p>所选供应商返回 HTTP 400，且同一条 Codex 会话因百次调用上限或接近 250K 上下文上限被要求新开会话时，插件会自动接续。普通限流和网络错误会跳过。</p>
-      <p class="mac">如果供应商明确提示“本站不支持上下文压缩，请直接新开一个会话继续”，插件也会接续。接续后的对话再次遇到这类错误时同样生效。仅处理本机 CodexHost 的 Codex 对话。受限或需要审批的对话会跳过。</p>
+      <p class="mac">如果供应商明确提示“本站不支持上下文压缩，请直接新开一个会话继续”，插件也会接续。受限权限、需要审批、无会话编号的模型测试和脱敏拦截会跳过。</p>
     </details>
     <details>
       <summary>新会话会接到哪些内容？</summary>

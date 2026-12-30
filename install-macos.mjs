@@ -37,7 +37,8 @@ const knownBuilds = new Set([
   '9442d10ed73b7990c10d8fa11dcdf807280c381b9f3299394f877c46d2f5da4a',
   'a4fed6115a0ff6ea197a60fde6318ee6578df615a39ab6d828db4edc7acfa8a2',
   '93fca2cddc8809aa0635b81a06599d50f75f3e9460435f58f876814179e6c445',
-  'f3286e5ddfe966b7901f97e68cf1c47d3025fbcd22de69c8d695f2502cf31d73'
+  'f3286e5ddfe966b7901f97e68cf1c47d3025fbcd22de69c8d695f2502cf31d73',
+  'e4845045913c8c2401ce29796e7deeef97b01a479cba8c8232bacb52d29f8d9c'
 ])
 async function upgradeKnownBuild(pkg) {
   const files = ['package.json', ...pkg.files]
@@ -49,6 +50,11 @@ async function upgradeKnownBuild(pkg) {
     const info = await lstat(file).catch(error => {
       if (error.code !== 'ENOENT') throw error
     })
+    // 旧版清单不含 Belay 入口，校验原有全部文件后才添加新模块。
+    if (!info && name === 'belay.mjs' && updates.length) {
+      updates.unshift({file,next:await readFile(path.join(source,name))})
+      continue
+    }
     if (!info) return
     if (!info.isFile() || !(await lstat(path.dirname(file))).isDirectory()) throw new Error('安装目录异常')
     const old = await readFile(file)
@@ -103,7 +109,10 @@ async function install() {
   const [active, inactive] = restoring ? [original, local] : [local, original]
   if (restoring && (!old || !previous)) throw new Error('未找到可恢复的原版或本地版')
   if (!restoring) {
-    await access('/Applications/codexhost.app/Contents/MacOS/codexhost', constants.X_OK)
+    const clients = ['/Applications/codexhost.app/Contents/MacOS/codexhost','/Applications/Belay.app/Contents/MacOS/desktop']
+    await Promise.any(clients.map(file=>access(file,constants.X_OK))).catch(()=>{
+      throw new Error('未找到 CodexHost 或 Belay，请先在本机安装客户端。')
+    })
     await stage()
   }
   const enabledBefore = before.plugins.filter(p => !p.off).map(p => p.spec)

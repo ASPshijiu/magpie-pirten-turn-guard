@@ -17,7 +17,7 @@ function logError(error) {
 
 // Start at EOF on the first live request. The usage file is appended at response time.
 // No request or response is modified. The watcher stops when traffic goes idle.
-export function followUsage(file, consume, onSuccess, target) {
+export function followUsage(file, consume, onSuccess, target, belay = false) {
   const initial = statSync(file, { throwIfNoEntry: false })
   let offset = initial?.size || 0
   let inode = initial?.ino
@@ -43,11 +43,12 @@ export function followUsage(file, consume, onSuccess, target) {
         let row
         try { row = JSON.parse(line) } catch { continue }
         const selected = provider instanceof Set ? (provider.has(row?.provider) && row.provider) : provider
-        const request = candidate(row, now, selected, target)
+        const client = belay && row?.agent === 'belay' ? 'belay' : target
+        const request = candidate(row, now, selected, client)
         if (request) consume(request)
         // A routed handoff can finish reading its brief on a different provider.
-        if (row?.status === 200 && !row.kind && isLocalCodexUsage(row)) {
-          onSuccess?.(row.session)
+        if (row?.status === 200 && !row.kind && isLocalCodexUsage(row,client)) {
+          onSuccess?.(row.session,client)
         }
       }
     } finally {
@@ -134,9 +135,10 @@ export function archiveQueue(home, config = path.join(os.homedir(), '.config', '
   return {save,pending,claim,current:record=>record.version === revision()}
 }
 
-export function createGuard({ home, usage, platform, launch, finish = finishHandoff, connect, queue }) {
+export function createGuard({ home, usage, platform, launch, finish = finishHandoff, connect, queue, belayConnect }) {
   const target = platform === 'darwin' ? 'codexhost' : platform === 'win32' ? 'cli' : undefined
   let timer, until, delay, current, settings, read, inFlight
+  let seenBelay=false
   const pending = new Map()
   const running = new Map()
   const checked = new Set()
@@ -196,13 +198,13 @@ export function createGuard({ home, usage, platform, launch, finish = finishHand
     }
   }
 
-  function scheduleCleanup(reader) {
+  function scheduleCleanup(reader,client) {
     if (checked.has(reader) || cleaning.has(reader)) return
     // The gateway can finish slightly before Codex flushes its usage record.
     const task = setTimeout(async () => {
       try {
         // 不让长时间运行的构建或模拟器占住接手对话的文件流。
-        const result = await cleanupReadBrief(home, reader, target, receipt => {
+        const result = await cleanupReadBrief(home, reader, client, receipt => {
           void received(receipt).catch(logError)
         })
         if (result !== 'waiting') {
@@ -234,7 +236,7 @@ export function createGuard({ home, usage, platform, launch, finish = finishHand
       const job = { ended: request.ended, cancelled: false, archive: settings.archiveOriginal, goal: settings.continueGoal }
       running.set(request.id, job)
       try {
-        job.done = transfer(home, { ...request, tabMode: settings.tabMode, askBranch: settings.askBranch,
+        job.done = transfer(home, { ...request, belayConnect, tabMode: settings.tabMode, askBranch: settings.askBranch,
           continueGoal: job.goal,
           onHandoff: ticket => {
             const archive = job.archive && settings.archiveOriginal
@@ -269,7 +271,14 @@ export function createGuard({ home, usage, platform, launch, finish = finishHand
   }
 
   function onRequest(_body, ctx) {
-    if (!target || ctx.protocol !== 'responses' || (ctx.agent && ctx.agent !== 'codex')) return
+    const belay = target === 'codexhost' && ctx.options?.belay === true
+    if (!target || ctx.protocol !== 'responses') return
+    if (ctx.agent && ctx.agent !== 'codex' && !(ctx.agent === 'belay' && target === 'codexhost' && (belay || timer))) return
+    if (!belay) seenBelay=false
+    if (belay && !seenBelay && ctx.agent === 'belay' && sessionId.test(ctx.session) && ctx.options?.enabled !== false) {
+      seenBelay=true
+      console.info('[pirten-handoff]', 'belay-request-seen')
+    }
     // A new turn takes priority over a delayed transfer, even if the new turn
     // goes to a different model and hasn't appeared in the usage log yet.
     if (ctx.session && !ctx.kind) {
@@ -303,14 +312,14 @@ export function createGuard({ home, usage, platform, launch, finish = finishHand
     }
     delay = Math.max(2, Math.min(30, Number(ctx.options?.delaySeconds) || 3)) * 1000
     until = Date.now() + 1200000
-    const key = JSON.stringify([...providers])
+    const key = JSON.stringify([belay,...providers])
     if (timer && current === key) return
     stop()
     current = key
 
     try {
-      const deliver = fn => value => { if (key === current) fn(value) }
-      const tail = followUsage(usage, deliver(schedule), deliver(scheduleCleanup), target)
+      const deliver = fn => (...args) => { if (key === current) fn(...args) }
+      const tail = followUsage(usage, deliver(schedule), deliver(scheduleCleanup), target, belay)
       read = () => tail(Date.now(), providers)
       if (target === 'cli') {
         void recoverWaiting(home, providers).then(results => {
@@ -324,6 +333,7 @@ export function createGuard({ home, usage, platform, launch, finish = finishHand
           })
         }
         console.info('[pirten-handoff]', 'codexhost-ready', 'external-client', 'compact-guard', 'async-questions', 'deferred-archive',
+          belay ? 'belay-on' : 'belay-off',
           settings.continueGoal ? 'goal-on' : 'goal-off',
           settings.archiveOriginal ? 'archive-on' : 'archive-off')
       }
