@@ -263,6 +263,12 @@ export async function transfer(home, request, launch, connect = archiveChannel) 
       await writeFile(saved, body, { mode: 0o600 })
     }
     await saveBrief()
+    async function includeCommands(ids) {
+      const merged = new Set([...runningCommands,...ids])
+      if (merged.size === runningCommands.length) return
+      runningCommands = [...merged]
+      await saveBrief()
+    }
     async function refresh() {
       if (!active()) return false
       const latest = await readHandoff(home, file, request)
@@ -317,7 +323,8 @@ export async function transfer(home, request, launch, connect = archiveChannel) 
         reader, readerTurn, ...(goal ? { goal } : {}) })
     }
     const status = await launch(turn, brief, saved, { provider: request.provider, tabMode: request.tabMode, askBranch: request.askBranch === true,
-      ...(belay ? {belayConnect:request.belayConnect,kind:request.kind} : {}),
+      ...(belay ? {belayConnect:request.belayConnect,kind:request.kind,
+        includeCommands:request.deleteBelayOriginal ? includeCommands : undefined} : {}),
       current, refresh, backgroundCurrent, claimTab, onHandoff, saveBrief,
       questionTurns: result.questionTurns, connect: () => connect(home) })
     const helperFailure = typeof status === 'string' && /^(?:terminal-io-|helper-)/.test(status)

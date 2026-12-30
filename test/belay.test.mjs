@@ -258,20 +258,29 @@ test('Belay 只在独立授权并核实摘要、原失败轮次和接手回执�
     }
     assert.fail(reason+' '+logs.join(','))
   }
-  const delayed=['late-exit','long-wait','reload','race','cancel-wait','config-changed','reader-continued','reader-missing',
+  const delayed=['late-exit','belay-only','long-wait','reload','race','cancel-wait','config-changed','reader-continued','reader-missing',
     'idle-done','idle-unrelated','idle-working','idle-unknown','idle-revoked','idle-busy','idle-restarted','idle-new-message',
     'lag-clear','lag-cancel','lag-reader','lag-unknown','lag-change',
     'chain','wrong-chain','no-chain','prior-turn','wrong-owner',
     'rebound-chain','rebound-entry-chain','rebound-turn-chain','rebound-digest-chain',
     'middle-limit','middle-compact','middle-fault','middle-unconfirmed','middle-queued','middle-wrong-prompt','middle-resumed','middle-cycle']
   for(const reason of ['ok','working',...delayed,'branch','default','disable','disabled-at-launch','config-off',
-    'cancel','manual','resume','changed','new-segment','queued','questions','goal','background','unknown',
+    'cancel','manual','resume','changed','new-segment','queued','questions','goal','background','unknown','belay-unrelated','belay-wrong-turn',
     'failed-child','later-turn','wrong-child-turn','changed-entry','other-reader','changed-prompt','changed-brief','wrong-token',
     'lost-response','not-deleted','expired']){
     logs.length=0
     const {home,dir,cwd,file,log,saved}=await fixture(t)
     const {api,threads,writes,original,nextLog,sourceLog}=server(cwd)
     if(delayed.includes(reason)||reason==='unknown')await writeFile(file,log+commands(reason==='unknown'?'?':'running 77')+end())
+    if(reason.startsWith('belay-')){
+      // 自动压缩可能紧跟工具调用，Codex 来不及再写一条 command_sessions。
+      await writeFile(file,log+commands('none')+end())
+      const task={kind:'shell',name:'commandExecution',entry:'command',seq:44}
+      original.background_tasks=[task]
+      sourceLog.splice(1,0,{session_id:original.id,id:reason==='belay-unrelated'?'unknown':task.entry,
+        seq:task.seq,turn:reason==='belay-wrong-turn'?6:7,body:{type:'tool',name:task.name,kind:task.kind,
+          status:'running',input:{type:task.name,processId:'77',status:'inProgress'}}})
+    }
     const earlier=reason==='prior-turn'||reason==='wrong-owner'
     if(earlier)await writeFile(file,meta(id,cwd)+turn(cwd,'earlier')+user('启动测试')+commands('running 77')+
       record('event_msg',{type:'task_complete',turn_id:'earlier'})+turn(cwd,'first')+user('继续验证')+commands('running 77')+end())
@@ -438,6 +447,7 @@ test('Belay 只在独立授权并核实摘要、原失败轮次和接手回执�
         sourceLog.unshift({session_id:original.id,id:task.entry,seq:task.seq,turn:7,body:{type:'tool',kind:'shell',
           name:task.name,input:{type:task.name,processId:reason==='lag-unknown'?'99':'77'}}})
       }
+      if(reason==='belay-only')delete original.background_tasks
       await appendFile(file,record('event_msg',{type:'item_completed',turn_id:reason==='prior-turn'?'earlier':'first',item:{type:'CommandExecution',
         process_id:'77',exit_code:0,status:'completed'}}))
       await tick(guard,5001)
@@ -453,7 +463,7 @@ test('Belay 只在独立授权并核实摘要、原失败轮次和接手回执�
       }
       await until(async()=>!(await queue.pending()).length,reason)
     }
-    const removed=['ok','working','late-exit','branch','long-wait','reload','race','reader-continued','chain','prior-turn',
+    const removed=['ok','working','late-exit','belay-only','branch','long-wait','reload','race','reader-continued','chain','prior-turn',
       'middle-limit','middle-compact','lag-clear','rebound-chain'].includes(reason)
     if(reason==='manual')await until(()=>logs.includes('belay-source-gone'),reason)
     const uncertain=['lost-response','not-deleted'].includes(reason)

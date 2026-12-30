@@ -105,14 +105,30 @@ function sameSettings(a,b) {
   return a.endpoint===b.endpoint && ['model','effort','approvals','extended_context','speed'].every(k=>a.settings[k]===b.settings[k])
 }
 
-async function failedTurn(client,ws,session,turn,kind) {
+function taskProcess(session,entries,task,turn) {
+  if (!task?.entry || !Number.isSafeInteger(task.seq) || task.kind!=='shell' || task.name!=='commandExecution') return
+  const entry=entries.find(e=>e.session_id===session.id && e.id===task.entry && e.seq===task.seq)
+  const body=entry?.body, id=body?.input?.processId
+  if ((turn===undefined || entry?.turn===turn) && body?.type==='tool' && body.kind===task.kind && body.name===task.name &&
+      body.status==='running' && body.input?.type===task.name && body.input.status==='inProgress' &&
+      typeof id==='string' && /^\d+$/.test(id)) return id
+}
+
+async function failedTurn(client,ws,session,turn,kind,includeCommands) {
   if (!eligible(session,turn) || session.status!=='error' || session.last_turn?.status!=='failed' ||
       !handoffError(session.last_turn.fault?.text,kind)) return false
   const entries=await client.entries(ws,session.id)
   const last=entries.at(-1)
   const user=entries.findLast(e=>e.body?.type==='user')
-  return last?.body?.type==='turn' && last.body.status==='failed' && user?.turn===last.turn &&
-    user?.body?.provider_turn===turn.turn_id
+  if (last?.body?.type!=='turn' || last.body.status!=='failed' || user?.turn!==last.turn ||
+      user?.body?.provider_turn!==turn.turn_id) return false
+  // 最后一次工具调用后可能直接触发压缩，Codex 尚未刷新后台清单。
+  // 只补入 Belay 能按会话、失败轮次、条目编号和序号核实的运行中命令。
+  if (includeCommands && Number.isSafeInteger(last.turn) && Array.isArray(session.background_tasks)) {
+    const ids=session.background_tasks.map(t=>taskProcess(session,entries,t,last.turn)).filter(Boolean)
+    if (ids.length) await includeCommands(ids)
+  }
+  return true
 }
 
 async function branchReady(client,ws,id,entry,current) {
@@ -138,9 +154,9 @@ export async function launchBelay(turn,brief,saved,options) {
     const source=await locate(client,brief.source)
     if (!source) return 'belay-source-missing'
     const {ws,session}=source
-    const safe=async original=>original?.provider_session_id===brief.source && original.id===session.id &&
-      await failedTurn(client,ws,original,turn,options.kind) && sameSettings(original,session) && await options.current()
-    if (!await safe(session)) return 'belay-source-changed'
+    const safe=async (original,includeCommands)=>original?.provider_session_id===brief.source && original.id===session.id &&
+      sameSettings(original,session) && await failedTurn(client,ws,original,turn,options.kind,includeCommands) && await options.current()
+    if (!await safe(session,options.includeCommands)) return 'belay-source-changed'
     const name='pirten-'+brief.source.slice(-12)
     const title='Pirten 接续 · '+(path.basename(brief.cwd)||'Codex').slice(0,70)+' · '+brief.source.slice(-6)
     // 用户能在执行期间修改推理强度。以 Belay 当前选项为准，发消息前再核对。
@@ -162,7 +178,7 @@ export async function launchBelay(turn,brief,saved,options) {
       const list=await client.sessions(ws)
       const next=list.find(x=>x.id===created.id)
       if (!eligible(next,turn) || next.provider_session_id!==reader || next.status!=='idle' || !sameSettings(next,session) ||
-          !await safe(list.find(x=>x.id===session.id))) return
+          !await safe(list.find(x=>x.id===session.id),options.includeCommands)) return
       const entries=await client.entries(ws,next.id)
       if (branch ? entries.at(-1)?.turn!==branch.turn || entries.at(-1)?.body?.status!=='completed' : entries.length) return
       if (!await options.current()) return
@@ -298,11 +314,7 @@ async function knownPending(client,ticket,session,pending) {
   const entries=await client.entries(ticket.belay.ws,session.id)
   const left=new Set(pending)
   for (const task of tasks) {
-    const entry=entries.find(e=>e.session_id===session.id && e.id===task.entry && e.seq===task.seq)
-    const body=entry?.body
-    if (!task.entry || !Number.isSafeInteger(task.seq) || task.kind!=='shell' || task.name!=='commandExecution' ||
-        body?.type!=='tool' || body.kind!==task.kind || body.name!==task.name || body.status!=='running' ||
-        body.input?.type!==task.name || body.input.status!=='inProgress' || !left.delete(body.input.processId)) return false
+    if (!left.delete(taskProcess(session,entries,task))) return false
   }
   return left.size===0
 }
