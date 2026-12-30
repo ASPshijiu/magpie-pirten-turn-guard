@@ -1,12 +1,16 @@
 import { statSync } from 'node:fs'
 import { open } from 'node:fs/promises'
+import { spawn } from 'node:child_process'
+import { createInterface } from 'node:readline'
+import { fileURLToPath } from 'node:url'
 import os from 'node:os'
 import path from 'node:path'
 import { candidate, cleanupReadBrief, isLocalCodexUsage, selectedProviders } from './handoff.mjs'
-import { recoverWaiting, transfer } from './launch.mjs'
+import { findCodex, recoverWaiting, transfer } from './launch.mjs'
 
 const home = process.env.CODEX_HOME || path.join(os.homedir(), '.codex')
 const usage = path.join(os.homedir(), '.config', 'magpie', 'usage.jsonl')
+const idleHelper = fileURLToPath(new URL('./idle_review.py', import.meta.url))
 
 function logError(error) {
   const code = error.code || error.message
@@ -51,7 +55,55 @@ export function followUsage(file, consume, onSuccess) {
   }
 }
 
-let timer, until, delay, current, settings
+// Separate lifetime: the limit watcher goes idle after 20 minutes, before
+// the first 30-minute review would ever be due.
+export function reviewScheduler(start, every = setInterval, cancel = clearInterval) {
+  let timer, since, child, ready
+  function tick() {
+    try {
+      if (!child) {
+        const worker = start()
+        if (!worker) return
+        child = worker
+        ready = true
+        const forget = () => { if (worker === child) child = undefined }
+        worker.on('error', error => { forget(); logError(error) })
+        worker.on('close', forget)
+        worker.stdin.on('error', forget)
+        createInterface({input: worker.stdout}).on('line', line => {
+          if (line === 'ready' && worker === child) ready = true
+          else if (/^(?:[0-9a-f]{8}|worker) [a-zA-Z-]+$/.test(line)) console.info('[pirten-review]', line)
+        })
+      }
+      if (ready && child.stdin.writable) {
+        ready = false
+        child.stdin.write(String(since) + '\n')
+      }
+    } catch (error) { logError(error) }
+  }
+  return options => {
+    const next = options?.idleReview === true && selectedProviders(options).size &&
+      Number.isSafeInteger(options.reviewSince) && options.reviewSince > 0 ? options.reviewSince : undefined
+    if (next === since) return
+    if (timer) cancel(timer)
+    child?.stdin.end()
+    child = timer = undefined
+    since = next
+    if (!since) return
+    timer = every(tick, 30000)
+    tick()
+  }
+}
+
+const review = reviewScheduler(() => {
+  const codex = findCodex()
+  if (!codex) throw new Error('cli-missing')
+  const python = path.join(process.env.SystemRoot || 'C:\\Windows', 'py.exe')
+  return spawn(python, ['-3', '-I', '-B', idleHelper, ...codex],
+    {windowsHide: true, shell: false, stdio: ['pipe', 'pipe', 'ignore']})
+})
+
+let timer, until, current, settings
 const pending = new Map()
 const running = new Map()
 const checked = new Set()
@@ -74,6 +126,13 @@ function scheduleCleanup(reader) {
     }
   }, 1500)
   cleaning.set(reader, task)
+}
+
+// The usage watcher can see an error up to a poll interval after it ended.
+// Count that interval toward the configured delay, not on top of it.
+export function handoffDelay(ended, seconds, now = Date.now()) {
+  const delay = Math.max(1, Math.min(30, Number(seconds) || 1)) * 1000
+  return Math.max(0, delay - Math.max(0, now - ended))
 }
 
 function schedule(request) {
@@ -101,7 +160,7 @@ function schedule(request) {
     } finally {
       if (running.get(request.id) === job) running.delete(request.id)
     }
-  }, delay)
+  }, handoffDelay(request.ended, settings.delaySeconds))
   pending.set(request.id, task)
 }
 
@@ -118,6 +177,7 @@ function stop() {
 
 export function onRequest(_body, ctx) {
   if (process.platform !== 'win32' || ctx.protocol !== 'responses' || (ctx.agent && ctx.agent !== 'codex')) return
+  review(ctx.options)
   // A new turn takes priority over a delayed transfer, even if the new turn
   // goes to a different model and hasn't appeared in the usage log yet.
   if (ctx.session && !ctx.kind) {
@@ -129,15 +189,15 @@ export function onRequest(_body, ctx) {
   const providers = selectedProviders(ctx.options)
   settings = {
     providers,
+    delaySeconds: ctx.options?.delaySeconds,
     enabled: ctx.options?.enabled !== false,
-    tabMode: ctx.options?.tabMode === 'new' ? 'new' : 'same',
+    tabMode: ['auto', 'new'].includes(ctx.options?.tabMode) ? ctx.options.tabMode : 'same',
     askBranch: ctx.options?.askBranch === true
   }
   if (!providers.size || !settings.enabled) {
     stop()
     return
   }
-  delay = Math.max(2, Math.min(30, Number(ctx.options?.delaySeconds) || 3)) * 1000
   until = Date.now() + 1200000
   const key = JSON.stringify([...providers])
   if (timer && current === key) return

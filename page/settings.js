@@ -1,6 +1,8 @@
 const fields = document.querySelector('fieldset')
 const enabled = document.querySelector('#enabled')
 const protectTools = document.querySelector('#protect-tools')
+const idleReview = document.querySelector('#idleReview')
+const reviewRepo = document.querySelector('#reviewRepo')
 const askBranch = document.querySelector('#askBranch')
 const providers = document.querySelector('#providers')
 const providerStatus = document.querySelector('#provider-status')
@@ -17,10 +19,12 @@ function selected() {
 function render() {
   enabled.checked = options.enabled !== false
   if (protectTools) protectTools.checked = options.protectTools !== false
+  if (idleReview) idleReview.checked = options.idleReview === true
+  if (reviewRepo) reviewRepo.value = options.reviewRepo || ''
   askBranch.checked = options.askBranch === true
   askBranch.disabled = !enabled.checked
-  delay.value = String(options.delaySeconds || 3)
-  tabMode.value = options.tabMode === 'new' ? 'new' : 'same'
+  delay.value = String(options.delaySeconds || 1)
+  tabMode.value = ['auto', 'new'].includes(options.tabMode) ? options.tabMode : 'same'
   tabMode.disabled = !enabled.checked
   delay.disabled = !enabled.checked
   for (const button of providers.querySelectorAll('button')) {
@@ -45,6 +49,7 @@ function showProviders(list) {
       const ids = selected()
       if (!ids.delete(id)) ids.add(id)
       const next = { ...options, providers: [...ids] }
+      if (next.idleReview && !selected().size && ids.size) next.reviewSince = Date.now()
       delete next.provider
       save(next)
     })
@@ -102,9 +107,16 @@ async function save(next) {
 }
 
 fields.addEventListener('change', () => {
-  save({ ...options, enabled: enabled.checked, askBranch: askBranch.checked,
+  const next = { ...options, enabled: enabled.checked, askBranch: askBranch.checked,
     protectTools: protectTools ? protectTools.checked : options.protectTools !== false,
-    delaySeconds: Number(delay.value), tabMode: tabMode.value })
+    delaySeconds: Number(delay.value), tabMode: tabMode.value }
+  if (idleReview && reviewRepo) {
+    next.idleReview = idleReview.checked
+    next.reviewRepo = reviewRepo.value.trim().replace(/^"(.+)"$/, '$1')
+    if (!next.idleReview) next.reviewSince = 0
+    else if (!options.idleReview || !options.reviewSince) next.reviewSince = Date.now()
+  }
+  save(next)
 })
 retryProviders.addEventListener('click', loadProviders)
 

@@ -1,6 +1,6 @@
 {
   "name": "magpie-pirten-turn-guard",
-  "version": "1.8.10",
+  "version": "1.8.11",
   "private": true,
   "type": "module",
   "description": "Pirten百轮守护 · Codex CLI 百次调用和 250K 上下文上限自动接续。",
@@ -9,17 +9,17 @@
     "type": "git",
     "url": "https://github.com/jliushi/magpie-pirten-turn-guard.git"
   },
-  "files": ["pirten.hooks.mjs", "privacy.middleware.mjs", "handoff.mjs", "launch.mjs", "same_tab.py", "page/index.html", "page/providers.html", "page/settings.js", "page/settings.css", "README.md"],
+  "files": ["pirten.hooks.mjs", "privacy.middleware.mjs", "handoff.mjs", "launch.mjs", "same_tab.py", "idle_review.py", "page/index.html", "page/providers.html", "page/settings.js", "page/settings.css", "README.md"],
   "magpie": {
     "name": "Pirten百轮守护",
     "summary": {
-      "zh": "Codex CLI 触发百次调用或 250K 上下文上限后自动接续，可选择先询问当前 Git 分支。",
+      "zh": "Codex CLI 百轮和 250K 上限接续，支持主会话和子代理的空闲审查与脱敏。",
       "en": "Continue Codex CLI work at the 100-call or 250K context limit, with an optional Git branch question before handoff."
     },
     "hooks": "./pirten.hooks.mjs",
     "middleware": "./privacy.middleware.mjs",
     "permissions": ["providers:list"],
-    "options": { "enabled": true, "providers": [], "delaySeconds": 3, "tabMode": "same", "askBranch": false, "protectTools": true },
+    "options": { "enabled": true, "providers": [], "delaySeconds": 1, "tabMode": "same", "askBranch": false, "protectTools": true, "idleReview": false, "reviewRepo": "", "reviewSince": 0 },
     "page": {
       "title": "Pirten百轮守护",
       "titles": { "zh": "Pirten百轮守护", "zh-TW": "Pirten百輪守護" },
@@ -29,8 +29,8 @@
   "scripts": {
     "test": "npm run test:unit && npm run test:terminal && npm run test:history",
     "test:unit": "node --test test/*.test.mjs",
-    "test:terminal": "py -3 -B test/test_same_tab.py",
-    "test:history": "node --test test/history-replay.local.mjs",
+    "test:terminal": "py -3 -B -m unittest discover -s test -p test_*.py",
+    "test:history": "node --test test/history-replay.local.mjs && py -3 -B test/idle-history.local.py",
     "test:all": "npm test"
   }
 }

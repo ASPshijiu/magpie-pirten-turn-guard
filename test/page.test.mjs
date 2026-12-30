@@ -9,6 +9,9 @@ test('the desktop sidebar can still load either cached entry after a plugin upgr
   const pkg = JSON.parse(await read('package.json'))
   assert.equal(pkg.magpie.page.file, 'page/index.html')
   const html = await read(pkg.magpie.page.file)
+  assert.equal(pkg.magpie.options.tabMode, 'same')
+  assert.match(html, /<option value="same">仅原标签页<\/option>/)
+  assert.match(html, /<option value="auto">优先当前，后台另开标签页<\/option>/)
   // Magpie retains the parsed sidebar URL while resolving files from the live package.
   for (const entry of ['page/index.html', 'page/providers.html']) {
     assert.ok(pkg.files.includes(entry), entry)

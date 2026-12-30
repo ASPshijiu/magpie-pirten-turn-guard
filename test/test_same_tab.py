@@ -81,7 +81,7 @@ class TerminalReplay(unittest.TestCase):
 
     def test_delayed_redraw_then_current_worktree(self):
         self.picker = PICKER
-        with patch.object(tab, "screen", side_effect=lambda: IDLE if self.time > 4 else (0, [], [])):
+        with patch.object(tab, "screen", side_effect=lambda: IDLE if self.time > 0.4 else (0, [], [])):
             self.assertEqual(tab.wait_for_composer(42, MODEL, self.rollout, self.version), 0)
         self.assertEqual(tab.switch(42, self.locks, MODEL, "交接内容"), 0)
         self.assertEqual(self.sent, ["/new", "\r", "\r", "交接内容", "\r"])
@@ -250,6 +250,284 @@ class TerminalReplay(unittest.TestCase):
             result = tab.switch(42, self.locks, MODEL, "交接内容")
         self.assertEqual(result, tab.HANDOFF_UNCONFIRMED)
         self.assertEqual(self.sent, ["/new", "\r", "交接内容"])
+
+    def test_transient_redraw_at_paste_and_enter_rereads_without_resending(self):
+        # 10:31:07 thread/start -> 10:31:10 handoff-text-unconfirmed.
+        # A six-second echo timeout cannot explain this interval. Replay
+        # both one-shot checks. The original frame was not recorded.
+        for shared, failed_read, blanks in product((False, True), (2, 4), (1, 2)):
+            with self.subTest(shared=shared, failed_read=failed_read, blanks=blanks):
+                self.sent.clear()
+                brief = self.outgoing()
+                if not shared:
+                    self.locks.glob.return_value = [self.new]
+                count = 0
+                def redraw(expected=None):
+                    nonlocal count
+                    count += 1
+                    if failed_read <= count < failed_read + blanks:
+                        return -1, [], []
+                    return self.welcome(prompt="› 交接内容" if self.sent else EMPTY)
+                with patch.object(tab, "screen", side_effect=redraw):
+                    before = self.time
+                    outcome = tab.finish_replacement(42, self.locks, self.new, MODEL, "交接内容", None,
+                                                     brief=brief)
+                self.assertEqual(outcome, 0)
+                self.assertEqual(self.sent, ["交接内容", "\r"])
+                self.assertLess(self.time - before, 1)
+
+    def test_paste_16_after_welcome_recovers_without_another_new(self):
+        # 10:40:30 thread/start, 10:40:33 paste-16. The first readiness
+        # check passed. Simulate focus loss since the screen was not logged.
+        hint = "← for agents · ? for shortcuts     ⚠ 1 warning · f2 to view"
+        for hidden, shared in product((True, False), repeat=2):
+            with self.subTest(hidden=hidden, shared=shared):
+                brief = self.outgoing()
+                if not shared:
+                    self.locks.glob.return_value = [self.new]
+                self.sent.clear()
+                self.time = 0
+                read = 0
+                def screen(expected=None):
+                    nonlocal read
+                    read += 1
+                    _, rows, _ = self.welcome(prompt="› 交接内容" if self.sent else EMPTY)
+                    status = ["", "GPT-6.3 Astra · 凡人 xhigh fast · D:/demo", hint]
+                    if read > 1 and self.time < 1.2:
+                        return (-1 if hidden else 0), rows, status
+                    return 2, rows, status
+                with patch.object(tab, "screen", side_effect=screen):
+                    code = tab.finish_replacement(42, self.locks, self.new, MODEL, "交接内容", None,
+                                                  brief=brief)
+                self.assertEqual(code, 0)
+                self.assertEqual(self.sent, ["交接内容", "\r"])
+                self.assertGreaterEqual(self.time, 1.2)
+                self.assertLess(self.time, 2)
+
+    def test_draft_owner_or_turn_change_while_paste_waits_sends_nothing(self):
+        for reason in ("draft", "owner", "turn", "wrong_model", "closed"):
+            with self.subTest(reason=reason):
+                self.time = 0
+                self.sent.clear()
+                brief = self.outgoing()
+                reads = 0
+                def screen(expected=None):
+                    nonlocal reads
+                    reads += 1
+                    if reads == 1:
+                        return self.welcome()
+                    if reads == 2:
+                        return (0, *self.welcome()[1:])
+                    if reason == "draft" and reads == 3:
+                        return self.welcome(prompt="› 用户正在输入")
+                    if reason == "wrong_model":
+                        return 2, self.welcome()[1], ["other/model"]
+                    return self.welcome()
+                with patch.object(tab, "screen", side_effect=screen), \
+                        patch.object(tab, "attached", side_effect=lambda _: reason != "closed" or reads < 2), \
+                        patch.object(tab, "codex_owner", side_effect=lambda _: 99 if reason == "owner" and reads >= 2 else 42), \
+                        patch.object(tab, "unstarted", side_effect=lambda _: reason != "turn" or reads < 2):
+                    self.assertNotEqual(tab.finish_replacement(42, self.locks, self.new, MODEL,
+                                                               "交接内容", None, brief=brief), 0)
+                self.assertEqual(self.sent, [])
+                self.assertLess(self.time, 10)
+
+    def test_before_enter_focus_recovers_without_repeating_the_paste(self):
+        brief = self.outgoing()
+        def screen(expected=None):
+            if not self.sent:
+                return self.welcome()
+            x, rows, footer = self.welcome(prompt="› 交接内容")
+            return (-1 if 0.2 <= self.time < 0.9 else x), rows, footer
+        with patch.object(tab, "screen", side_effect=screen):
+            self.assertEqual(tab.finish_replacement(42, self.locks, self.new, MODEL, "交接内容", None,
+                                                    brief=brief), 0)
+        self.assertEqual(self.sent, ["交接内容", "\r"])
+
+    def test_focus_wait_is_bounded_and_never_submits_after_a_takeover(self):
+        for stage, change in product(("paste", "enter"), ("timeout", "draft", "menu", "route", "writer", "cwd")):
+            with self.subTest(stage=stage, change=change):
+                brief = self.outgoing()
+                self.sent.clear()
+                self.time = 0
+                checks = 0
+
+                def screen(expected=None):
+                    nonlocal checks
+                    checks += 1
+                    prompt = "› 交接内容" if self.sent else EMPTY
+                    normal = self.welcome(prompt=prompt)
+                    # First read, and (for Enter) paste and echo checks succeed.
+                    n = checks - (1 if stage == "paste" else 3)
+                    if n <= 0 or (n > 3 and change != "timeout"):
+                        return normal
+                    _, rows, footer = normal
+                    if n == 3:
+                        if change == "draft":
+                            rows[-1] = "› 用户输入" if not self.sent else prompt + " 用户追加"
+                        if change == "route":
+                            footer[1] = "other/example"
+                        if change == "menu":
+                            footer.append("↑ previous · ↓ next · enter expand · esc back")
+                        if change == "cwd":
+                            return -1, *self.welcome(r"C:\elsewhere", prompt)[1:]
+                    if n == 2 and change == "writer":
+                        self.locks.glob.return_value.append(Path("01234567-89ab-7000-8000-000000000003.lock"))
+                    return -1, rows, footer
+
+                with patch.object(tab, "screen", side_effect=screen):
+                    result = tab.finish_replacement(42, self.locks, self.new, MODEL, "交接内容", None, brief=brief)
+                self.assertEqual(result, tab.HANDOFF_UNCONFIRMED)
+                self.assertEqual(self.sent, ["交接内容"] if stage == "enter" else [])
+                self.assertLess(self.time, 5.5 if change == "timeout" else 1)
+                if change == "timeout":
+                    self.assertGreaterEqual(self.time, 5)
+
+    def test_losing_the_old_writer_does_not_drop_the_welcome_directory_check(self):
+        for stage, other, blank in product(("paste", "enter"), (False, True), (False, True)):
+            with self.subTest(stage=stage, other=other, blank=blank):
+                brief = self.outgoing()
+                self.sent.clear()
+                reads = 0
+
+                def screen(expected=None):
+                    nonlocal reads
+                    reads += 1
+                    prompt = "› 交接内容" if self.sent else EMPTY
+                    if reads == (2 if stage == "paste" else 4):
+                        # The outgoing thread releases its writer during a redraw.
+                        self.locks.glob.return_value = [self.new]
+                        if blank:
+                            return -1, [], []
+                        return -1, *self.welcome(prompt=prompt)[1:]
+                    if other and len(self.locks.glob.return_value) == 1:
+                        return self.welcome(r"C:\elsewhere", prompt)
+                    return self.welcome(prompt=prompt)
+
+                with patch.object(tab, "screen", side_effect=screen):
+                    result = tab.finish_replacement(42, self.locks, self.new, MODEL, "交接内容", None, brief=brief)
+                self.assertEqual(result, tab.HANDOFF_UNCONFIRMED if other else 0)
+                prior = ["交接内容"] if stage == "enter" else []
+                self.assertEqual(self.sent, prior if other else ["交接内容", "\r"])
+
+    def test_welcome_cursor_above_input_waits_for_real_focus_before_each_key(self):
+        # A frame split above the prompt produces paste-16 with one writer
+        # and paste-19 while the source is still open. Neither log stores rows.
+        for shared, sidebar in product((False, True), repeat=2):
+            with self.subTest(shared=shared, sidebar=sidebar):
+                brief = self.outgoing()
+                if not shared:
+                    self.locks.glob.return_value = [self.new]
+                self.sent.clear()
+                self.time = 0
+                first = True
+                sent_at = []
+                def screen(expected=None):
+                    nonlocal first
+                    x, rows, footer = self.welcome(prompt="› 交接内容" if self.sent else EMPTY)
+                    if not first and (self.time < 0.6 or 0.8 <= self.time < 1.4):
+                        # A visible cursor parked in the title is never proof of focus.
+                        x, rows, footer = 0, rows[:2], rows[2:] + footer
+                    first = False
+                    frame = with_sidebar((x, rows, footer)) if sidebar else (x, rows, footer)
+                    return tab.composer_frame(*frame, True, expected)
+                def send(pid, text):
+                    sent_at.append(self.time)
+                    self.send(pid, text)
+                with patch.object(tab, "screen", side_effect=screen), patch.object(tab, "send", side_effect=send):
+                    result = tab.finish_replacement(42, self.locks, self.new, MODEL, "交接内容", None, brief=brief)
+                self.assertEqual(result, 0)
+                self.assertEqual(self.sent, ["交接内容", "\r"])
+                self.assertGreaterEqual(sent_at[0], 0.6)
+                self.assertGreaterEqual(sent_at[1], 1.4)
+                self.assertLess(self.time, 2)
+
+    def test_welcome_cursor_above_input_never_ignores_a_takeover(self):
+        for change in ("draft", "directory", "model", "menu", "history", "writer", "timeout",
+                       "source_closed", "continued_draft"):
+            with self.subTest(change=change):
+                brief = self.outgoing()
+                self.sent.clear()
+                self.time = 0
+                reads = 0
+                def screen(expected=None):
+                    nonlocal reads
+                    reads += 1
+                    if reads == 1 or (reads > 3 and change != "timeout"):
+                        return self.welcome()
+                    _, rows, footer = self.welcome()
+                    if reads == 2 and change == "source_closed":
+                        self.locks.glob.return_value = [self.new]
+                    if reads == 3:
+                        if change == "source_closed":
+                            return self.welcome(r"C:\other")
+                        if change == "continued_draft":
+                            return 2, rows, ["用户输入的下一行", *footer]
+                        if change == "draft":
+                            rows[-1] = "› 已有草稿"
+                        if change == "directory":
+                            rows[1] = r"C:\other"
+                        if change == "model":
+                            footer[1] = "other/model"
+                        if change == "menu":
+                            footer.append("enter select · esc back")
+                        if change == "history":
+                            rows.insert(-1, "• 上一轮回复")
+                        if change == "writer":
+                            self.locks.glob.return_value.append(Path("01234567-89ab-7000-8000-000000000003.lock"))
+                    return 0, rows[:2], rows[2:] + footer
+                with patch.object(tab, "screen", side_effect=screen):
+                    result = tab.finish_replacement(42, self.locks, self.new, MODEL, "交接内容", None, brief=brief)
+                self.assertEqual(result, tab.HANDOFF_UNCONFIRMED)
+                self.assertEqual(self.sent, [])
+                self.assertLess(self.time, 5.5 if change == "timeout" else 1)
+                if change == "timeout":
+                    self.assertGreaterEqual(self.time, 5)
+
+    def test_confirmation_failures_only_report_the_stage_and_code(self):
+        for stage, code in [("paste", 16), ("echo", 17), ("enter", 16)]:
+            with self.subTest(stage=stage):
+                self.sent.clear()
+                stream = io.StringIO()
+                def redraw(expected=None):
+                    if stage == "paste" or (stage == "enter" and self.time >= 0.25):
+                        return 7, ["› private draft"], [MODEL]
+                    if stage == "echo" or not self.sent:
+                        return 2, [EMPTY], [MODEL]
+                    return 8, ["› private prompt"], [MODEL]
+                self.time = 0
+                with patch.dict(tab.os.environ, {"PIRTEN_GUARD_PROVIDER": "pirten"}), \
+                        patch.object(tab.sys, "stderr", stream), patch.object(tab, "screen", side_effect=redraw):
+                    self.assertFalse(tab.submit(42, self.locks, self.new, MODEL, "private prompt"))
+                self.assertEqual(stream.getvalue(), f"pirten-check={stage}-{code}\n")
+                self.assertEqual(self.sent, [] if stage == "paste" else ["private prompt"])
+
+    def test_late_redraw_does_not_submit_into_a_changed_thread_or_draft(self):
+        for takeover in ("active", "directory", "draft", "writer", "blank"):
+            with self.subTest(takeover=takeover):
+                brief = self.outgoing()
+                self.sent.clear()
+                count = 0
+                def redraw(expected=None):
+                    nonlocal count
+                    count += 1
+                    if count == 4 or (count > 4 and takeover == "blank"):
+                        return -1, [], []
+                    path = "C:\\other" if count > 4 and takeover == "directory" else brief["cwd"]
+                    text = "› 交接内容" if self.sent else EMPTY
+                    if count > 4 and takeover == "draft":
+                        text += " 用户追加"
+                    return self.welcome(path, text)
+                def owners(lock):
+                    return 99 if count >= 4 and takeover == "writer" else 42
+                with patch.object(tab, "screen", side_effect=redraw), \
+                        patch.object(tab, "codex_owner", side_effect=owners), \
+                        patch.object(tab, "unstarted", side_effect=lambda _: count < 4 or takeover != "active"):
+                    outcome = tab.finish_replacement(42, self.locks, self.new, MODEL, "交接内容", None,
+                                                     brief=brief)
+                self.assertEqual(outcome, tab.HANDOFF_UNCONFIRMED)
+                self.assertEqual(self.sent, ["交接内容"])
+                self.assertLessEqual(count, 6)
 
     def test_host_restart_resumes_exact_new_writer_once_without_new_command(self):
         sid = "01234567-89ab-7000-8000-000000000001"
@@ -560,6 +838,7 @@ class TerminalReplay(unittest.TestCase):
             original = folder / ("rollout-first-" + sid + ".jsonl")
             self.assertEqual(tab.main(saved, MODEL, prompt), tab.UNAVAILABLE)
             original.write_bytes(b"hello")
+            (home / "config.toml").write_text('model="pirten/example"\nmodel_provider="magpie"', encoding="utf-8")
             with patch.object(tab, "kernel", Mock()), patch.object(tab, "prepare_handoff", return_value=0), \
                     patch.object(tab, "switch", return_value=0) as switch:
                 self.assertEqual(tab.main(saved, MODEL, prompt), 0)
@@ -572,6 +851,49 @@ class TerminalReplay(unittest.TestCase):
             with patch.object(tab, "new_tab", return_value=0) as new_tab:
                 self.assertEqual(tab.main(saved, MODEL, prompt, QUESTION, ("codex",)), 0)
                 new_tab.assert_called_once_with(("codex",), home / "thread-writer-locks", MODEL, QUESTION, prompt)
+            self.assertEqual(self.sent, [])
+
+    def run_limit_replay(self, home, sid, model, saved):
+        # Never attach to a console. Intercept /new even on a regressed build.
+        prompt = "【Pirten 自动接续 " + sid + "】读取交接摘要"
+        with patch.object(tab, "kernel", Mock()), patch.object(tab, "switch", return_value=0) as switch, \
+                patch.object(tab, "report_frame"), patch.dict(tab.os.environ, {"PIRTEN_GUARD_RESUME": ""}):
+            result = tab.main(saved, model, prompt)
+        return result, switch.call_count
+
+    def test_model_route_and_profile_before_new(self):
+        sid = "01a2c4ae-4d93-7950-9280-b161ab1c4785"
+        with TemporaryDirectory() as root:
+            home = Path(root)
+            saved = home / "pirten-handoff" / sid / "brief.json"
+            saved.parent.mkdir(parents=True)
+            saved.write_text(json.dumps({"source": sid, "sourceBytes": 5}), encoding="utf-8")
+            stamp = tab.datetime.fromtimestamp(int(sid.replace("-", "")[:12], 16) / 1000)
+            folder = home / "sessions" / stamp.strftime("%Y/%m/%d")
+            folder.mkdir(parents=True)
+            (folder / ("rollout-first-" + sid + ".jsonl")).write_bytes(b"hello")
+            self.assertEqual(self.run_limit_replay(home, sid, MODEL, saved), (tab.BACKGROUND, 0))
+            for config, expected in [
+                ('model="pirten/example"\nmodel_provider="magpie"', (0, 1)),
+                ('\ufeffmodel_provider="magpie"\nprofile="a"\n[profiles.a]\nmodel="pirten/example"', (0, 1)),
+                ('model="pirten/example"\nmodel_provider="magpie"\n[profiles.b]\nmodel="other/example"', (0, 1)),
+                ('model="pirten/example"\nmodel_provider="magpie"\nprofile="missing"', (tab.BACKGROUND, 0)),
+                ('model="pirten/example"\nmodel_provider="magpie"\nprofile="a"\n[profiles.a]\nmodel_provider="other"', (tab.BACKGROUND, 0)),
+                ('model="pirten/example"', (tab.BACKGROUND, 0)),
+                ('model="other/example"\nmodel_provider="magpie"', (tab.BACKGROUND, 0)),
+                ('model="pirten/example"\nmodel_provider="other"', (tab.BACKGROUND, 0)),
+                ('model="pirten/example"\nprofile="a"\n[profiles.a]\nmodel="other/example"', (tab.BACKGROUND, 0)),
+                ('model="other/example"\n[profiles.unused]\nmodel="pirten/example"', (tab.BACKGROUND, 0)),
+                ('model="incomplete', (tab.BACKGROUND, 0)),
+            ]:
+                with self.subTest(config=config):
+                    (home / "config.toml").write_text(config, encoding="utf-8")
+                    self.assertEqual(self.run_limit_replay(home, sid, MODEL, saved), expected)
+            self.frame = (5, [ERROR, "› draft"], [MODEL])
+            self.assertEqual(self.run_limit_replay(home, sid, MODEL, saved), (tab.NOT_EMPTY, 0))
+            self.frame = (2, [ERROR, EMPTY], [MODEL])
+            with patch.object(tab, "codex_owner", side_effect=[42, 42, 99]):
+                self.assertEqual(self.run_limit_replay(home, sid, MODEL, saved), (tab.CHANGED, 0))
             self.assertEqual(self.sent, [])
 
     def test_branch_queue_skips_only_injected_parts_of_current_codex_header(self):
@@ -699,6 +1021,120 @@ class TerminalReplay(unittest.TestCase):
         return tab.prepare_handoff(42, self.locks, MODEL, self.rollout, self.version,
                                    brief or {"source": "old"}, current)
 
+    def browsing(self, prompt=EMPTY, visible=False, error=None):
+        # 2026-12-30: the rejected console reported pirten-frame=-1,20,19.
+        # Reconstruct only the relevant rows from the screenshot.
+        above = [""] * 20
+        below = [""] * 12 + [
+            error or "■ pirten: 当前会话上下文已接近 250K 上限，请直接新开一个会话继续",
+            "", "", prompt, "", "GPT-6.3 Astra · pirten xhigh fast · D:/demo · 审查昨天的对接方案与实现",
+            "↑ previous · ↓ next · enter expand · esc back"]
+        if visible:
+            return tab.composer_frame(2, above + below[:-3], below[-3:], True)
+        return tab.composer_frame(0, above, below, False)
+
+    def test_history_navigation_fast_fallback_without_typing(self):
+        self.frame = self.browsing()
+        x, above, below = self.frame
+        self.assertEqual((x, len(above), len(below)), (-1, 20, 19))
+        for self.frame in (self.frame, self.browsing(visible=True), with_sidebar(self.browsing(error=ERROR))):
+            before = self.time
+            self.assertEqual(self.prepare(), tab.BACKGROUND)
+            self.assertLessEqual(self.time - before, 1.6)
+            self.assertNotEqual(tab.target_status(self.frame, MODEL, False, False), 0)
+        self.assertEqual(self.sent, [])
+
+    def test_history_navigation_yields_to_composer_and_checks_activity(self):
+        browser = self.browsing()
+        with patch.object(tab, "screen", side_effect=lambda: browser if self.time < 0.3 else IDLE):
+            self.assertEqual(self.prepare(), 0)
+        self.assertLess(self.time, 1)
+        self.frame = browser
+        self.assertEqual(self.prepare(Mock(side_effect=[True, False])), tab.CHANGED)
+        for self.frame in (self.browsing("› 草稿"), self.browsing("› 草稿", visible=True),
+                           self.browsing("› 草稿\n第二行"), with_sidebar(self.browsing("› draft"))):
+            self.assertEqual(self.prepare(), tab.NOT_EMPTY)
+        self.assertEqual(self.sent, [])
+
+    def test_history_navigation_rechecks_draft_before_fallback(self):
+        self.frame = self.browsing()
+        def current():
+            self.frame = self.browsing("› 刚输入的草稿")
+            return True
+        self.assertEqual(self.prepare(current), tab.NOT_EMPTY)
+        self.assertEqual(self.sent, [])
+
+    def test_last_frame_before_new_preserves_a_late_draft(self):
+        # The terminal can repaint while writer ownership is being resolved.
+        for self.frame in (self.browsing("› 正在输入"), self.browsing("› 正在输入", visible=True),
+                           with_sidebar(self.browsing("› draft")),
+                           (-1, [ERROR, ""], ["› draft", "", MODEL]),
+                           (4, [ERROR, "› draft", "  next line"], [MODEL])):
+            with self.subTest(frame=self.frame):
+                with patch.object(tab, "wait_for_composer", return_value=0):
+                    self.assertEqual(self.prepare(), tab.NOT_EMPTY)
+                self.assertEqual(tab.switch(42, self.locks, MODEL, "交接"), tab.NOT_EMPTY)
+                self.assertEqual(self.sent, [])
+
+    def test_navigation_with_warning_does_not_receive_new_or_enter(self):
+        self.picker = None
+        x, rows, footer = self.browsing(visible=True)
+        warning = "⚠ 1 warning · f2 to view"
+        for status in (footer + [warning], footer[:-1] + [footer[-1] + "  " + warning],
+                       footer[:-1] + ["↑ previous · ↓ next ·", "enter expand · esc back"]):
+            for self.frame in ((x, rows, status), with_sidebar((x, rows, status))):
+                with self.subTest(status=status):
+                    self.sent.clear()
+                    self.locks.glob.return_value = []
+                    self.assertNotEqual(tab.switch(42, self.locks, MODEL, "交接"), 0)
+                    self.assertEqual(self.sent, [])
+                    self.assertEqual(self.prepare(), tab.BACKGROUND)
+
+    def test_navigation_flips_during_wait_never_submit_twice(self):
+        self.picker = None
+        browser = self.browsing()
+        # Replay redraws at successive 100 ms polling boundaries.
+        for transition in range(16):
+            self.time = 0
+            self.sent.clear()
+            self.frame = IDLE
+            self.locks.glob.return_value = []
+            def redraw(expected=None):
+                return browser if self.time < transition / 10 else self.frame
+            with self.subTest(transition=transition), patch.object(tab, "screen", side_effect=redraw):
+                outcome = self.prepare()
+                if outcome == 0:
+                    self.assertEqual(tab.switch(42, self.locks, MODEL, "交接"), 0)
+                    self.assertEqual(self.sent, ["/new", "\r", "交接", "\r"])
+                else:
+                    self.assertIn(outcome, (tab.BACKGROUND, tab.NOT_FOCUSED, tab.LAYOUT))
+                    self.assertEqual(self.sent, [])
+                self.assertLessEqual(self.time, 2)
+
+    def test_unrecognized_screen_returns_to_scheduler_quickly(self):
+        for pending in ((0, [], []), (0, [ERROR, ""], [MODEL]), (0, [ERROR, "rendering"], [])):
+            start = self.time
+            with patch.object(tab, "screen", side_effect=lambda: IDLE if self.time - start > 4 else pending):
+                self.assertEqual(self.prepare(), tab.LAYOUT)
+            self.assertLessEqual(self.time - start, 1.5)
+        self.assertEqual(self.sent, [])
+
+    def test_hidden_draft_survives_redraw_and_ambiguous_frames(self):
+        lines = [ERROR, "", "› 等一下", "  第二行", "", MODEL, "? for shortcuts"]
+        draft = tab.composer_frame(0, lines[:1], lines[1:], False)
+        for self.frame in (draft, with_sidebar(draft), (2, [ERROR, "› draft"], ["", MODEL])):
+            self.assertEqual(self.prepare(), tab.NOT_EMPTY)
+            start = self.time
+            with patch.object(tab, "screen", side_effect=lambda: self.frame if self.time - start < 0.3 else (0, [], [])):
+                self.assertEqual(self.prepare(), tab.NOT_EMPTY)
+        self.assertEqual(self.sent, [])
+
+    def test_draft_appearing_during_last_background_check_takes_priority(self):
+        with patch.object(tab, "wait_for_composer", return_value=tab.NO_LIMIT), \
+                patch.object(tab, "screen", side_effect=[(2, [EMPTY], [MODEL]), (5, ["› abc"], [MODEL])]):
+            self.assertEqual(self.prepare(), tab.NOT_EMPTY)
+        self.assertEqual(self.sent, [])
+
     def test_background_limit_never_types_in_the_foreground_session(self):
         self.locks.glob.return_value = [self.new]
         for label in (MODEL, "other/model"):
@@ -723,13 +1159,15 @@ class TerminalReplay(unittest.TestCase):
             before = self.time
             self.assertEqual(tab.target_status(self.frame, MODEL, False, False), tab.LAYOUT)
             self.assertEqual(self.prepare(), tab.BACKGROUND)
-            self.assertGreaterEqual(self.time - before, 30)
+            self.assertLessEqual(self.time - before, 1.6)
         self.frame = idle
         self.assertEqual(self.prepare(Mock(side_effect=[True, False])), tab.CHANGED)
         with patch.object(tab, 'wait_for_composer', return_value=tab.LAYOUT):
-            for changed in (IDLE, (2, lines[:-1] + ['› draft'], status), (2, [EMPTY], status)):
+            for changed in (IDLE, (2, [EMPTY], status)):
                 with patch.object(tab, 'screen', side_effect=[idle, changed]):
                     self.assertEqual(self.prepare(), tab.LAYOUT)
+            with patch.object(tab, 'screen', side_effect=[idle, (2, lines[:-1] + ['› draft'], status)]):
+                self.assertEqual(self.prepare(), tab.NOT_EMPTY)
             with patch.object(tab, 'screen', return_value=IDLE):
                 self.assertEqual(self.prepare(), tab.LAYOUT)
         self.assertEqual(self.sent, [])

@@ -106,6 +106,8 @@ function switchTab(turn, brief, saved, askBranch, provider, resume = '') {
       // Cursor column, rows above and below. Explains a rejected screen.
       const shape = /^pirten-frame=-?\d+,\d+,\d+/.exec(diagnostic)
       if (shape) console.warn('[pirten-handoff]', shape[0])
+      const check = /^pirten-check=(?:paste|echo|enter)-\d{2}\s*$/.exec(diagnostic)
+      if (check) console.warn('[pirten-handoff]', brief.source.slice(0, 8), check[0].trim())
       resolve(helperResult(code, diagnostic))
     })
   })
@@ -140,6 +142,7 @@ const switchFailures = new Map([
   [25, 'composer-not-focused'],
   [26, 'python-missing'],
   [27, 'terminal-io-error'],
+  [28, 'same-tab-not-ready'],
   [29, 'terminal-attach-retry']
 ])
 
@@ -156,7 +159,7 @@ export async function launchHandoff(turn, brief, file, options = {}, same = swit
     // Only the helper can prove a live background source, before sending
     // any keys. Never launch on a single failed check or a partial switch.
     // launchPending decides what happens after the retries run out.
-    if (code === 28) {
+    if (code === 28 && options.tabMode === 'auto') {
       if (!options.backgroundCurrent || !await options.backgroundCurrent()) return 'session-changed'
       return startTab('background-tab')
     }
@@ -172,32 +175,44 @@ export async function launchHandoff(turn, brief, file, options = {}, same = swit
 // Retry only failures that occurred BEFORE the first key. Keep the same
 // exclusive launch.lock across retries. No second attempt after /new or wt.
 const retryable = new Set(['layout-unrecognized', 'composer-not-empty',
-  'composer-not-focused', 'limit-not-visible', 'model-mismatch', 'terminal-attach-retry'])
-
-// A draft means the user is writing there, so it never ends in a new tab.
-const unconfirmed = status => status !== 'composer-not-empty' &&
-  (retryable.has(status) || /^terminal-io-before-/.test(status))
+  'composer-not-focused', 'limit-not-visible', 'model-mismatch', 'terminal-attach-retry',
+  'same-tab-not-ready'])
 
 export async function launchPending(turn, brief, saved, options, launch = launchHandoff,
     pause = sleep, now = Date.now, separate = openTerminal) {
-  const deadline = now() + 5 * 60_000
-  let delay = 2000
+  // Only auto mode has a short deadline and can fall back to another tab.
+  // Otherwise keep the same launch lock while the original composer recovers.
+  const allowFallback = options.tabMode === 'auto'
+  const start = now()
+  const pendingUntil = start + 5 * 60_000
+  let deadline = allowFallback ? start + 1500 : pendingUntil
+  let delay = 150
+  let sawDraft = false
   let status
   for (;;) {
     if (!await options.current()) return 'session-changed'
     status = await launch(turn, brief, saved, options)
     // The helper reports session-changed only before sending any keys.
     // A late command exit can change the file during its console wait.
-    if (status === 'session-changed' && now() < deadline && await options.refresh?.()) continue
+    if (status === 'session-changed' && now() < pendingUntil && await options.refresh?.()) continue
     if (!retryable.has(status) && !/^terminal-io-before-/.test(status)) return status
-    if (now() + delay >= deadline) break
+    if (status === 'composer-not-empty' && !sawDraft) {
+      // A later unreadable frame does not prove the user cleared the draft.
+      sawDraft = true
+      deadline = pendingUntil
+      delay = 2000
+    }
+    // Reserve a full helper poll before sleeping, then recheck for timer
+    // drift. A late retry would otherwise add another 1.2s to the wait.
+    const latestStart = deadline - 1200
+    if (now() + delay > latestStart) break
     await pause(delay)
-    if (now() >= deadline) break
+    if (now() > latestStart) break
     delay = Math.min(delay * 2, 15000)
   }
   // Every attempt stopped before the first key. Continue without reading the
   // screen, as long as the source is still open and stopped at the same limit.
-  if (!unconfirmed(status) || !options.backgroundCurrent || !await options.backgroundCurrent()) return status
+  if (!allowFallback || sawDraft || !options.backgroundCurrent || !await options.backgroundCurrent()) return status
   if (options.claimTab && !options.claimTab()) return 'duplicate'
   await separate(turn, brief, saved, options.askBranch === true)
   return 'background-tab'

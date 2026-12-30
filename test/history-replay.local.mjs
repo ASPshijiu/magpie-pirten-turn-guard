@@ -1,11 +1,13 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { candidate, findRollout, readHandoff } from '../handoff.mjs'
 import { onProvider } from '../privacy.middleware.mjs'
-import { transfer } from '../launch.mjs'
+import { launchHandoff, launchPending, terminalArgs, transfer } from '../launch.mjs'
+import { followUsage, handoffDelay } from '../pirten.hooks.mjs'
 
 const codexHome = process.env.CODEX_HOME || path.join(os.homedir(), '.codex')
 const usageFile = path.join(os.homedir(), '.config', 'magpie', 'usage.jsonl')
@@ -63,7 +65,7 @@ function serialize(records) {
   return records.map(record => JSON.stringify(record)).join('\n') + '\n'
 }
 
-async function replay(row, expected, checkDuplicate) {
+async function replay(row, expected, checkDuplicate, checkLaunch) {
   const label = row.session.slice(0, 8) + ' ' + row.t
   const ended = Date.parse(row.t) + Number(row.ms)
   const request = candidate(row, ended, row.provider)
@@ -82,6 +84,11 @@ async function replay(row, expected, checkDuplicate) {
     const result = await readHandoff(codexHome, file, request)
     assert.equal(Boolean(result), expected, label)
     if (expected) {
+      // Ensure the faster default still waits for the actual Codex stop
+      // record, including when usage.jsonl was read late in a poll cycle.
+      const stop = Date.parse(result.brief.stoppedAt)
+      const poll = ended + 900
+      assert.ok(poll + handoffDelay(ended, undefined, poll) >= stop, label + ' 接续早于错误落盘')
       assert.equal(result.brief.parent, parent, label)
       const edits = records.filter(r => r.type === 'event_msg' && r.payload.type === 'item_completed' &&
         r.payload.item?.type === 'FileChange' && r.payload.item.status === 'completed')
@@ -92,11 +99,15 @@ async function replay(row, expected, checkDuplicate) {
     }
     // A receipt is bound to the original cwd. Only standalone launches can
     // be moved to an empty directory without changing their chain of trust.
-    if (parent && expected) return false
+    if (parent && expected) {
+      assert.ok(!checkLaunch, 'expected a standalone source for the full console replay')
+      return false
+    }
     for (const record of records) {
       if (record.type === 'session_meta' || record.type === 'turn_context') record.payload.cwd = root
     }
     await writeFile(file, serialize(records))
+    if (checkLaunch) return await checkLaunch(root, request, result)
     let launches = 0
     const launch = async (turn, brief, saved) => {
       launches++
@@ -115,6 +126,133 @@ async function replay(row, expected, checkDuplicate) {
     await rm(root, {recursive:true, force:true})
   }
 }
+
+test('Dec 30 10:47 limit stays in the original tab after a delayed focus recovery', async t => {
+  const row = failures.find(r => r.session.startsWith('01a2c4b2-') && /100\s*轮上限/.test(r.err))
+  assert.ok(row, 'missing 10:47 original-tab sample')
+  // The log recorded -1,36,3. Rebuild the relevant screenshot rows and
+  // simulate a two-second loss of focus, not a claim about its real duration.
+  const script = `
+import json, sys
+from pathlib import Path
+from unittest.mock import Mock, patch
+sys.path.insert(0, sys.argv[1])
+import test_same_tab as replay
+tab = replay.tab
+saved = Path(sys.argv[2])
+replay.MODEL = sys.argv[3]
+case = replay.TerminalReplay()
+case.setUp()
+try:
+    case.picker = None
+    case.time = int(sys.argv[4]) / 1000
+    prompt = "【Pirten 自动接续 " + saved.parent.name + "】离线回放"
+    rows = [""] * 33 + [sys.argv[5], "", replay.EMPTY]
+    footer = ["", "  GPT-6.3 Astra · pirten xhigh fast · D:/demo 排查Pirten插件未生效及未接续原因",
+              "  ← for agents · ? for shortcuts            ⚠ 1 warning · f2 to view"]
+    def frame(expected=None):
+        if case.sent:
+            return case.frame
+        return (-1 if case.time < 2 else 2, rows, footer)
+    def send(pid, text):
+        case.send(pid, text)
+        if case.sent == ["/new", chr(13)]:
+            locks = saved.parents[2] / "thread-writer-locks"
+            (locks / (saved.parent.name + ".lock")).unlink()
+            (locks / case.new.name).touch()
+    env = {"PIRTEN_GUARD_UNSENT": str(saved.with_name("launch.unsent"))}
+    with patch.object(tab, "kernel", Mock()), patch.object(tab, "screen", side_effect=frame), \\
+         patch.object(tab, "report_frame"), patch.object(tab, "send", side_effect=send), \\
+         patch.dict(tab.os.environ, env, clear=True):
+        code = tab.main(saved, replay.MODEL, prompt)
+    assert case.sent == ([] if code else ["/new", chr(13), prompt, chr(13)]), (code, len(case.sent))
+    print(json.dumps([code, round(case.time * 1000), len(case.sent)]))
+finally:
+    case.doCleanups()
+`
+  await replay(row, true, false, async (root, request) => {
+    await writeFile(path.join(root, 'config.toml'), 'model_provider="magpie"\nmodel=' + JSON.stringify(request.model))
+    await mkdir(path.join(root, 'thread-writer-locks'))
+    await writeFile(path.join(root, 'thread-writer-locks', request.id + '.lock'), '')
+    let clock = 0
+    const checks = []
+    const forbidden = () => assert.fail('opened another terminal')
+    const consoleReplay = (turn, brief, saved, options) => launchHandoff(turn, brief, saved, options, () => {
+      const [code, ms, keys] = JSON.parse(execFileSync('py',
+        ['-3', '-I', '-B', '-c', script, import.meta.dirname, saved, turn.model, String(clock), row.err],
+        {windowsHide: true, encoding: 'utf8', timeout: 15000}))
+      checks.push([code, keys])
+      clock = ms
+      return code
+    }, forbidden)
+    const launch = (...args) => launchPending(...args, consoleReplay, ms => { clock += ms }, () => clock, forbidden)
+    const results = await Promise.all([transfer(root, request, launch), transfer(root, request, launch)])
+    assert.deepEqual(results.sort(), ['duplicate', 'same-tab'])
+    assert.deepEqual(checks, [[25, 0], [0, 4]])
+    t.diagnostic('10:47 simulated original-tab handoff, /new=1, prompts=1, new tabs=0')
+  })
+})
+
+test('Dec 30 navigation replay: one isolated handoff through both helpers, with no keys or real tab', async t => {
+  const row = failures.find(r => r.session.startsWith('01a2c4a4-') && /250\s*K\s*上限/i.test(r.err))
+  assert.ok(row, 'missing the 68.7s handoff sample')
+  // Only the numeric result crosses the process boundary. TerminalReplay
+  // replaces the kernel, console, keyboard, writer checks and clock.
+  const script = `
+import json, sys
+sys.path.insert(0, sys.argv[1])
+from test_same_tab import TerminalReplay
+case = TerminalReplay()
+case.setUp()
+try:
+    case.frame = case.browsing()
+    result = case.prepare()
+    print(json.dumps(dict(code=result, ms=round(case.time * 1000), keys=len(case.sent))))
+finally:
+    case.doCleanups()
+`
+  const frame = JSON.parse(execFileSync('py', ['-3', '-I', '-B', '-c', script, import.meta.dirname],
+    {windowsHide: true, encoding: 'utf8', timeout: 30000}))
+  assert.equal(frame.code, 28)
+  assert.equal(frame.keys, 0)
+  assert.ok(frame.ms <= 1600)
+  await replay(row, true, false, async (root, request, result) => {
+    const log = path.join(root, 'usage.jsonl')
+    const writer = path.join(root, 'thread-writer-locks', request.id + '.lock')
+    await mkdir(path.dirname(writer))
+    await writeFile(writer, '')
+    await writeFile(log, '')
+    const events = []
+    const readNew = followUsage(log, event => events.push(event))
+    await writeFile(log, serialize([row, row]))
+    let clock = request.ended + 820
+    await readNew(clock, new Set([row.provider]))
+    assert.deepEqual(events, [request, request])
+    clock += handoffDelay(request.ended, 3, clock)
+    const opened = []
+    const fakeTab = (turn, brief, saved, ask) => {
+      assert.equal(brief.source, row.session)
+      assert.equal(brief.cwd, root)
+      const args = terminalArgs(turn, brief, saved, ['codex.exe'], ask)
+      assert.equal(args[args.indexOf('-m') + 1], request.model)
+      assert.equal(args[args.indexOf('-C') + 1], root)
+      assert.ok(args.at(-1).includes(row.session))
+      opened.push(clock)
+    }
+    const consoleReplay = (turn, brief, saved, options) => launchHandoff(turn, brief, saved, options, () => {
+      clock += frame.ms
+      return frame.code
+    }, fakeTab)
+    const launch = (turn, brief, saved, options) => launchPending(turn, brief, saved, options,
+      consoleReplay, ms => { clock += ms }, () => clock, fakeTab)
+    const results = await Promise.all(events.map(event => transfer(root, {...event, tabMode:'auto'}, launch)))
+    assert.deepEqual(results.sort(), ['background-tab', 'duplicate'])
+    assert.equal(opened.length, 1)
+    const elapsed = opened[0] - Date.parse(result.brief.stoppedAt)
+    assert.ok(elapsed >= 2800 && elapsed <= 5000, 'virtual delay including saved 3s wait: ' + elapsed)
+    t.diagnostic('navigation virtual delay=' + elapsed + 'ms, tabs=' + opened.length + ', keys=' + frame.keys)
+  })
+})
 
 for (const [title, pattern, expected] of [
   ['100-call', /100\s*(?:次|轮)上限/, true],

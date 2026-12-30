@@ -11,7 +11,7 @@
 <body>
   <main>
     <h1>Pirten百轮守护</h1>
-    <p>Codex CLI 触发百次调用或 250K 上下文上限后，在原工作目录自动接续任务。</p>
+    <p>管理 Codex 主会话和子代理的空闲审查、脱敏与上限接续。</p>
     <fieldset disabled>
       <section class="provider-settings" aria-labelledby="provider-title">
         <h2 id="provider-title">监控供应商 <small>可多选</small></h2>
@@ -20,11 +20,20 @@
         <button id="retry-providers" type="button" hidden>重新读取</button>
       </section>
       <label>
-        <span>加强所选供应商的工具调用、结果和模型回复脱敏</span>
+        <span>加强工具调用、模型回复和子代理消息脱敏</span>
         <input id="protect-tools" type="checkbox" role="switch" checked>
       </label>
+      <section class="idle-settings">
+        <label>
+          <span>空闲 30 分钟后自动审查提交</span>
+          <input id="idleReview" type="checkbox" role="switch">
+        </label>
+        <small>主会话和子代理分别计数。仅给轮次或工具调用不足的会话派发，每条提交只派一次。</small>
+        <label for="reviewRepo">审查仓库</label>
+        <input id="reviewRepo" type="text" placeholder="留空使用各会话的工作目录" spellcheck="false" autocomplete="off">
+      </section>
       <label>
-        <span>自动接续 Codex 会话</span>
+        <span>百轮或 250K 上限后自动接续主会话</span>
         <input id="enabled" type="checkbox" role="switch">
       </label>
       <label>
@@ -34,13 +43,15 @@
       <label>
         <span>新会话打开位置</span>
         <select id="tabMode">
-          <option value="same">优先当前，后台另开标签页</option>
+          <option value="same">仅原标签页</option>
+          <option value="auto">优先当前，后台另开标签页</option>
           <option value="new">新标签页</option>
         </select>
       </label>
       <label>
         <span>报错后等待</span>
         <select id="delay">
+          <option value="1">1 秒</option>
           <option value="3">3 秒</option>
           <option value="5">5 秒</option>
           <option value="10">10 秒</option>
@@ -50,12 +61,16 @@
     </fieldset>
     <output role="status"></output>
     <details>
+      <summary>空闲审查什么时候停止？</summary>
+      <p>插件按本地记录检查 15 次助手回复、2 次有效提问、工具定义和实际工具往返。满足这些条件或已达 100 次回复时停止。每次审查正常完成后重新计时。审查使用真实额度。</p>
+    </details>
+    <details>
       <summary>什么时候会自动接续？</summary>
       <p>所选供应商返回 HTTP 400，且同一条 Codex 会话因百次调用上限或接近 250K 上下文上限被要求新开会话时，插件会自动接续。普通限流和网络错误会跳过。</p>
     </details>
     <details>
       <summary>新会话会接到哪些内容？</summary>
-      <p>优先在当前标签页用 <code>/new</code> 接续。后台会话达到上限时，插件会核对原会话记录，另开标签页继续。输入框有草稿时会等待，原会话已有新消息或已关闭时会停止。</p>
+      <p>默认在原标签页用 <code>/new</code> 接续。输入框暂时失焦或有草稿时，插件最多等 5 分钟。原会话有新消息或已关闭时停止。</p>
       <p>Codex 自动加载项目指令和环境信息。插件在本机读取 Git 分支，默认只发一条交接提示。开启额外提问后，先发「查询当前git分支」，等回答结束再发交接提示。</p>
       <p>交接文件暂存在 Codex 数据目录下的 <code>pirten-handoff</code> 文件夹。新会话完整读取并继续工作后，插件会自动删除这份文件。</p>
     </details>

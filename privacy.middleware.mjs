@@ -185,6 +185,39 @@ function protectArguments(text, jsonRequired) {
 
 const isText = part => part && (part.type === 'input_text' || part.type === 'text' || part.type === 'output_text')
 
+function metadata(value) {
+  if (typeof value !== 'string') return value || {}
+  try { return JSON.parse(value) || {} } catch { return {} }
+}
+
+function childRequest(body, ctx) {
+  if (ctx.kind === 'collab_spawn') return true
+  const uuid = /^[a-f0-9]{8}-[a-f0-9]{4}-7[a-f0-9]{3}-[a-f0-9]{4}-[a-f0-9]{12}$/i
+  for (const raw of [body.client_metadata, body.metadata]) {
+    const client = metadata(raw)
+    const turn = metadata(client['x-codex-turn-metadata'])
+    const thread = turn.thread_id || client.thread_id
+    const session = turn.session_id || client.session_id || ctx.session
+    if (uuid.test(thread) && uuid.test(session) && thread !== session) return true
+  }
+  return false
+}
+
+// Codex puts the assignment and the result notification in user-role items.
+// Redact the decoded result, keeping the notification envelope and agent ID.
+function delegatedText(text, child, secrets) {
+  if (typeof text !== 'string') return text
+  const notice = /^(\s*<subagent_notification>\s*)([\s\S]*?)(\s*<\/subagent_notification>\s*)$/.exec(text)
+  if (notice) {
+    const clean = value => protect(value, secrets)
+    const result = secrets ? maskHeaderJson(notice[2], clean) : undefined
+    return notice[1] + (result ?? clean(notice[2])) + notice[3]
+  }
+  if (!child) return text
+  const structured = secrets ? maskHeaderJson(text, value => protect(value, true)) : undefined
+  return structured ?? protect(text, secrets)
+}
+
 export function onProvider(body, ctx) {
   const options = ctx.options || {}
   if (ctx.protocol !== 'responses' || ctx.agent !== 'codex') return
@@ -193,21 +226,26 @@ export function onProvider(body, ctx) {
   const ids = Array.isArray(options.providers) ? options.providers : [options.provider]
   const id = ctx.provider && ctx.provider.id
   if (!id || !ids.includes(id) || !body || !Array.isArray(body.input)) return
-  const changed = { results: 0, calls: 0, replies: 0 }
+  const child = childRequest(body, ctx)
+  const changed = { results: 0, calls: 0, replies: 0, delegated: 0 }
   const clean = (holder, field, kind) => {
-    const next = kind === 'calls' ? protectArguments(holder[field], field === 'arguments') : protect(holder[field], maskSecrets)
+    const next = kind === 'delegated' ? delegatedText(holder[field], child, maskSecrets)
+      : kind === 'calls' ? protectArguments(holder[field], field === 'arguments') : protect(holder[field], maskSecrets)
     if (next === holder[field]) return
     holder[field] = next
     changed[kind]++
   }
-  // The provider checks the whole request, including what the model itself wrote.
-  // User and developer messages stay as written.
   for (const item of body.input) {
     if (!item) continue
     if (item.type === 'function_call_output' || item.type === 'custom_tool_call_output') {
       if (typeof item.output === 'string') clean(item, 'output', 'results')
       else if (Array.isArray(item.output)) {
         for (const part of item.output) if (isText(part)) clean(part, 'text', 'results')
+      }
+    } else if (item.role === 'user') {
+      if (typeof item.content === 'string') clean(item, 'content', 'delegated')
+      else if (Array.isArray(item.content)) {
+        for (const part of item.content) if (isText(part)) clean(part, 'text', 'delegated')
       }
     } else if (!maskSecrets) {
       continue
@@ -222,10 +260,10 @@ export function onProvider(body, ctx) {
       }
     }
   }
-  const { results, calls, replies } = changed
-  if (!results && !calls && !replies) return
+  const { results, calls, replies, delegated } = changed
+  if (!results && !calls && !replies && !delegated) return
   // Counts only. This is how a live run can be confirmed without test requests.
   const session = typeof ctx.session === 'string' && /^[a-f0-9]{8}-/i.test(ctx.session) ? ctx.session.slice(0, 8) : '-'
-  console.info?.('[pirten-privacy]', session, `results=${results} calls=${calls} replies=${replies}`)
+  console.info?.('[pirten-privacy]', session, `results=${results} calls=${calls} replies=${replies} delegated=${delegated}`)
   return body
 }
