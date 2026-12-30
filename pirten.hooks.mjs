@@ -200,7 +200,8 @@ export function createGuard({ home, usage, platform, launch, finish = finishHand
         ticket.goal ? settings.continueGoal : ticket.archive && settings.archiveOriginal)
     if (!ticket.goal && (ticket.archive || ticket.belay)) {
       // 20 分钟只限制取得收据的时间，收到后可以在本地等待命令退出。
-      ticket.waitForCommands = async () => {
+      let waitingHost=false
+      ticket.waitForCommands = async stage => {
         if (ticket.expires !== Infinity) {
           ticket.expires = Infinity
           if (queue && !pendingRecord) pendingRecord = await queue.save(ticket).catch(error=>{
@@ -208,6 +209,10 @@ export function createGuard({ home, usage, platform, launch, finish = finishHand
             throw error
           })
           console.info('[pirten-handoff]',ticket.source.slice(0,8),ticket.belay ? 'belay-delete-waiting' : 'archive-waiting-commands')
+        }
+        if (stage==='host' && !waitingHost) {
+          waitingHost=true
+          console.info('[pirten-handoff]',ticket.source.slice(0,8),'belay-delete-waiting-host')
         }
         return new Promise(resolve => setTimeout(resolve,5000).unref?.())
       }

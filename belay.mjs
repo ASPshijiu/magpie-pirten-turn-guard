@@ -227,6 +227,34 @@ async function readerAccepted(home,client,ticket) {
   }
 }
 
+// Codex 的退出事件可能早于 Belay 的任务列表刷新。只等待已核对过的命令，
+// 等待期间只刷新会话列表，结束后再核对双方完整记录。
+async function waitForBelayTasks(client,ticket,snapshot,active) {
+  const {source,runningCommands,belay:proof}=ticket
+  const {ws,sourceId,settings}=proof
+  let known
+  while (active()) {
+    const session=(await client.sessions(ws)).find(s=>s.id===sourceId)
+    const tasks=session?.background_tasks
+    if (!tasks?.length) return true
+    if (!Array.isArray(tasks) || session.provider_session_id!==source || session.status!=='error' ||
+        !eligible(session,{cwd:ticket.cwd,model:settings.model}) || !sameSettings(session,proof)) return false
+    if (!known) {
+      const entries=await client.entries(ws,sourceId)
+      known=new Map(entries.filter(e=>e.session_id===sourceId && e.body?.type==='tool' &&
+        e.body.input?.type==='commandExecution' && runningCommands.includes(e.body.input.processId))
+        .map(e=>[e.id,e.seq]))
+    }
+    if (!tasks.every(t=>t.kind==='shell' && t.name==='commandExecution' && t.entry &&
+        Number.isSafeInteger(t.seq) && known.get(t.entry)===t.seq)) return false
+    await ticket.waitForCommands('host')
+    const info=await lstat(snapshot.file)
+    if (info.ino!==snapshot.info.ino || info.dev!==snapshot.info.dev || info.size!==snapshot.info.size ||
+        info.mtimeMs!==snapshot.info.mtimeMs) return false
+  }
+  return false
+}
+
 // 只有在收到真实交接回执后才登记等待。恢复时再次确认两边的身份与原失败轮次。
 export async function finishBelayDeletion(home,ticket,active,connect=belayChannel) {
   const skipped='belay-delete-skipped',unknown='belay-delete-unconfirmed'
@@ -244,6 +272,8 @@ export async function finishBelayDeletion(home,ticket,active,connect=belayChanne
     const snapshot=await sourceSnapshot(home,ticket,active,true)
     if (!snapshot || !active()) return skipped
     const client=await connect()
+    if (ticket.runningCommands?.length && ticket.waitForCommands &&
+        !await waitForBelayTasks(client,ticket,snapshot,active)) return skipped
     const turn={cwd,model:settings.model,turn_id:sourceTurn}
     const child=await readerAccepted(home,client,ticket)
     if (!child || !active()) return skipped

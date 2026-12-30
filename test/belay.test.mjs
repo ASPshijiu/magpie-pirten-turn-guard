@@ -236,6 +236,7 @@ test('Belay 只在独立授权并核实摘要、原失败轮次和接手回执�
     assert.fail(reason+' '+logs.join(','))
   }
   const delayed=['late-exit','long-wait','reload','race','cancel-wait','config-changed','reader-continued','reader-missing',
+    'lag-clear','lag-cancel','lag-reader','lag-unknown','lag-change',
     'chain','wrong-chain','no-chain','prior-turn','wrong-owner',
     'middle-limit','middle-compact','middle-fault','middle-unconfirmed','middle-queued','middle-wrong-prompt','middle-resumed','middle-cycle']
   for(const reason of ['ok','working',...delayed,'branch','default','disable','disabled-at-launch','config-off',
@@ -364,13 +365,29 @@ test('Belay 只在独立授权并核实摘要、原失败轮次和接手回执�
         guard=monitor();start(reader)
         await until(()=>logs.includes('belay-delete-resumed'),reason)
       }
+      if(reason.startsWith('lag-')){
+        const task={entry:'shell',seq:3,kind:'shell',name:'commandExecution'}
+        original.background_tasks=[task]
+        sourceLog.unshift({session_id:original.id,id:task.entry,seq:task.seq,turn:7,body:{type:'tool',kind:'shell',
+          name:task.name,input:{type:task.name,processId:reason==='lag-unknown'?'99':'77'}}})
+      }
       await appendFile(file,record('event_msg',{type:'item_completed',turn_id:reason==='prior-turn'?'earlier':'first',item:{type:'CommandExecution',
         process_id:'77',exit_code:0,status:'completed'}}))
       await tick(guard,5001)
+      if(reason.startsWith('lag-')&&reason!=='lag-unknown'){
+        await until(()=>logs.includes('belay-delete-waiting-host'),reason)
+        assert.equal((await queue.pending()).length,1)
+        assert.ok(!writes.some(x=>x[0]==='delete'))
+        if(reason==='lag-cancel')start(id)
+        if(reason==='lag-reader')child.status='error'
+        if(reason==='lag-change')await appendFile(file,user('继续旧会话'))
+        delete original.background_tasks
+        await tick(guard,5001)
+      }
       await until(async()=>!(await queue.pending()).length,reason)
     }
     const removed=['ok','working','late-exit','branch','long-wait','reload','race','reader-continued','chain','prior-turn',
-      'middle-limit','middle-compact'].includes(reason)
+      'middle-limit','middle-compact','lag-clear'].includes(reason)
     if(reason==='manual')await until(()=>logs.includes('belay-source-gone'),reason)
     const uncertain=['lost-response','not-deleted'].includes(reason)
     if(removed||uncertain)await until(()=>logs.includes(removed?'belay-deleted':'belay-delete-unconfirmed'),reason)
