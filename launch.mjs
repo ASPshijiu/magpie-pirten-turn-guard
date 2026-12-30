@@ -212,6 +212,8 @@ export async function transfer(home, request, launch, connect = archiveChannel) 
   if (!file) return 'missing'
   const result = await readHandoff(home, file, request)
   if (!result) return 'skipped'
+  const active = () => !request.active || request.active(result.belayAgents)
+  if (!active()) return 'continued'
   const { turn, brief } = result
   if (belay && (result.goal.triggered || result.goal.updated || result.goal.status && result.goal.status !== 'complete')) {
     return 'belay-goal-stopped'
@@ -259,7 +261,7 @@ export async function transfer(home, request, launch, connect = archiveChannel) 
     }
     await saveBrief()
     async function refresh() {
-      if (request.active && !request.active()) return false
+      if (!active()) return false
       const latest = await readHandoff(home, file, request)
       if (!latest || latest.version.size <= version.size || latest.turn.turn_id !== turn.turn_id ||
           latest.brief.stoppedAt !== brief.stoppedAt || await readFile(lock, 'utf8') !== owner) return false
@@ -271,14 +273,14 @@ export async function transfer(home, request, launch, connect = archiveChannel) 
       await saveBrief()
       const info = await stat(file)
       return info.size === version.size && info.mtimeMs === version.mtimeMs &&
-        (!request.active || request.active())
+        active()
     }
     async function current() {
       if (belay && await findRollout(home, request.id, 'belay') !== file) return false
       const info = await stat(file)
       if (info.size > version.size) return refresh()
       return info.size === version.size && info.mtimeMs === version.mtimeMs &&
-        (!request.active || request.active())
+        active()
     }
     function claimTab() {
       // Compete with claim_typing() in the helper using a single atomic unlink.
@@ -308,7 +310,7 @@ export async function transfer(home, request, launch, connect = archiveChannel) 
       if (belay && (!request.deleteBelayOriginal || !proof || brief.pendingQuestions?.length)) return
       request.onHandoff?.({ source: brief.source, sourceTurn: turn.turn_id, cwd: brief.cwd,
         provider: request.provider, sourceBytes: version.size, sourceMtime: version.mtimeMs, sourceDigest, runningCommands,
-        ...(belay ? {belay:{...proof,sourceFile:file,briefDigest,kind:request.kind},commandTurns} : {}),
+        ...(belay ? {belay:{...proof,sourceFile:file,briefDigest,kind:request.kind},commandTurns,belayAgents:result.belayAgents} : {}),
         reader, readerTurn, ...(goal ? { goal } : {}) })
     }
     const status = await launch(turn, brief, saved, { provider: request.provider, tabMode: request.tabMode, askBranch: request.askBranch === true,

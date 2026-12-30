@@ -87,6 +87,8 @@ export function archiveQueue(home, config = path.join(os.homedir(), '.config', '
       typeof r.cwd === 'string' && path.isAbsolute(r.cwd) && Number.isSafeInteger(r.sourceBytes) &&
       r.sourceBytes > 0 && Number.isFinite(r.sourceMtime) && /^[0-9a-f]{64}$/.test(r.sourceDigest) &&
       Array.isArray(r.runningCommands) && r.runningCommands.length > 0 &&
+      (r.belayAgents===undefined || (r.belay && Array.isArray(r.belayAgents) &&
+        r.belayAgents.every(id=>typeof id==='string' && sessionId.test(id) && id!==r.source))) &&
       (r.commandTurns===undefined || (r.belay && r.commandTurns && typeof r.commandTurns==='object' &&
         !Array.isArray(r.commandTurns) && Object.entries(r.commandTurns).every(([id,turn])=>
           r.runningCommands.includes(id) && typeof turn==='string' && /^[\w-]{1,100}$/.test(turn)))) &&
@@ -110,6 +112,7 @@ export function archiveQueue(home, config = path.join(os.homedir(), '.config', '
     const record = {source,sourceTurn,reader,readerTurn,provider,cwd,sourceBytes,sourceMtime,sourceDigest,runningCommands,version,digest}
     if (ticket.belay) record.belay = belayProof(ticket,digest)
     if (ticket.commandTurns) record.commandTurns = ticket.commandTurns
+    if (ticket.belayAgents) record.belayAgents = ticket.belayAgents
     await writeFile(file(source,ticket.belay),JSON.stringify(record),{flag:'wx',mode:0o600})
     return record
   }
@@ -271,16 +274,18 @@ export function createGuard({ home, usage, platform, launch, finish = finishHand
     const prior = running.get(request.id)
     if (prior && prior.ended >= request.ended) return
     if (prior) prior.cancelled = true
-    clearTimeout(pending.get(request.id))
-    const task = setTimeout(async () => {
+    clearTimeout(pending.get(request.id)?.timer)
+    const job = { ended: request.ended, belay, cancelled: false }
+    job.timer = setTimeout(async () => {
       // Wait for the previous turn to release its launch.lock. A second 400
       // from a real follow-up must not be lost as a duplicate.
       if (prior) await prior.done.catch(() => {}) // logged by the original job
-      if (pending.get(request.id) !== task) return
+      if (pending.get(request.id) !== job) return
       pending.delete(request.id)
       if (!settings.enabled || !settings.providers.has(request.provider)) return
-      const job = { ended: request.ended, cancelled: false, archive: !belay && settings.archiveOriginal,
-        goal: !belay && settings.continueGoal, deleteBelayOriginal: deleteRequested && settings.deleteBelayOriginal }
+      job.archive = !belay && settings.archiveOriginal
+      job.goal = !belay && settings.continueGoal
+      job.deleteBelayOriginal = deleteRequested && settings.deleteBelayOriginal
       running.set(request.id, job)
       try {
         job.done = transfer(home, { ...request, belayConnect, tabMode: settings.tabMode, askBranch: settings.askBranch,
@@ -293,7 +298,8 @@ export function createGuard({ home, usage, platform, launch, finish = finishHand
               handoffs.set(request.id, { ...ticket, archive, expires: Date.now() + 1200000 })
             }
           },
-          active: () => !job.cancelled && settings.enabled && settings.providers.has(request.provider) }, launch, connect)
+          active: agents => !job.cancelled && (!job.checkParent || !!agents?.length) &&
+            settings.enabled && settings.providers.has(request.provider) }, launch, connect)
         const status = await job.done
         console.info('[pirten-handoff]', request.id.slice(0, 8), status)
       } catch (error) {
@@ -302,7 +308,7 @@ export function createGuard({ home, usage, platform, launch, finish = finishHand
         if (running.get(request.id) === job) running.delete(request.id)
       }
     }, delay)
-    pending.set(request.id, task)
+    pending.set(request.id, job)
   }
 
   function stop() {
@@ -311,7 +317,7 @@ export function createGuard({ home, usage, platform, launch, finish = finishHand
     read = undefined
     clearInterval(timer)
     timer = undefined
-    for (const task of pending.values()) clearTimeout(task)
+    for (const job of pending.values()) clearTimeout(job.timer)
     pending.clear()
     for (const job of running.values()) job.cancelled = true
     for (const task of cleaning.values()) clearTimeout(task)
@@ -328,15 +334,21 @@ export function createGuard({ home, usage, platform, launch, finish = finishHand
       seenBelay=true
       console.info('[pirten-handoff]', 'belay-request-seen')
     }
-    // A new turn takes priority over a delayed transfer, even if the new turn
-    // goes to a different model and hasn't appeared in the usage log yet.
+    // Belay 的子任务沿用主会话编号，入口请求未必带有 kind。仅当日志能证明
+    // 本轮启动过子任务时才继续核实原失败轮次。用户新消息仍会使记录或客户端检查失败。
     if (ctx.session && !ctx.kind) {
       resuming?.add(ctx.session)
-      clearTimeout(pending.get(ctx.session))
-      pending.delete(ctx.session)
-      handoffs.delete(ctx.session)
+      const checkParent = belay && ctx.agent==='belay'
+      const waiting = pending.get(ctx.session)
+      if (checkParent && waiting?.belay) waiting.checkParent = true
+      else if (waiting) {
+        clearTimeout(waiting.timer)
+        pending.delete(ctx.session)
+      }
+      if (!checkParent || !handoffs.get(ctx.session)?.belayAgents?.length) handoffs.delete(ctx.session)
       const job = running.get(ctx.session)
-      if (job) job.cancelled = true
+      if (checkParent && job?.belay) job.checkParent = true
+      else if (job) job.cancelled = true
     }
     const providers = selectedProviders(ctx.options)
     settings = {

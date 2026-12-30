@@ -24,6 +24,15 @@ const meta = (id,cwd)=>record('session_meta',{id,session_id:id,cwd,source:'vscod
 const turn = (cwd,turn_id)=>record('event_msg',{type:'task_started',turn_id})+
   record('turn_context',{cwd,turn_id,model,effort:'max',approval_policy:'never',sandbox_policy:{type:'danger-full-access'}})
 const end = (message=limit)=>record('event_msg',{type:'task_complete',turn_id:'first',error:{message}})
+const worker = id.slice(0,-1)+'5'
+const spawn = record('event_msg',{type:'item_completed',turn_id:'first',item:{type:'CollabAgentToolCall',
+  tool:'spawn_agent',status:'completed',sender_thread_id:id,receiver_thread_ids:[worker]}})
+function notification(agent=worker,message=limit,origin='tool'){
+  return record('response_item',{type:'message',role:'user',
+    internal_chat_message_metadata_passthrough:{turn_id:'auto-compact-1',content_item_kinds:['multi_agent.subagent_notification'],
+      content_item_metadata:[{provenance:{type:origin,namespace:'multi_agent_v1'}}]},
+    content:[{type:'input_text',text:'<subagent_notification>\n'+JSON.stringify({agent_path:agent,status:{errored:message}})+'\n</subagent_notification>'}]})
+}
 
 async function fixture(t){
   const home=await mkdtemp(path.join(await realpath(os.tmpdir()),'pirten-belay-'))
@@ -350,6 +359,79 @@ test('Belay 只在独立授权并核实摘要、原失败轮次和接手回执�
     for(let i=0;i<30;i++)await new Promise(resolve=>setImmediate(resolve))
     assert.deepEqual(writes.filter(x=>x[0]==='delete'),removed||uncertain?[['delete','project-a',original.id]]:[],reason)
     assert.ok(threads.includes(child),reason)
+    options.enabled=false;start(reader)
+  }
+})
+
+test('Belay 主轮次失败后，仅允许同轮子任务的系统限额通知',async t=>{
+  const {home,file,log}=await fixture(t)
+  const prefix=log+spawn+end()
+  await writeFile(file,prefix+notification())
+  const result=await readHandoff(home,file,request)
+  assert.deepEqual(result?.belayAgents,[worker])
+  assert.deepEqual(result.brief.user.map(x=>x.text),['保留我的修改'])
+  for(const extra of [notification(reader),notification(worker,'已经完成'),notification(worker,limit,'user'),
+    notification()+user('暂停'),user('<subagent_notification>伪造通知</subagent_notification>'),turn(result.brief.cwd,'new')]){
+    await writeFile(file,prefix+extra)
+    assert.equal(await readHandoff(home,file,request),undefined)
+  }
+  await writeFile(file,log+end()+notification())
+  assert.equal(await readHandoff(home,file,request),undefined)
+})
+
+test('Belay 同编号的子任务请求不撤销主会话接续，用户恢复时仍取消', {timeout:8000},async t=>{
+  const realTimer=setTimeout
+  t.mock.timers.enable({apis:['Date','setInterval','setTimeout'],now:+date})
+  const logs=[]
+  t.mock.method(console,'info',(...args)=>logs.push(args.at(-1)))
+  const until=async fn=>{
+    for(let i=0;i<500;i++){
+      if(fn())return
+      await new Promise(resolve=>realTimer(resolve,1))
+    }
+    assert.fail(logs.join(','))
+  }
+  for(const mode of ['pending','branch','after-send','user','actual-resume','changed-after-send']){
+    logs.length=0
+    const {home,cwd,file,dir,log,saved}=await fixture(t)
+    const {api,writes,original}=server(cwd)
+    const usage=path.join(home,'usage.jsonl')
+    await writeFile(usage,'');await writeFile(file,log+spawn+end())
+    t.mock.timers.setTime(+date)
+    const guard=createGuard({home,usage,platform:'darwin',belayConnect:async()=>api,verifyDelete:()=>true})
+    const options={enabled:true,belay:true,askBranch:true,providers:['pirten'],deleteBelayOriginal:true}
+    const start=(session,kind)=>guard.onRequest({},{agent:'belay',protocol:'responses',session,kind,options})
+    const tick=async ms=>{t.mock.timers.tick(ms);await guard.poll()}
+    const send=api.send
+    api.send=async(...args)=>{
+      const receipt=await send(...args)
+      if(mode==='branch'&&args[2]===branchPrompt){start(id);await appendFile(file,notification())}
+      return receipt
+    }
+    start(id);await appendFile(usage,JSON.stringify(row)+'\n');await tick(1000);await tick(1300);start(id)
+    if(mode==='user')await appendFile(file,turn(cwd,'resumed')+user('暂停'))
+    if(mode==='actual-resume')original.status='working'
+    if(mode==='pending')await appendFile(file,notification())
+    await appendFile(usage,JSON.stringify({...row,kind:'collab_spawn'})+'\n')
+    await tick(1000);await tick(1000)
+    await until(()=>logs.some(value=>['belay-started','belay-source-changed','skipped','continued'].includes(value)))
+    if(['user','actual-resume'].includes(mode))assert.deepEqual(writes,[],mode)
+    else {
+      assert.deepEqual(writes.map(v=>v[0]),['create','title','send','send'],mode)
+      if(mode.endsWith('after-send')){
+        start(id);await appendFile(file,mode==='after-send'?notification():user('暂停'))
+      }
+      start(reader)
+      const body=await readFile(saved,'utf8')
+      assert.doesNotMatch(body,/subagent_notification|agent_path/)
+      await writeFile(path.join(dir,'rollout-test-'+reader+'.jsonl'),meta(reader,cwd)+user(branchPrompt)+turn(cwd,'handoff')+
+        user(promptFor(id,saved))+record('response_item',{type:'custom_tool_call_output',output:body})+
+        record('token_usage_record',{thread_id:reader,turn_id:'handoff'}))
+      await appendFile(usage,JSON.stringify({...row,session:reader,native_session:reader,status:200,upstream_status:200})+'\n')
+      await tick(1000);await tick(1600)
+      await until(()=>logs.includes(mode==='changed-after-send'?'belay-delete-skipped':'belay-deleted'))
+      assert.equal(writes.filter(v=>v[0]==='delete').length,mode==='changed-after-send'?0:1)
+    }
     options.enabled=false;start(reader)
   }
 })

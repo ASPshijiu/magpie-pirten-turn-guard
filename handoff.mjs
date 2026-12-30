@@ -298,10 +298,30 @@ function commandExited(item) {
     (item.status === 'completed' ? item.exit_code === 0 : item.status === 'failed' && item.exit_code !== 0)
 }
 
+// Belay 会把子任务限额通知作为 user 消息附在主轮次结束之后。
+// 只认本轮真实启动的子任务、工具来源和单独的错误通知，不按正文前缀放行。
+function belayLimitNotice(record,agents) {
+  if (!agents?.length || record.type!=='response_item') return false
+  const p=record.payload, meta=p?.internal_chat_message_metadata_passthrough
+  const origin=meta?.content_item_metadata?.[0]?.provenance
+  if (p?.type!=='message' || p.role!=='user' || p.content?.length!==1 || p.content[0]?.type!=='input_text' ||
+      meta?.content_item_kinds?.length!==1 || meta.content_item_kinds[0]!=='multi_agent.subagent_notification' ||
+      meta.content_item_metadata?.length!==1 || origin?.type!=='tool' || origin.namespace!=='multi_agent_v1') return false
+  const text=p.content[0].text
+  if (typeof text!=='string') return false
+  const body=text.trim().match(/^<subagent_notification>([\s\S]+)<\/subagent_notification>$/)?.[1]
+  if (!body) return false
+  try {
+    const {agent_path,status}=JSON.parse(body)
+    return agents.includes(agent_path) && Object.keys(status).length===1 && handoffError(status.errored)
+  } catch { return false }
+}
+
 // 仅在文件变化时检查新增记录。所有命令结束后再核对交接时的原始字节。
-export async function commandExitState(file, {sourceBytes, sourceMtime, sourceDigest, sourceTurn, runningCommands, commandTurns}, info) {
+export async function commandExitState(file, {sourceBytes, sourceMtime, sourceDigest, sourceTurn, runningCommands, commandTurns, belayAgents}, info) {
   const {size} = info
-  if (!runningCommands?.length || !runningCommands.every(id => /^\d+$/.test(id)) || !sourceDigest ||
+  if (!Array.isArray(runningCommands) || (!runningCommands.length && !belayAgents?.length) ||
+      !runningCommands.every(id => /^\d+$/.test(id)) || !sourceDigest ||
       !Number.isSafeInteger(sourceBytes) || sourceBytes < 1 || size < sourceBytes) return 'changed'
   if (size === sourceBytes) return info.mtimeMs === sourceMtime ? 'waiting' : 'changed'
   const remaining = new Set(runningCommands)
@@ -312,6 +332,7 @@ export async function commandExitState(file, {sourceBytes, sourceMtime, sourceDi
   for await (const raw of lines) {
     let event
     try { event = JSON.parse(raw) } catch { return complete ? 'changed' : 'waiting' }
+    if (belayLimitNotice(event,belayAgents)) continue
     const {type,payload:p} = event
     const owner = commandTurns?.[p?.item?.process_id] ?? sourceTurn
     if (type !== 'event_msg' || p?.type !== 'item_completed' || p.turn_id !== owner ||
@@ -334,10 +355,11 @@ export async function sourceSnapshot(home, ticket, active, archiving = false) {
   if (!file || (ticket.belay && file !== ticket.belay.sourceFile)) return false
   let info = await lstat(file)
   if (!info.isFile()) return false
-  if (archiving && ticket.runningCommands?.length) {
+  const lateNotice=ticket.belay && ticket.belayAgents?.length && info.size>sourceBytes
+  if (archiving && (ticket.runningCommands?.length || lateNotice)) {
     if (ticket.goal) return false
     let state = await commandExitState(file,ticket,info)
-    while (state === 'waiting' && active() && ticket.waitForCommands) {
+    while (state === 'waiting' && ticket.runningCommands?.length && active() && ticket.waitForCommands) {
       await ticket.waitForCommands()
       if (!active()) return false
       const next = await lstat(file)
@@ -371,12 +393,14 @@ export async function readHandoff(home, file, request) {
   let questionCalls = [], userInTurn = false
   let runningCommands = new Set()
   const commandOwners = new Map()
+  let belayAgents = []
   let goalResponse = false
   for await (const raw of lines) {
     line++
     if (!raw.trim()) continue
     const record = JSON.parse(raw)
     const p = record.payload
+    if (end && belayLimitNotice(record,belayAgents)) continue
     if (record.type === 'session_meta') {
       meta = p
       if (!matchesSession(meta, request.id, request.target)) return
@@ -385,6 +409,7 @@ export async function readHandoff(home, file, request) {
     if (record.type === 'event_msg') {
       if (p.type === 'task_started') {
         started = p.turn_id
+        belayAgents = []
         questionCalls = []
         userInTurn = false
         goal.triggered = p.turn_attribution?.turn_trigger === 'goal'
@@ -404,6 +429,13 @@ export async function readHandoff(home, file, request) {
         goal.updated = false
       }
       if (p.type === 'turn_aborted' && (!p.turn_id || p.turn_id === started)) started = undefined
+      if (request.target==='belay' && started && p.turn_id===started && p.type==='item_completed' &&
+          p.item?.type==='CollabAgentToolCall' && p.item.tool==='spawn_agent' && p.item.status==='completed' &&
+          p.item.sender_thread_id===request.id && Array.isArray(p.item.receiver_thread_ids)) {
+        for (const id of p.item.receiver_thread_ids) {
+          if (sessionId.test(id) && id!==request.id && !belayAgents.includes(id)) belayAgents.push(id)
+        }
+      }
       // A completed tool can wrap a failed command. Keep the exit code from
       // the command event, without copying the command or its output.
       const processId = String(p.item?.process_id)
@@ -534,6 +566,7 @@ export async function readHandoff(home, file, request) {
   const earlier = [...commandOwners].filter(([,owner])=>owner!==started)
   return { brief, turn, version, goal, runningCommands: [...runningCommands], sourceDigest: hash?.digest('hex'),
     ...(earlier.length ? {commandTurns:Object.fromEntries(earlier)} : {}),
+    ...(belayAgents.length ? {belayAgents} : {}),
     questionTurns: userInTurn && !goal.triggered && !goal.updated ? questionTurns : null }
 }
 
