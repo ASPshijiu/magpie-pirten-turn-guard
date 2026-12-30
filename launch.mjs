@@ -5,7 +5,7 @@ import { promisify } from 'node:util'
 import { setTimeout as sleep } from 'node:timers/promises'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { branchPrompt, findRollout, isModelRoute, promptFor, readHandoff } from './handoff.mjs'
+import { branchPrompt, digest, findRollout, isModelRoute, promptFor, readHandoff } from './handoff.mjs'
 import { archiveChannel, launchCodexHost, sourceGoal } from './codexhost.mjs'
 import { launchBelay } from './belay.mjs'
 
@@ -250,9 +250,12 @@ export async function transfer(home, request, launch, connect = archiveChannel) 
   }
   try {
     brief.gitBranch = await currentBranch(brief.cwd)
+    let briefDigest
     async function saveBrief() {
       brief.sourceBytes = version.size
-      await writeFile(saved, JSON.stringify(brief, null, 2), { mode: 0o600 })
+      const body = JSON.stringify(brief, null, 2)
+      if (belay) briefDigest = digest(body)
+      await writeFile(saved, body, { mode: 0o600 })
     }
     await saveBrief()
     async function refresh() {
@@ -300,9 +303,11 @@ export async function transfer(home, request, launch, connect = archiveChannel) 
       await release()
       return 'continued'
     }
-    function onHandoff(reader, readerTurn) {
+    function onHandoff(reader, readerTurn, proof) {
+      if (belay && (!request.deleteBelayOriginal || !proof || brief.pendingQuestions?.length)) return
       request.onHandoff?.({ source: brief.source, sourceTurn: turn.turn_id, cwd: brief.cwd,
         provider: request.provider, sourceBytes: version.size, sourceMtime: version.mtimeMs, sourceDigest, runningCommands,
+        ...(belay ? {belay:{...proof,sourceFile:file,briefDigest,kind:request.kind}} : {}),
         reader, readerTurn, ...(goal ? { goal } : {}) })
     }
     const status = await launch(turn, brief, saved, { provider: request.provider, tabMode: request.tabMode, askBranch: request.askBranch === true,

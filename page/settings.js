@@ -5,6 +5,7 @@ if (onMac) document.querySelector('h1').textContent = 'Pirten百轮守护 · Cod
 const fields = document.querySelector('fieldset')
 const enabled = document.querySelector('#enabled')
 const belay = document.querySelector('#belay')
+const deleteBelayOriginal = document.querySelector('#deleteBelayOriginal')
 const protectTools = document.querySelector('#protect-tools')
 const askBranch = document.querySelector('#askBranch')
 const continueGoal = document.querySelector('#continueGoal')
@@ -24,6 +25,10 @@ function selected() {
 function render() {
   enabled.checked = options.enabled !== false
   if (belay) belay.checked = options.belay === true
+  if (deleteBelayOriginal) {
+    deleteBelayOriginal.checked = options.deleteBelayOriginal === true && belay.checked
+    deleteBelayOriginal.disabled = !enabled.checked || !belay.checked
+  }
   if (protectTools) protectTools.checked = options.protectTools !== false
   askBranch.checked = options.askBranch === true
   askBranch.disabled = !enabled.checked
@@ -116,6 +121,7 @@ async function save(next) {
 fields.addEventListener('change', () => {
   save({ ...options, enabled: enabled.checked, askBranch: askBranch.checked, archiveOriginal: archiveOriginal.checked,
     ...(belay ? {belay: belay.checked} : {}),
+    ...(deleteBelayOriginal ? {deleteBelayOriginal: belay.checked && deleteBelayOriginal.checked} : {}),
     continueGoal: continueGoal.checked,
     protectTools: protectTools ? protectTools.checked : options.protectTools !== false,
     delaySeconds: Number(delay.value), tabMode: tabMode.value })

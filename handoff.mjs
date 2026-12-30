@@ -155,7 +155,7 @@ function collectBriefs(item, source, copies) {
   if (body) copies.add(body)
 }
 
-function digest(text) {
+export function digest(text) {
   return createHash('sha256').update(text).digest('hex')
 }
 
@@ -199,7 +199,7 @@ export async function cleanupReadBrief(home, reader, target, onReceipt) {
       const folder = path.join(home, 'pirten-handoff', parent)
       const saved = path.join(folder, 'brief.json')
       const lock = path.join(folder, 'launch.lock')
-      let brief
+      let brief, fingerprint
       try {
         if (!(await lstat(path.dirname(folder))).isDirectory() || !(await lstat(folder)).isDirectory() ||
             !(await lstat(lock)).isFile() || !(await lstat(saved)).isFile()) return 'unrelated'
@@ -210,7 +210,8 @@ export async function cleanupReadBrief(home, reader, target, onReceipt) {
         }
         brief = JSON.parse(body)
         if (brief.cwd !== meta.cwd) return 'unrelated'
-        await writeFile(lock, JSON.stringify({reader, digest: digest(body)}))
+        fingerprint = digest(body)
+        await writeFile(lock, JSON.stringify({reader, digest: fingerprint}))
         await unlink(saved)
       } catch (error) {
         if (error.code === 'ENOENT') return 'absent'
@@ -218,9 +219,11 @@ export async function cleanupReadBrief(home, reader, target, onReceipt) {
       }
       // Old logs still qualify for cleanup, but only a response in the exact
       // turn that received our prompt is evidence for automatic archival.
-      if (target === 'codexhost' && prompt === promptFor(parent, saved, brief.goalHandoff, brief.pendingQuestions) &&
+      const belay = target === 'belay' && !brief.goalHandoff && !brief.pendingQuestions?.length
+      if ((target === 'codexhost' || belay) && prompt === promptFor(parent, saved, brief.goalHandoff, brief.pendingQuestions) &&
           turn && turn === promptTurn && p?.turn_id === turn && p.thread_id === reader) {
-        await onReceipt?.({ source: parent, reader, readerTurn: turn, cwd: meta.cwd, sourceBytes: brief.sourceBytes })
+        await onReceipt?.({ source: parent, reader, readerTurn: turn, cwd: meta.cwd, sourceBytes: brief.sourceBytes,
+          ...(belay ? {belayDigest:fingerprint} : {}) })
       }
       return 'removed'
     }
@@ -324,12 +327,36 @@ export async function commandExitState(file, {sourceBytes, sourceMtime, sourceDi
   return last === 10 && hash.digest('hex') === sourceDigest ? 'finished' : 'changed'
 }
 
+export async function sourceSnapshot(home, ticket, active, archiving = false) {
+  const {source,sourceBytes,sourceMtime} = ticket
+  const file = await findRollout(home, source, ticket.belay ? 'belay' : undefined)
+  if (!file || (ticket.belay && file !== ticket.belay.sourceFile)) return false
+  let info = await lstat(file)
+  if (!info.isFile()) return false
+  if (archiving && ticket.runningCommands?.length) {
+    if (ticket.goal) return false
+    let state = await commandExitState(file,ticket,info)
+    while (state === 'waiting' && active() && ticket.waitForCommands) {
+      await ticket.waitForCommands()
+      if (!active()) return false
+      const next = await lstat(file)
+      if (!next.isFile() || next.ino !== info.ino || next.dev !== info.dev || next.size < info.size) return false
+      if (next.size === info.size && next.mtimeMs === info.mtimeMs) continue
+      info = next
+      state = await commandExitState(file,ticket,info)
+    }
+    if (state !== 'finished' || !active()) return false
+  } else if (info.size !== sourceBytes || info.mtimeMs !== sourceMtime) return false
+  return {file,info}
+}
+
 // Read public dialogue only. Tool output, reasoning and system prompts stay in the original log.
 export async function readHandoff(home, file, request) {
   const version = await stat(file)
   const input = createReadStream(file)
   const lines = createInterface({ input, crlfDelay: Infinity })
-  const hash = request.target === 'codexhost' ? createHash('sha256') : null
+  const mac = request.target === 'codexhost' || request.target === 'belay'
+  const hash = mac ? createHash('sha256') : null
   if (hash) input.on('data', chunk => hash.update(chunk))
   let meta, turn, started, end, parent, line = 0
   const recorded = new Set()
@@ -403,7 +430,7 @@ export async function readHandoff(home, file, request) {
         (goal.triggered || goal.updated)) goalResponse = true
     end = record.type === 'event_msg' && p.type === 'task_complete' ? record : undefined
     if (record.type !== 'response_item') continue
-    if (request.target === 'codexhost' && p.type === 'message' && p.role === 'developer') {
+    if (mac && p.type === 'message' && p.role === 'developer') {
       for (const part of p.content || []) {
         if (part.text?.startsWith('<command_sessions>')) runningCommands = commandSessions(part.text)
       }
@@ -449,7 +476,6 @@ export async function readHandoff(home, file, request) {
     if (lastTool && p.call_id === lastTool.id && p.type.endsWith('_output')) lastTool.resultLine = line
   }
   const error = end?.payload.error?.message || ''
-  const mac = request.target === 'codexhost' || request.target === 'belay'
   const expectedError = (mac || request.kind !== 'compact') && handoffError(error,request.kind)
   // Belay 使用本机默认模型时，Magpie 可能只在请求日志里补上供应商前缀。
   const bareModel = request.target === 'belay' && /^[\w.-]+$/.test(turn?.model || '') &&

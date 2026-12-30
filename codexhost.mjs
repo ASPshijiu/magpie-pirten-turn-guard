@@ -5,7 +5,7 @@ import { request } from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import { promisify } from 'node:util'
-import { branchPrompt, commandExitState, confirmedGoalTurn, findRollout, isModelRoute, promptFor, sessionId } from './handoff.mjs'
+import { branchPrompt, confirmedGoalTurn, sourceSnapshot, isModelRoute, promptFor, sessionId } from './handoff.mjs'
 
 const execute = promisify(execFile)
 const binary = '/Applications/codexhost.app/Contents/MacOS/codexhost'
@@ -236,28 +236,6 @@ export async function sourceGoal(home, id, evidence, enabled, connect = archiveC
     // Older Hosts without the goal RPC can still handle ordinary sessions.
     return goalTurn || evidence.status ? false : null
   }
-}
-
-async function sourceSnapshot(home, ticket, active, archiving = false) {
-  const {source,sourceBytes,sourceMtime} = ticket
-  const file = await findRollout(home, source)
-  let info = await lstat(file)
-  if (!info.isFile()) return false
-  if (archiving && ticket.runningCommands?.length) {
-    if (ticket.goal) return false
-    let state = await commandExitState(file,ticket,info)
-    while (state === 'waiting' && active() && ticket.waitForCommands) {
-      await ticket.waitForCommands()
-      if (!active()) return false
-      const next = await lstat(file)
-      if (!next.isFile() || next.ino !== info.ino || next.dev !== info.dev || next.size < info.size) return false
-      if (next.size === info.size && next.mtimeMs === info.mtimeMs) continue
-      info = next
-      state = await commandExitState(file,ticket,info)
-    }
-    if (state !== 'finished' || !active()) return false
-  } else if (info.size !== sourceBytes || info.mtimeMs !== sourceMtime) return false
-  return {file,info}
 }
 
 async function sourceUnchanged(snapshot, ticket, active, run, client) {

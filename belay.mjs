@@ -1,11 +1,11 @@
 import {X509Certificate} from 'node:crypto'
 import {constants} from 'node:fs'
-import {open} from 'node:fs/promises'
+import {lstat, open} from 'node:fs/promises'
 import {request} from 'node:https'
 import os from 'node:os'
 import path from 'node:path'
 import {setTimeout as sleep} from 'node:timers/promises'
-import {branchPrompt, handoffError, promptFor, sessionId} from './handoff.mjs'
+import {branchPrompt, findRollout, handoffError, promptFor, sessionId, sourceSnapshot} from './handoff.mjs'
 
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i
 
@@ -53,6 +53,7 @@ export async function belayChannel(home = os.homedir()) {
           chunks.push(part)
         })
         res.on('end',()=>{
+          if (method==='DELETE') return res.statusCode===204 ? resolve() : fail()
           if (res.statusCode < 200 || res.statusCode >= 300) return fail()
           try { resolve(JSON.parse(Buffer.concat(chunks))) } catch { fail() }
         })
@@ -69,6 +70,10 @@ export async function belayChannel(home = os.homedir()) {
     workspaces:()=>api(''),
     sessions:async ws=>(await api(route(ws))).sessions,
     entries:async (ws,id)=>(await api(route(ws,id)+'/entries?before=2147483647')).entries,
+    deleteSession:(ws,id)=>{
+      if (!uuid.test(id)) throw new Error('belay-id')
+      return api(route(ws,id),'DELETE')
+    },
     create:(ws,data)=>api(route(ws),'POST',data),
     title:(ws,id,title)=>api(route(ws,id),'PATCH',{title}),
     send:async (ws,id,text)=>(await api(route(ws,id)+'/turns','POST',{text})).entry
@@ -174,8 +179,53 @@ export async function launchBelay(turn,brief,saved,options) {
       if (!branch || !await branchReady(client,ws,created.id,branch,options.current)) return 'belay-branch-stopped'
     }
     const sent=await send(promptFor(brief.source,saved,false,brief.pendingQuestions),branch)
+    // 发送回执只有 Belay 消息编号。Codex 轮次要在读完摘要后通过这条消息核对。
+    if (sent) options.onHandoff?.(reader,undefined,{ws,sourceId:session.id,readerId:created.id,
+      entryId:sent.id,entryTurn:sent.turn,settings:session.settings,endpoint:session.endpoint})
     return sent?'belay-started':'belay-send-stopped'
   } catch {
     return stage==='read'?'belay-unavailable':'belay-'+stage+'-unconfirmed'
+  }
+}
+
+// 删除只接受本次交接的内存凭证。历史收据、启动成功或分支查询均不能触发。
+export async function finishBelayDeletion(home,ticket,active,connect=belayChannel) {
+  const skipped='belay-delete-skipped',unknown='belay-delete-unconfirmed'
+  let submitted=false
+  try {
+    const {source,reader,sourceTurn,readerTurn,cwd,belay:proof}=ticket
+    const {ws,sourceId,readerId,entryId,entryTurn,settings,kind}=proof
+    if (!active() || !sessionId.test(source) || !sessionId.test(reader) || source===reader ||
+        !uuid.test(sourceId) || !uuid.test(readerId) || sourceId===readerId || !sourceTurn || !readerTurn ||
+        !entryId || !Number.isSafeInteger(entryTurn) || entryTurn<0 || ticket.goal || ticket.archive) return skipped
+    const snapshot=await sourceSnapshot(home,ticket,active,true)
+    if (!snapshot || !active()) return skipped
+    const client=await connect()
+    const turn={cwd,model:settings.model,turn_id:sourceTurn}
+    const entries=await client.entries(ws,readerId)
+    const sent=entries.findLast(e=>e.body?.type==='user')
+    if (sent?.id!==entryId || sent.session_id!==readerId || sent.turn!==entryTurn ||
+        sent.body.provider_turn!==readerTurn || entries.at(-1)?.turn!==entryTurn ||
+        sent.body.text!==promptFor(source,path.join(home,'pirten-handoff',source,'brief.json'))) return skipped
+    const list=await client.sessions(ws)
+    const child=list.find(s=>s.id===readerId),original=list.find(s=>s.id===sourceId)
+    if (!eligible(child,turn) || child.provider_session_id!==reader || !sameSettings(child,proof) ||
+        !(child.status==='working' || (child.status==='idle' && child.last_turn?.status==='completed')) ||
+        original?.provider_session_id!==source || !sameSettings(original,proof) ||
+        (original.background_tasks!==undefined && (!Array.isArray(original.background_tasks) || original.background_tasks.length)) ||
+        !await failedTurn(client,ws,original,turn,kind)) return skipped
+    // 等待期间可能恢复了另一段会话，或原轮次又追加了记录。
+    const {file,info}=snapshot
+    if (await findRollout(home,source,'belay')!==file) return skipped
+    const latest=await lstat(file)
+    if (!latest.isFile() || latest.ino!==info.ino || latest.dev!==info.dev || latest.size!==info.size ||
+        latest.mtimeMs!==info.mtimeMs || !active()) return skipped
+    submitted=true
+    await client.deleteSession(ws,sourceId)
+    const after=await client.sessions(ws)
+    return !after.some(s=>s.id===sourceId) && after.some(s=>s.id===readerId && s.provider_session_id===reader)
+      ? 'belay-deleted' : unknown
+  } catch {
+    return submitted ? unknown : skipped
   }
 }

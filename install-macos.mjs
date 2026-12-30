@@ -38,7 +38,8 @@ const knownBuilds = new Set([
   'a4fed6115a0ff6ea197a60fde6318ee6578df615a39ab6d828db4edc7acfa8a2',
   '93fca2cddc8809aa0635b81a06599d50f75f3e9460435f58f876814179e6c445',
   'f3286e5ddfe966b7901f97e68cf1c47d3025fbcd22de69c8d695f2502cf31d73',
-  'e4845045913c8c2401ce29796e7deeef97b01a479cba8c8232bacb52d29f8d9c'
+  'e4845045913c8c2401ce29796e7deeef97b01a479cba8c8232bacb52d29f8d9c',
+  '7e728e4c8fb8fd94fecb49a40232d4c130cac314dafec439ae0e6b5f98e705d6'
 ])
 async function upgradeKnownBuild(pkg) {
   const files = ['package.json', ...pkg.files]

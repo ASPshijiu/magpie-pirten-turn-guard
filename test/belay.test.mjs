@@ -96,10 +96,16 @@ function server(cwd) {
     },
     send:async (_,thread,text)=>{
       writes.push(['send',thread,text])
-      const entry={session_id:thread,id:'e'+nextLog.length,turn:0,body:{type:'user',text}}
-      nextLog.push(entry,{turn:0,body:{type:'turn',status:'completed'}})
+      const turn=nextLog.length/2
+      const entry={session_id:thread,id:'e'+nextLog.length,turn,body:{type:'user',text}}
+      nextLog.push({...entry,body:{...entry.body,provider_turn:'handoff'}},{turn,body:{type:'turn',status:'completed'}})
       threads[1].last_turn={status:'completed'}
       return entry
+    },
+    deleteSession:async (ws,thread)=>{
+      writes.push(['delete',ws,thread])
+      assert.equal(ws,'project-a');assert.equal(thread,original.id)
+      threads.splice(threads.indexOf(original),1)
     }
   }
   return {api,original,sourceLog,nextLog,writes,threads}
@@ -122,7 +128,10 @@ test('在 Belay 原工作区的新会话接续，保留工作树和模型设置�
       record('response_item',{type:'custom_tool_call_output',output:body}))
     assert.equal(await cleanupReadBrief(home,reader,'belay'),'waiting')
     await appendFile(file,record('token_usage_record',{thread_id:reader,turn_id:'next'}))
-    assert.equal(await cleanupReadBrief(home,reader,'belay',()=>assert.fail('不应在 CodexHost 归档')),'removed')
+    let receipt
+    assert.equal(await cleanupReadBrief(home,reader,'belay',value=>{receipt=value}),'removed')
+    assert.equal(receipt.readerTurn,'next')
+    assert.equal(receipt.belayDigest,JSON.parse(await readFile(path.dirname(saved)+'/launch.lock')).digest)
     await assert.rejects(readFile(saved),{code:'ENOENT'})
     assert.equal(JSON.parse(await readFile(path.join(path.dirname(saved),'launch.lock'))).reader,reader)
   }
@@ -202,10 +211,108 @@ test('Magpie 在 Belay 首次请求时从日志末尾监控，关闭或恢复原
   guard.onRequest({},{agent:'codex',protocol:'responses',options:{enabled:false}})
 })
 
+test('Belay 只在独立授权并核实摘要、原失败轮次和接手回执后删除一次', {timeout:15000},async t=>{
+  const realTimer=setTimeout
+  t.mock.timers.enable({apis:['Date','setInterval','setTimeout'],now:+date})
+  const logs=[]
+  t.mock.method(console,'info',(...args)=>logs.push(args.at(-1)))
+  const commands=state=>record('response_item',{type:'message',role:'developer',content:[{type:'input_text',
+    text:'<command_sessions>'+state+'</command_sessions>'}]})
+  const tick=async (guard,ms)=>{t.mock.timers.tick(ms);await guard.poll()}
+  async function until(fn,reason){
+    for(let i=0;i<300;i++){
+      if(await fn())return
+      await new Promise(resolve=>realTimer(resolve,1))
+    }
+    assert.fail(reason+' '+logs.join(','))
+  }
+  for(const reason of ['ok','working','late-exit','branch','default','disable','disabled-at-launch','config-off',
+    'cancel','manual','resume','changed','new-segment','queued','questions','goal','background','unknown',
+    'failed-child','later-turn','wrong-child-turn','changed-entry','other-reader','changed-prompt','changed-brief','wrong-token',
+    'lost-response','not-deleted','expired']){
+    logs.length=0
+    const {home,dir,cwd,file,log,saved}=await fixture(t)
+    const {api,threads,writes,original,nextLog,sourceLog}=server(cwd)
+    if(reason==='late-exit'||reason==='unknown')await writeFile(file,log+commands(reason==='unknown'?'?':'running 77')+end())
+    const usage=path.join(home,'usage.jsonl')
+    await writeFile(usage,'')
+    const guard=createGuard({home,usage,platform:'darwin',belayConnect:async()=>api,
+      verifyDelete:()=>reason!=='config-off',finish:()=>assert.fail('Belay 不能调用 CodexHost')})
+    const options={enabled:true,belay:true,providers:['pirten'],archiveOriginal:reason!=='ok',askBranch:reason==='branch',
+      deleteBelayOriginal:!['default','disabled-at-launch'].includes(reason)}
+    if(reason==='default')delete options.deleteBelayOriginal
+    const start=session=>guard.onRequest({},{agent:'belay',protocol:'responses',session,options})
+    const success=()=>appendFile(usage,JSON.stringify({...row,t:new Date(),status:200,upstream_status:200,session:reader,native_session:reader})+'\n')
+    t.mock.timers.setTime(+date)
+    start(id);await appendFile(usage,JSON.stringify(row)+'\n');await tick(guard,1000);await tick(guard,3000)
+    await until(()=>logs.includes('belay-started'),reason)
+    assert.equal(writes.filter(x=>x[0]==='delete').length,0)
+    const child=threads[1]
+    if(reason==='disable')options.deleteBelayOriginal=false
+    if(reason==='disabled-at-launch')options.deleteBelayOriginal=true
+    if(reason==='cancel')start(id)
+    if(reason==='manual')threads.shift()
+    if(reason==='resume')sourceLog.push({turn:8,body:{type:'user'}})
+    if(reason==='changed')await appendFile(file,user('等等'))
+    if(reason==='new-segment')await writeFile(file.replace('13-00-00','14-00-00').replace('.jsonl','_'+reader+'.jsonl'),log+end())
+    if(reason==='queued')original.queue=[{}]
+    if(reason==='questions')original.questions=[{}]
+    if(reason==='goal')original.goal={status:'active'}
+    if(reason==='background')original.background_tasks=[{entry:'busy'}]
+    if(reason==='working'){child.status='working';nextLog.pop()}
+    if(reason==='failed-child')child.status='error'
+    if(reason==='later-turn'){
+      child.status='working';child.last_turn={status:'failed'}
+      nextLog.at(-1).body.status='failed'
+      nextLog.push({turn:1,id:'later',body:{type:'user',provider_turn:'resumed'}})
+    }
+    if(reason==='wrong-child-turn')nextLog[0].body.provider_turn='different'
+    if(reason==='changed-entry')nextLog[0].id='another'
+    if(reason==='other-reader')child.provider_session_id=id
+    if(reason==='changed-brief')await writeFile(saved,(await readFile(saved,'utf8')).replace('保留我的修改','替换后的内容'))
+    if(['lost-response','not-deleted'].includes(reason))api.deleteSession=async(ws,sid)=>{
+      writes.push(['delete',ws,sid]);if(reason==='lost-response')throw new Error('timeout')
+    }
+    if(reason==='expired')await tick(guard,1200001)
+    start(reader)
+    const dest=path.join(dir,'rollout-test-'+reader+'.jsonl')
+    await writeFile(dest,meta(reader,cwd)+(options.askBranch?user(branchPrompt):'')+turn(cwd,'handoff')+
+      user(promptFor(id,saved)+(reason==='changed-prompt'?'改了':''))+
+      record('response_item',{type:'custom_tool_call_output',output:await readFile(saved,'utf8')}))
+    await success();await tick(guard,1000);await tick(guard,1600)
+    assert.equal(await cleanupReadBrief(home,reader,'belay'),'waiting')
+    await new Promise(resolve=>realTimer(resolve,4))
+    assert.ok(writes.every(x=>x[0]!=='delete'))
+    await appendFile(dest,record('token_usage_record',{thread_id:reader,turn_id:reason==='wrong-token'?'other':'handoff'}))
+    await success();await tick(guard,1000);await tick(guard,1600)
+    await until(async()=>!(await readFile(saved).catch(()=>null)),reason)
+    if(reason==='late-exit'){
+      await until(()=>logs.includes('belay-delete-waiting'),reason)
+      assert.equal(threads.length,2)
+      await appendFile(file,record('event_msg',{type:'item_completed',turn_id:'first',item:{type:'CommandExecution',
+        process_id:'77',exit_code:0,status:'completed'}}))
+      await tick(guard,5001)
+    }
+    const removed=['ok','working','late-exit','branch'].includes(reason)
+    const uncertain=['lost-response','not-deleted'].includes(reason)
+    if(removed||uncertain)await until(()=>logs.includes(removed?'belay-deleted':'belay-delete-unconfirmed'),reason)
+    await success();await tick(guard,3000);await tick(guard,1700)
+    for(let i=0;i<30;i++)await new Promise(resolve=>setImmediate(resolve))
+    assert.deepEqual(writes.filter(x=>x[0]==='delete'),removed||uncertain?[['delete','project-a',original.id]]:[],reason)
+    assert.ok(threads.includes(child),reason)
+    options.enabled=false;start(reader)
+  }
+})
+
 test('Belay 开关单独保存，默认关闭，安装包含本机通道',async()=>{
   const read=file=>readFile(new URL('../'+file,import.meta.url),'utf8')
   const pkg=JSON.parse(await read('package.json'))
   assert.equal(pkg.magpie.options.belay,false)
+  assert.equal(pkg.magpie.options.deleteBelayOriginal,false)
+  assert.match(await read('page/index.html'),/id="deleteBelayOriginal" type="checkbox"/)
+  assert.match(await read('page/index.html'),/不可恢复/)
+  assert.match(await read('page/settings.js'),/deleteBelayOriginal\.checked = options\.deleteBelayOriginal === true/)
+  assert.match(await read('page/settings.js'),/deleteBelayOriginal: belay\.checked && deleteBelayOriginal\.checked/)
   assert.ok(pkg.files.includes('belay.mjs'))
   assert.match(await read('page/index.html'),/id="belay" type="checkbox"/)
   assert.match(await read('page/settings.js'),/belay\.checked = options\.belay === true/)

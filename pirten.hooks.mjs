@@ -1,11 +1,12 @@
 import { randomUUID } from 'node:crypto'
-import { constants, statSync } from 'node:fs'
+import { constants, readFileSync, statSync } from 'node:fs'
 import { open, readdir, rename, unlink, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { candidate, cleanupReadBrief, isLocalCodexUsage, selectedProviders, sessionId } from './handoff.mjs'
 import { recoverWaiting, transfer } from './launch.mjs'
 import { finishHandoff } from './codexhost.mjs'
+import { finishBelayDeletion } from './belay.mjs'
 
 const defaultHome = process.env.CODEX_HOME || path.join(os.homedir(), '.codex')
 const defaultUsage = path.join(os.homedir(), '.config', 'magpie', 'usage.jsonl')
@@ -135,7 +136,23 @@ export function archiveQueue(home, config = path.join(os.homedir(), '.config', '
   return {save,pending,claim,current:record=>record.version === revision()}
 }
 
-export function createGuard({ home, usage, platform, launch, finish = finishHandoff, connect, queue, belayConnect }) {
+// 等待期间即使没有新请求，也要以本机插件当前的显式授权为准。
+function belayDeleteEnabled(provider) {
+  const spec=path.join(os.homedir(),'.local/share/magpie-pirten-codexhost')
+  const file=path.join(os.homedir(),'.config/magpie/plugins.json')
+  try {
+    const plugin=JSON.parse(readFileSync(file,'utf8')).plugins.find(p=>p.spec===spec)
+    const options=plugin?.options
+    return !plugin?.off && options?.enabled!==false && options?.belay===true &&
+      options.deleteBelayOriginal===true && selectedProviders(options).has(provider)
+  } catch (error) {
+    logError(error)
+    return false
+  }
+}
+
+export function createGuard({ home, usage, platform, launch, finish = finishHandoff, connect, queue, belayConnect,
+  verifyDelete = belayDeleteEnabled }) {
   const target = platform === 'darwin' ? 'codexhost' : platform === 'win32' ? 'cli' : undefined
   let timer, until, delay, current, settings, read, inFlight
   let seenBelay=false
@@ -149,12 +166,23 @@ export function createGuard({ home, usage, platform, launch, finish = finishHand
 
   async function received(receipt, pendingRecord) {
     const ticket = handoffs.get(receipt.source)
-    if (!ticket || ticket.checking || ticket.reader !== receipt.reader || ticket.readerTurn !== receipt.readerTurn ||
+    if (!ticket || ticket.checking || ticket.reader !== receipt.reader ||
         ticket.cwd !== receipt.cwd || ticket.sourceBytes !== receipt.sourceBytes) return
+    if (ticket.belay) {
+      if (!receipt.belayDigest || receipt.belayDigest !== ticket.belay.briefDigest || !receipt.readerTurn) return
+      ticket.readerTurn = receipt.readerTurn
+      let waiting = false
+      ticket.waitForCommands = () => {
+        if (!waiting) console.info('[pirten-handoff]',ticket.source.slice(0,8),'belay-delete-waiting')
+        waiting = true
+        return new Promise(resolve=>setTimeout(resolve,5000).unref?.())
+      }
+    } else if (receipt.belayDigest || ticket.readerTurn !== receipt.readerTurn) return
     ticket.checking = true
     const active = () => handoffs.get(ticket.source) === ticket && Date.now() < ticket.expires &&
-      (ticket.goal ? settings.continueGoal : ticket.archive && settings.archiveOriginal) &&
-      settings.enabled && settings.providers.has(ticket.provider) && (!pendingRecord || queue.current(pendingRecord))
+      settings.enabled && settings.providers.has(ticket.provider) && (!pendingRecord || queue.current(pendingRecord)) &&
+      (ticket.belay ? settings.deleteBelayOriginal && verifyDelete(ticket.provider) :
+        ticket.goal ? settings.continueGoal : ticket.archive && settings.archiveOriginal)
     if (!ticket.goal && ticket.archive) {
       // 20 分钟只限制取得收据的时间，收到后可以在本地等待命令退出。
       ticket.waitForCommands = async () => {
@@ -176,7 +204,8 @@ export function createGuard({ home, usage, platform, launch, finish = finishHand
       }
     }
     try {
-      const status = active() ? await finish(home, ticket, active, undefined, connect) : 'handoff-stopped'
+      const status = ticket.belay ? await finishBelayDeletion(home,ticket,active,belayConnect) :
+        active() ? await finish(home, ticket, active, undefined, connect) : 'handoff-stopped'
       console.info('[pirten-handoff]', ticket.source.slice(0, 8), status)
     } finally {
       if (pendingRecord) await queue.claim(pendingRecord)
@@ -222,6 +251,8 @@ export function createGuard({ home, usage, platform, launch, finish = finishHand
 
   function schedule(request) {
     if (!settings.enabled || !settings.providers.has(request.provider)) return
+    const belay = request.target === 'belay'
+    const deleteRequested = belay && settings.deleteBelayOriginal
     const prior = running.get(request.id)
     if (prior && prior.ended >= request.ended) return
     if (prior) prior.cancelled = true
@@ -233,14 +264,17 @@ export function createGuard({ home, usage, platform, launch, finish = finishHand
       if (pending.get(request.id) !== task) return
       pending.delete(request.id)
       if (!settings.enabled || !settings.providers.has(request.provider)) return
-      const job = { ended: request.ended, cancelled: false, archive: settings.archiveOriginal, goal: settings.continueGoal }
+      const job = { ended: request.ended, cancelled: false, archive: !belay && settings.archiveOriginal,
+        goal: !belay && settings.continueGoal, deleteBelayOriginal: deleteRequested && settings.deleteBelayOriginal }
       running.set(request.id, job)
       try {
         job.done = transfer(home, { ...request, belayConnect, tabMode: settings.tabMode, askBranch: settings.askBranch,
-          continueGoal: job.goal,
+          continueGoal: job.goal, deleteBelayOriginal: job.deleteBelayOriginal,
           onHandoff: ticket => {
             const archive = job.archive && settings.archiveOriginal
-            if (!job.cancelled && (ticket.goal ? job.goal && settings.continueGoal : archive)) {
+            const wanted = belay ? ticket.belay && job.deleteBelayOriginal && settings.deleteBelayOriginal :
+              ticket.goal ? job.goal && settings.continueGoal : archive
+            if (!job.cancelled && wanted) {
               handoffs.set(request.id, { ...ticket, archive, expires: Date.now() + 1200000 })
             }
           },
@@ -295,14 +329,20 @@ export function createGuard({ home, usage, platform, launch, finish = finishHand
       enabled: ctx.options?.enabled !== false,
       tabMode: ctx.options?.tabMode === 'new' ? 'new' : 'same',
       askBranch: ctx.options?.askBranch === true,
+      deleteBelayOriginal: belay && ctx.options?.deleteBelayOriginal === true,
       continueGoal: target === 'codexhost' && ctx.options?.continueGoal === true,
       archiveOriginal: target === 'codexhost' && ctx.options?.archiveOriginal === true
     }
     for (const [id,ticket] of handoffs) {
+      if (ticket.belay) {
+        if (!settings.deleteBelayOriginal) handoffs.delete(id)
+        continue
+      }
       if (!settings.archiveOriginal) ticket.archive = false
       if (ticket.goal ? !settings.continueGoal : !ticket.archive) handoffs.delete(id)
     }
     for (const job of running.values()) {
+      if (!settings.deleteBelayOriginal) job.deleteBelayOriginal = false
       if (!settings.archiveOriginal) job.archive = false
       if (job.goal && !settings.continueGoal) job.cancelled = true
     }
@@ -334,6 +374,7 @@ export function createGuard({ home, usage, platform, launch, finish = finishHand
         }
         console.info('[pirten-handoff]', 'codexhost-ready', 'external-client', 'compact-guard', 'async-questions', 'deferred-archive',
           belay ? 'belay-on' : 'belay-off',
+          settings.deleteBelayOriginal ? 'belay-delete-on' : 'belay-delete-off',
           settings.continueGoal ? 'goal-on' : 'goal-off',
           settings.archiveOriginal ? 'archive-on' : 'archive-off')
       }
