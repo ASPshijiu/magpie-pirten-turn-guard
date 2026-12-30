@@ -6,7 +6,8 @@ import { setTimeout as sleep } from 'node:timers/promises'
 import path from 'node:path'
 
 export const sessionId = /^[a-f0-9]{8}-[a-f0-9]{4}-7[a-f0-9]{3}-[a-f0-9]{4}-[a-f0-9]{12}$/i
-const callLimitError = /(?:本会话累计调用已达\s*100\s*次|当前会话已达\s*100\s*轮)上限[，,]\s*请新开会话继续/
+// 部分线路在限额和接续指令之间增加计次说明。两端都必须匹配。
+const callLimitError = /(?:本会话累计调用已达\s*100\s*次|当前会话已达\s*100\s*轮)上限[，,]\s*(?:跨日不清零[，,]\s*重发也可能计次[。.]\s*)?请新开会话继续/
 const contextLimitError = /当前会话上下文已接近\s*250\s*K\s*上限[，,]\s*请直接新开一个会话继续/i
 const compactRefusal = /本站不支持上下文压缩[，,]\s*请直接新开一个会话继续/
 const handoffTag = /^【Pirten 自动接续 ([0-9a-f-]+)】/

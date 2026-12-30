@@ -58,6 +58,29 @@ test('Belay 只处理选中线路的本地 Codex 会话，拒绝无会话探测�
   for(const target of ['codexhost','cli'])assert.equal(pick({},target),undefined)
 })
 
+test('Belay 识别百次上限后的跨日提示，核对实际失败轮次并且只接续一次',async t=>{
+  const err='pirten: 本会话累计调用已达 100 次上限，跨日不清零，重发也可能计次。请新开会话继续，已有合格记录不受影响。'
+  const pick=(text,extra={})=>candidate({...row,err:text,...extra},+date,'pirten','belay')
+  assert.deepEqual(pick(err),request)
+  assert.deepEqual(pick(err.replaceAll('，',', ').replace('。','. ')),request)
+  for(const invalid of [err.replace('100','10'),err.split('请新开')[0],err.slice(err.indexOf('跨日')),
+    err.replace('请新开会话继续','请稍后重试'),err.replace('跨日不清零','跨日可重试')])assert.equal(pick(invalid),undefined)
+  for(const extra of [{kind:'compact'},{kind:'collab_spawn'},{upstream_status:429},{status:503}])assert.equal(pick(err,extra),undefined)
+  const {home,file,cwd,saved}=await fixture(t)
+  const {api,writes,threads}=server(cwd)
+  const fault=err+' (HTTP 400, invalid_request_error)'
+  const wrapped=JSON.stringify({error:{message:fault,code:'invalid_request_error'}})
+  const prior=meta(id,cwd)+turn(cwd,'prior')+user('保留我的修改')+
+    record('event_msg',{type:'task_complete',turn_id:'prior',error:{message:wrapped}})
+  await writeFile(file,prior+turn(cwd,'first')+user('继续')+end(wrapped))
+  threads[0].last_turn.fault.text=fault
+  const invoke=()=>transfer(home,{...pick(err),askBranch:true,belayConnect:async()=>api})
+  assert.equal(await invoke(),'belay-started')
+  assert.equal(await invoke(),'duplicate')
+  assert.deepEqual(writes.filter(x=>x[0]==='send').map(x=>x[2]),[branchPrompt,promptFor(id,saved)])
+  assert.equal(JSON.parse(await readFile(saved,'utf8')).user.at(-1).text,'继续')
+})
+
 test('Belay 恢复时使用新的分段记录，不能把后缀当成另一条会话',async t=>{
   const {home,file,log}=await fixture(t)
   const resumed=file.replace('13-00-00','13-00-04').replace('.jsonl','_'+reader+'.jsonl')
