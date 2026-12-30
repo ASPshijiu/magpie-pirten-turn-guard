@@ -5,7 +5,7 @@ import { request } from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import { promisify } from 'node:util'
-import { branchPrompt, confirmedGoalTurn, findRollout, isModelRoute, promptFor, sessionId } from './handoff.mjs'
+import { branchPrompt, confirmedGoalTurn, findRollout, isModelRoute, onlyLateCommandResults, promptFor, sessionId } from './handoff.mjs'
 
 const execute = promisify(execFile)
 const binary = '/Applications/codexhost.app/Contents/MacOS/codexhost'
@@ -238,16 +238,24 @@ export async function sourceGoal(home, id, evidence, enabled, connect = archiveC
   }
 }
 
-async function sourceUnchanged(home, ticket, active, run, client) {
+async function sourceUnchanged(home, ticket, active, run, client, archiving = false) {
   const {source,cwd,sourceTurn,sourceBytes,sourceMtime} = ticket
+  const file = await findRollout(home, source)
+  const info = await lstat(file)
+  if (!info.isFile()) return false
+  if (archiving && ticket.runningCommands?.length) {
+    if (ticket.goal || !await onlyLateCommandResults(file, ticket, info.size) ||
+        await client.getGoal(source) !== null || !active()) return false
+  } else if (info.size !== sourceBytes || info.mtimeMs !== sourceMtime) return false
   const original = await run(['thread', 'read', source])
   if (!sameTurn(original, source, cwd, sourceTurn, 'failed') || !await client.queueEmpty(source)) return false
   if (ticket.goal) {
     const current = await client.getGoal(source)
     if (current?.status !== ticket.goal.status || current.objective !== ticket.goal.objective) return false
   }
-  const info = await lstat(await findRollout(home, source))
-  return info.isFile() && info.size === sourceBytes && info.mtimeMs === sourceMtime && active()
+  const latest = await lstat(file)
+  return latest.isFile() && latest.ino === info.ino && latest.dev === info.dev &&
+    latest.size === info.size && latest.mtimeMs === info.mtimeMs && active()
 }
 
 // Only the reader turn that acknowledged the complete brief may receive a
@@ -303,7 +311,7 @@ export async function archiveOriginal(home, ticket, active, run = runHost, conne
     const next = await run(['thread', 'read', reader])
     if (!['running', 'completed'].includes(next.status) ||
         !sameTurn(next, reader, cwd, expected, next.status)) return 'archive-skipped'
-    if (!await sourceUnchanged(home,ticket,active,run,client)) return 'archive-skipped'
+    if (!await sourceUnchanged(home,ticket,active,run,client,true)) return 'archive-skipped'
     if (ticket.goal) {
       const current = await client.getGoal(reader)
       if (current?.objective !== ticket.goal.objective || !['active','complete'].includes(current.status) ||

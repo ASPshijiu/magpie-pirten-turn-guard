@@ -386,8 +386,9 @@ test('an external launch references the failed thread without requiring it to ha
   assert.equal(await invoke(),'duplicate')
 })
 
-async function accepted(t, branch = false) {
+async function accepted(t, branch = false, extra = '') {
   const data = await hostFixture(t)
+  if (extra) await writeFile(data.file,data.log+extra+stop(limit))
   const tickets = []
   assert.equal(await data.invoke(branch, ticket => tickets.push(ticket)),'codexhost-started')
   assert.equal(tickets.length,1)
@@ -437,6 +438,66 @@ test('unconfirmed sends, unrelated usage and later turns cannot authorize an arc
     const results=[]
     await cleanupReadBrief(home,child,'codexhost',x=>results.push(x))
     assert.deepEqual(results,[])
+  }
+})
+
+const commandSessions = text => event('response_item',{type:'message',role:'developer',
+  content:[{type:'input_text',text:'<command_sessions>'+text+'</command_sessions>'}]})
+const commandDone = (turn='t1',fields={}) => event('event_msg',{type:'item_completed',turn_id:turn,
+  item:{type:'CommandExecution',process_id:'17',status:'completed',exit_code:0,aggregated_output:'private data',...fields}})
+
+test('a handoff may start with running commands, but archival must leave them alone',async t=>{
+  const {archiveOriginal}=await import('../codexhost.mjs')
+  for(const [marker,extra,suffix,expected] of [
+    ['running 17','','',false],['running 17 (in use)','','',false],['running 17 18','',commandDone(),false],
+    ['running 17 18','',commandDone()+commandDone('t1',{process_id:18}),true],
+    ['running 17 | exited; poll to collect 15','',commandDone(),true],['running 17',commandDone(),'',true],
+    ['running 17',commandSessions('none'),'',true],['exited; poll to collect 17','','',true],
+    ['running ???','','',false],['none','',commandDone(),false],['running 17','',commandDone('t1',{process_id:99}),false]
+  ]){
+    const {home,ticket,cwd,file,readerTurn,saved}=await accepted(t,true,commandSessions(marker)+extra)
+    assert.doesNotMatch(await readFile(saved,'utf8'),/command_sessions|runningCommands|private data|sourceDigest/)
+    if(suffix)await appendFile(file,suffix)
+    const run=async args=>{
+      const original=args[2]===id,status=original?'failed':'running'
+      return {threadId:args[2],harnessId:'codex',cwd,status,turn:{turnId:original?'t1':readerTurn,status},pendingQuestions:[]}
+    }
+    const calls=[]
+    const channel=async()=>({getGoal:async()=>null,queueEmpty:async()=>true,
+      archive:async thread=>calls.push(thread),confirmed:async()=>true})
+    const result=await archiveOriginal(home,ticket,()=>true,run,channel)
+    assert.equal(result,expected?'codexhost-archived':'archive-skipped',marker)
+    assert.deepEqual(calls,expected?[id]:[],marker)
+  }
+})
+
+test('late successful commands from the failed turn allow archive only with an intact source and no new work',async t=>{
+  const {archiveOriginal} = await import('../codexhost.mjs')
+  const {home,ticket,cwd,file,readerTurn,saved} = await accepted(t,true,commandSessions('running 17'))
+  const before = await readFile(file,'utf8')
+  const source = {threadId:id,harnessId:'codex',cwd,status:'failed',turn:{turnId:'t1',status:'failed'},pendingQuestions:[]}
+  const reader = {...source,threadId:child,status:'running',turn:{turnId:readerTurn,status:'running'}}
+  const done = commandDone
+  assert.ok(!Object.hasOwn(JSON.parse(await readFile(saved,'utf8')),'sourceDigest'))
+  for(const [mode,suffix] of [['ok',done()],['duplicate',done()+done()],['nonzero',done('t1',{exit_code:1})],
+    ['failed',done('t1',{status:'failed'})],['file',done('t1',{type:'FileChange'})],['wrong-turn',done('other')],
+    ['new-turn',done()+event('event_msg',{type:'task_started',turn_id:'t2'})],['message',msg('停止')+done()],
+    ['partial',done().trimEnd()],['invalid',done()+'{\n'],['rewrite',done()],['queued',done()],
+    ['question',done()],['new-goal',done()],['missing-digest',done()],['race',done()]]){
+    const prefix = mode==='rewrite'?before.replace('保留','删除'):before
+    assert.equal(Buffer.byteLength(prefix),ticket.sourceBytes)
+    await writeFile(file,prefix+suffix)
+    const calls=[]
+    const run=async args=>args[2]===child?reader:{...source,pendingQuestions:mode==='question'?[{}]:[]}
+    const channel=async()=>({getGoal:async()=>mode==='new-goal'?{objective,status:'active'}:null,
+      queueEmpty:async()=>{if(mode==='race')await appendFile(file,msg('停止'));return mode!=='queued'},
+      archive:async thread=>calls.push(thread),confirmed:async()=>true})
+    const attempt={...ticket}
+    if(mode==='missing-digest')delete attempt.sourceDigest
+    const allowed=mode==='ok'
+    const result=await archiveOriginal(home,attempt,()=>true,run,channel)
+    assert.equal(result,allowed?'codexhost-archived':'archive-skipped',mode)
+    assert.deepEqual(calls,allowed?[id]:[],mode)
   }
 })
 

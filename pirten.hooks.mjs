@@ -197,7 +197,7 @@ export function createGuard({ home, usage, platform, launch, finish = finishHand
           for (const [id, status] of results) console.info('[pirten-handoff]', id, status)
         }).catch(logError)
       } else {
-        console.info('[pirten-handoff]', 'codexhost-ready', 'external-client', 'compact-guard', 'async-questions',
+        console.info('[pirten-handoff]', 'codexhost-ready', 'external-client', 'compact-guard', 'async-questions', 'late-command-check',
           settings.continueGoal ? 'goal-on' : 'goal-off',
           settings.archiveOriginal ? 'archive-on' : 'archive-off')
       }

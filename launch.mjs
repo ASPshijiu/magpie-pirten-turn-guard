@@ -210,7 +210,7 @@ export async function transfer(home, request, launch = request.target === 'codex
   const result = await readHandoff(home, file, request)
   if (!result) return 'skipped'
   const { turn, brief } = result
-  let { version } = result
+  let { version, sourceDigest, runningCommands } = result
   if (!(await stat(brief.cwd)).isDirectory()) return 'missing-directory'
   const goal = request.target === 'codexhost'
     ? await sourceGoal(home, request.id, result.goal, request.continueGoal === true, connect)
@@ -255,6 +255,8 @@ export async function transfer(home, request, launch = request.target === 'codex
       if (!latest || latest.version.size <= version.size || latest.turn.turn_id !== turn.turn_id ||
           latest.brief.stoppedAt !== brief.stoppedAt || await readFile(lock, 'utf8') !== owner) return false
       version = latest.version
+      sourceDigest = latest.sourceDigest
+      runningCommands = latest.runningCommands
       brief.lastCommand = latest.brief.lastCommand
       await saveBrief()
       const info = await stat(file)
@@ -293,7 +295,7 @@ export async function transfer(home, request, launch = request.target === 'codex
     }
     function onHandoff(reader, readerTurn) {
       request.onHandoff?.({ source: brief.source, sourceTurn: turn.turn_id, cwd: brief.cwd,
-        provider: request.provider, sourceBytes: version.size, sourceMtime: version.mtimeMs,
+        provider: request.provider, sourceBytes: version.size, sourceMtime: version.mtimeMs, sourceDigest, runningCommands,
         reader, readerTurn, ...(goal ? { goal } : {}) })
     }
     const status = await launch(turn, brief, saved, { provider: request.provider, tabMode: request.tabMode, askBranch: request.askBranch === true,

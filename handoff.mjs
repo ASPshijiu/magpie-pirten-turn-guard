@@ -260,10 +260,50 @@ export async function confirmedGoalTurn(home, ticket, active) {
   }
 }
 
+// CodexHost reports command sessions independently of a turn's task_complete.
+// Archiving a thread can terminate its processes. Unknown formats must block
+// archival, but never stop the new thread from receiving its brief.
+function commandSessions(text) {
+  const status = text.trim().match(/^<command_sessions>(.*)<\/command_sessions>$/)?.[1]
+  if (status === 'none' || /^exited; poll to collect \d+(?: \d+)*$/.test(status)) return new Set()
+  const ids = status?.match(/^running (\d+(?: \d+)*)(?: \(in use\))?(?: \| exited; poll to collect \d+(?: \d+)*)?$/)?.[1]
+  return ids ? new Set(ids.split(' ')) : new Set(['unknown'])
+}
+
+// An outstanding command can finish after the new thread reads its brief.
+// Only accept complete success records from that failed turn. Verify every
+// original byte first, so an edit followed by an append cannot pass this check.
+export async function onlyLateCommandResults(file, {sourceBytes, sourceDigest, sourceTurn, runningCommands}, size) {
+  if (!runningCommands?.length || !runningCommands.every(id => /^\d+$/.test(id)) || !sourceDigest ||
+      !Number.isSafeInteger(sourceBytes) || sourceBytes < 1 || size <= sourceBytes) return false
+  const remaining = new Set(runningCommands)
+  const hash = createHash('sha256')
+  let last
+  for await (const chunk of createReadStream(file, {end:sourceBytes-1})) {
+    hash.update(chunk)
+    last = chunk.at(-1)
+  }
+  if (last !== 10 || hash.digest('hex') !== sourceDigest) return false
+  const input = createReadStream(file, {start:sourceBytes, end:size-1})
+  const lines = createInterface({input, crlfDelay:Infinity})
+  let complete = false
+  input.on('data', chunk => { complete = chunk.at(-1) === 10 })
+  for await (const raw of lines) {
+    const {type,payload:p} = JSON.parse(raw)
+    if (type !== 'event_msg' || p?.type !== 'item_completed' || p.turn_id !== sourceTurn ||
+        p.item?.type !== 'CommandExecution' || p.item.status !== 'completed' || p.item.exit_code !== 0 ||
+        !remaining.delete(String(p.item.process_id))) return false
+  }
+  return complete && !remaining.size
+}
+
 // Read public dialogue only. Tool output, reasoning and system prompts stay in the original log.
 export async function readHandoff(home, file, request) {
   const version = await stat(file)
-  const lines = createInterface({ input: createReadStream(file), crlfDelay: Infinity })
+  const input = createReadStream(file)
+  const lines = createInterface({ input, crlfDelay: Infinity })
+  const hash = request.target === 'codexhost' ? createHash('sha256') : null
+  if (hash) input.on('data', chunk => hash.update(chunk))
   let meta, turn, started, end, parent, line = 0
   const recorded = new Set()
   const user = [], progress = [], proposed = new Set()
@@ -274,6 +314,7 @@ export async function readHandoff(home, file, request) {
   // Keep only their call IDs in memory, never the tool arguments or answers.
   const questionTurns = new Map()
   let questionCalls = [], userInTurn = false
+  let runningCommands = new Set()
   let goalResponse = false
   for await (const raw of lines) {
     line++
@@ -311,6 +352,11 @@ export async function readHandoff(home, file, request) {
       // the command event, without copying the command or its output.
       if (p.type === 'item_completed' && p.item?.type === 'CommandExecution' &&
           p.turn_id === started && Number.isInteger(p.item.exit_code)) {
+        if (end && (p.item.status !== 'completed' || p.item.exit_code !== 0)) {
+          runningCommands.add('unconfirmed')
+        } else if (/^\d+$/.test(p.item.process_id)) {
+          runningCommands.delete(String(p.item.process_id))
+        }
         lastCommand = { exitCode: p.item.exit_code, at: record.timestamp }
         // An outstanding command can exit after task_complete. Only the
         // very same turn may append this bookkeeping without cancelling.
@@ -330,6 +376,11 @@ export async function readHandoff(home, file, request) {
         (goal.triggered || goal.updated)) goalResponse = true
     end = record.type === 'event_msg' && p.type === 'task_complete' ? record : undefined
     if (record.type !== 'response_item') continue
+    if (request.target === 'codexhost' && p.type === 'message' && p.role === 'developer') {
+      for (const part of p.content || []) {
+        if (part.text?.startsWith('<command_sessions>')) runningCommands = commandSessions(part.text)
+      }
+    }
     if (parent) collectBriefs(p, parent, recorded)
     if (p.type === 'message' && p.role === 'user') {
       const text = userText(p)
@@ -414,7 +465,8 @@ export async function readHandoff(home, file, request) {
     progress: progress.slice(-12), files: [...files].slice(0, 80), lastTool, lastCommand
   }
   if (request.target === 'codexhost' && prior?.pendingQuestions?.length) brief.pendingQuestions = prior.pendingQuestions
-  return { brief, turn, version, goal, questionTurns: userInTurn && !goal.triggered && !goal.updated ? questionTurns : null }
+  return { brief, turn, version, goal, runningCommands: [...runningCommands], sourceDigest: hash?.digest('hex'),
+    questionTurns: userInTurn && !goal.triggered && !goal.updated ? questionTurns : null }
 }
 
 export function promptFor(id, briefFile, goalHandoff = false, pendingQuestions) {
