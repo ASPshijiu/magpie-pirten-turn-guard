@@ -227,7 +227,7 @@ test('Belay 只在独立授权并核实摘要、原失败轮次和接手回执�
     assert.fail(reason+' '+logs.join(','))
   }
   const delayed=['late-exit','long-wait','reload','race','cancel-wait','config-changed','reader-continued','reader-missing',
-    'chain','wrong-chain','no-chain']
+    'chain','wrong-chain','no-chain','prior-turn','wrong-owner']
   for(const reason of ['ok','working',...delayed,'branch','default','disable','disabled-at-launch','config-off',
     'cancel','manual','resume','changed','new-segment','queued','questions','goal','background','unknown',
     'failed-child','later-turn','wrong-child-turn','changed-entry','other-reader','changed-prompt','changed-brief','wrong-token',
@@ -236,6 +236,9 @@ test('Belay 只在独立授权并核实摘要、原失败轮次和接手回执�
     const {home,dir,cwd,file,log,saved}=await fixture(t)
     const {api,threads,writes,original,nextLog,sourceLog}=server(cwd)
     if(delayed.includes(reason)||reason==='unknown')await writeFile(file,log+commands(reason==='unknown'?'?':'running 77')+end())
+    const earlier=reason==='prior-turn'||reason==='wrong-owner'
+    if(earlier)await writeFile(file,meta(id,cwd)+turn(cwd,'earlier')+user('启动测试')+commands('running 77')+
+      record('event_msg',{type:'task_complete',turn_id:'earlier'})+turn(cwd,'first')+user('继续验证')+commands('running 77')+end())
     const usage=path.join(home,'usage.jsonl')
     await writeFile(usage,'')
     const config=path.join(home,'plugins.json')
@@ -298,6 +301,7 @@ test('Belay 只在独立授权并核实摘要、原失败轮次和接手回执�
       assert.equal(threads.length,2)
       const [job]=await queue.pending()
       assert.ok(job?.belay,reason)
+      if(earlier)assert.deepEqual(job.commandTurns,{'77':'earlier'})
       assert.doesNotMatch(JSON.stringify(job),/保留我的修改|读取「|command_sessions/)
       if(reason==='long-wait'){
         await tick(guard,55*60*1000)
@@ -321,18 +325,21 @@ test('Belay 只在独立授权并核实摘要、原失败轮次和接手回执�
         child.status='working'
         nextLog.push({turn:1,id:'later',body:{type:'user',provider_turn:'resumed'}})
       }
-      if(reason==='reload'||reason==='race'){
-        if(reason==='reload')t.mock.timers.reset()
-        if(reason==='reload')t.mock.timers.enable({apis:['Date','setInterval','setTimeout'],now:+date+3600000})
+      if(reason==='reload'||reason==='race'||earlier){
+        if(reason!=='race'){
+          t.mock.timers.reset()
+          t.mock.timers.enable({apis:['Date','setInterval','setTimeout'],now:+date+3600000})
+        }
         guard=monitor();start(reader)
         await until(()=>logs.includes('belay-delete-resumed'),reason)
       }
-      await appendFile(file,record('event_msg',{type:'item_completed',turn_id:'first',item:{type:'CommandExecution',
+      await appendFile(file,record('event_msg',{type:'item_completed',turn_id:reason==='prior-turn'?'earlier':'first',item:{type:'CommandExecution',
         process_id:'77',exit_code:0,status:'completed'}}))
       await tick(guard,5001)
       await until(async()=>!(await queue.pending()).length,reason)
     }
-    const removed=['ok','working','late-exit','branch','long-wait','reload','race','reader-continued','chain'].includes(reason)
+    const removed=['ok','working','late-exit','branch','long-wait','reload','race','reader-continued','chain','prior-turn'].includes(reason)
+    if(reason==='manual')await until(()=>logs.includes('belay-source-gone'),reason)
     const uncertain=['lost-response','not-deleted'].includes(reason)
     if(removed||uncertain)await until(()=>logs.includes(removed?'belay-deleted':'belay-delete-unconfirmed'),reason)
     if(reason==='race'){

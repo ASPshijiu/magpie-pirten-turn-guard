@@ -87,6 +87,9 @@ export function archiveQueue(home, config = path.join(os.homedir(), '.config', '
       typeof r.cwd === 'string' && path.isAbsolute(r.cwd) && Number.isSafeInteger(r.sourceBytes) &&
       r.sourceBytes > 0 && Number.isFinite(r.sourceMtime) && /^[0-9a-f]{64}$/.test(r.sourceDigest) &&
       Array.isArray(r.runningCommands) && r.runningCommands.length > 0 &&
+      (r.commandTurns===undefined || (r.belay && r.commandTurns && typeof r.commandTurns==='object' &&
+        !Array.isArray(r.commandTurns) && Object.entries(r.commandTurns).every(([id,turn])=>
+          r.runningCommands.includes(id) && typeof turn==='string' && /^[\w-]{1,100}$/.test(turn)))) &&
       r.runningCommands.every(id=>typeof id === 'string' && /^\d+$/.test(id))
   }
   function belayProof(ticket,digest) {
@@ -106,6 +109,7 @@ export function archiveQueue(home, config = path.join(os.homedir(), '.config', '
     const digest = await proof(source,reader)
     const record = {source,sourceTurn,reader,readerTurn,provider,cwd,sourceBytes,sourceMtime,sourceDigest,runningCommands,version,digest}
     if (ticket.belay) record.belay = belayProof(ticket,digest)
+    if (ticket.commandTurns) record.commandTurns = ticket.commandTurns
     await writeFile(file(source,ticket.belay),JSON.stringify(record),{flag:'wx',mode:0o600})
     return record
   }

@@ -216,7 +216,7 @@ export async function transfer(home, request, launch, connect = archiveChannel) 
   if (belay && (result.goal.triggered || result.goal.updated || result.goal.status && result.goal.status !== 'complete')) {
     return 'belay-goal-stopped'
   }
-  let { version, sourceDigest, runningCommands } = result
+  let { version, sourceDigest, runningCommands, commandTurns } = result
   if (!(await stat(brief.cwd)).isDirectory()) return 'missing-directory'
   const goal = request.target === 'codexhost'
     ? await sourceGoal(home, request.id, result.goal, request.continueGoal === true, connect)
@@ -266,6 +266,7 @@ export async function transfer(home, request, launch, connect = archiveChannel) 
       version = latest.version
       sourceDigest = latest.sourceDigest
       runningCommands = latest.runningCommands
+      commandTurns = latest.commandTurns
       brief.lastCommand = latest.brief.lastCommand
       await saveBrief()
       const info = await stat(file)
@@ -307,7 +308,7 @@ export async function transfer(home, request, launch, connect = archiveChannel) 
       if (belay && (!request.deleteBelayOriginal || !proof || brief.pendingQuestions?.length)) return
       request.onHandoff?.({ source: brief.source, sourceTurn: turn.turn_id, cwd: brief.cwd,
         provider: request.provider, sourceBytes: version.size, sourceMtime: version.mtimeMs, sourceDigest, runningCommands,
-        ...(belay ? {belay:{...proof,sourceFile:file,briefDigest,kind:request.kind}} : {}),
+        ...(belay ? {belay:{...proof,sourceFile:file,briefDigest,kind:request.kind},commandTurns} : {}),
         reader, readerTurn, ...(goal ? { goal } : {}) })
     }
     const status = await launch(turn, brief, saved, { provider: request.provider, tabMode: request.tabMode, askBranch: request.askBranch === true,

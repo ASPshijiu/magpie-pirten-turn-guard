@@ -258,6 +258,7 @@ export async function finishBelayDeletion(home,ticket,active,connect=belayChanne
     const child=await readerAccepted(home,client,ticket)
     if (!child || !active()) return skipped
     const original=(await client.sessions(ws)).find(s=>s.id===sourceId)
+    if (!original) return 'belay-source-gone'
     if (original?.provider_session_id!==source || !sameSettings(original,proof) ||
         (original.background_tasks!==undefined && (!Array.isArray(original.background_tasks) || original.background_tasks.length)) ||
         !await failedTurn(client,ws,original,turn,kind)) return skipped

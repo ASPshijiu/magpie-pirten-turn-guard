@@ -299,7 +299,7 @@ function commandExited(item) {
 }
 
 // 仅在文件变化时检查新增记录。所有命令结束后再核对交接时的原始字节。
-export async function commandExitState(file, {sourceBytes, sourceMtime, sourceDigest, sourceTurn, runningCommands}, info) {
+export async function commandExitState(file, {sourceBytes, sourceMtime, sourceDigest, sourceTurn, runningCommands, commandTurns}, info) {
   const {size} = info
   if (!runningCommands?.length || !runningCommands.every(id => /^\d+$/.test(id)) || !sourceDigest ||
       !Number.isSafeInteger(sourceBytes) || sourceBytes < 1 || size < sourceBytes) return 'changed'
@@ -313,7 +313,8 @@ export async function commandExitState(file, {sourceBytes, sourceMtime, sourceDi
     let event
     try { event = JSON.parse(raw) } catch { return complete ? 'changed' : 'waiting' }
     const {type,payload:p} = event
-    if (type !== 'event_msg' || p?.type !== 'item_completed' || p.turn_id !== sourceTurn ||
+    const owner = commandTurns?.[p?.item?.process_id] ?? sourceTurn
+    if (type !== 'event_msg' || p?.type !== 'item_completed' || p.turn_id !== owner ||
         p.item?.type !== 'CommandExecution' || !commandExited(p.item) ||
         !remaining.delete(String(p.item.process_id))) return 'changed'
   }
@@ -369,6 +370,7 @@ export async function readHandoff(home, file, request) {
   const questionTurns = new Map()
   let questionCalls = [], userInTurn = false
   let runningCommands = new Set()
+  const commandOwners = new Map()
   let goalResponse = false
   for await (const raw of lines) {
     line++
@@ -404,17 +406,19 @@ export async function readHandoff(home, file, request) {
       if (p.type === 'turn_aborted' && (!p.turn_id || p.turn_id === started)) started = undefined
       // A completed tool can wrap a failed command. Keep the exit code from
       // the command event, without copying the command or its output.
+      const processId = String(p.item?.process_id)
+      const owner = commandOwners.get(processId) ?? started
       if (p.type === 'item_completed' && p.item?.type === 'CommandExecution' &&
-          p.turn_id === started && Number.isInteger(p.item.exit_code)) {
-        if ((end || runningCommands.has(String(p.item.process_id))) && !commandExited(p.item)) {
+          p.turn_id === owner && Number.isInteger(p.item.exit_code)) {
+        if ((end || runningCommands.has(processId)) && !commandExited(p.item)) {
           runningCommands.add('unconfirmed')
         } else if (/^\d+$/.test(p.item.process_id)) {
-          runningCommands.delete(String(p.item.process_id))
+          runningCommands.delete(processId)
+          commandOwners.delete(processId)
         }
         lastCommand = { exitCode: p.item.exit_code, at: record.timestamp }
-        // An outstanding command can exit after task_complete. Only the
-        // very same turn may append this bookkeeping without cancelling.
-        if (end && end.payload.turn_id === p.turn_id) continue
+        // 后台命令可以跨轮运行，退出事件仍归启动它的轮次。
+        if (end && end.payload.turn_id === started) continue
       }
       if (p.type === 'item_completed' && p.item?.type === 'FileChange') {
         changedFiles ??= new Set()
@@ -432,7 +436,14 @@ export async function readHandoff(home, file, request) {
     if (record.type !== 'response_item') continue
     if (mac && p.type === 'message' && p.role === 'developer') {
       for (const part of p.content || []) {
-        if (part.text?.startsWith('<command_sessions>')) runningCommands = commandSessions(part.text)
+        if (!part.text?.startsWith('<command_sessions>')) continue
+        runningCommands = commandSessions(part.text)
+        if (request.target === 'belay') {
+          for (const id of commandOwners.keys()) if (!runningCommands.has(id)) commandOwners.delete(id)
+          for (const id of runningCommands) {
+            if (started && /^\d+$/.test(id) && !commandOwners.has(id)) commandOwners.set(id,started)
+          }
+        }
       }
     }
     if (parent) collectBriefs(p, parent, recorded)
@@ -520,7 +531,9 @@ export async function readHandoff(home, file, request) {
     progress: progress.slice(-12), files: [...files].slice(0, 80), lastTool, lastCommand
   }
   if (mac && prior?.pendingQuestions?.length) brief.pendingQuestions = prior.pendingQuestions
+  const earlier = [...commandOwners].filter(([,owner])=>owner!==started)
   return { brief, turn, version, goal, runningCommands: [...runningCommands], sourceDigest: hash?.digest('hex'),
+    ...(earlier.length ? {commandTurns:Object.fromEntries(earlier)} : {}),
     questionTurns: userInTurn && !goal.triggered && !goal.updated ? questionTurns : null }
 }
 
