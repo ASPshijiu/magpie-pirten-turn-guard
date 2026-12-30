@@ -88,6 +88,7 @@ export function archiveQueue(home, config = path.join(os.homedir(), '.config', '
       typeof r.cwd === 'string' && path.isAbsolute(r.cwd) && Number.isSafeInteger(r.sourceBytes) &&
       r.sourceBytes > 0 && Number.isFinite(r.sourceMtime) && /^[0-9a-f]{64}$/.test(r.sourceDigest) &&
       Array.isArray(r.runningCommands) && r.runningCommands.length > 0 &&
+      (r.idleMinutes===undefined || (r.belay && [5,15,30,60].includes(r.idleMinutes))) &&
       (r.belayAgents===undefined || (r.belay && Array.isArray(r.belayAgents) &&
         r.belayAgents.every(id=>typeof id==='string' && sessionId.test(id) && id!==r.source))) &&
       (r.commandTurns===undefined || (r.belay && r.commandTurns && typeof r.commandTurns==='object' &&
@@ -112,6 +113,7 @@ export function archiveQueue(home, config = path.join(os.homedir(), '.config', '
     const digest = await proof(source,reader)
     const record = {source,sourceTurn,reader,readerTurn,provider,cwd,sourceBytes,sourceMtime,sourceDigest,runningCommands,version,digest}
     if (ticket.belay) record.belay = belayProof(ticket,digest)
+    if (ticket.idleMinutes) record.idleMinutes=ticket.idleMinutes
     if (ticket.commandTurns) record.commandTurns = ticket.commandTurns
     if (ticket.belayAgents) record.belayAgents = ticket.belayAgents
     await writeFile(file(source,ticket.belay),JSON.stringify(record),{flag:'wx',mode:0o600})
@@ -177,7 +179,8 @@ function belayDeleteEnabled(provider) {
 }
 
 export function createGuard({ home, usage, platform, launch, finish = finishHandoff, connect, queue, belayConnect,
-  verifyDelete = belayDeleteEnabled, startSync = createBelaySync }) {
+  verifyDelete = belayDeleteEnabled, startSync = createBelaySync,
+  verifyIdle = minutes => liveBelayOptions()?.belayIdleMinutes===minutes }) {
   const target = platform === 'darwin' ? 'codexhost' : platform === 'win32' ? 'cli' : undefined
   let timer, until, delay, current, settings, read, inFlight
   let seenBelay=false
@@ -197,6 +200,8 @@ export function createGuard({ home, usage, platform, launch, finish = finishHand
     if (ticket.belay) {
       if (!receipt.belayDigest || receipt.belayDigest !== ticket.belay.briefDigest || !receipt.readerTurn) return
       ticket.readerTurn = receipt.readerTurn
+      if (ticket.idleMinutes) ticket.allowIdleClose=()=>active() &&
+        settings.idleMinutes===ticket.idleMinutes && verifyIdle(ticket.idleMinutes)
     } else if (receipt.belayDigest || ticket.readerTurn !== receipt.readerTurn) return
     ticket.checking = true
     const active = () => handoffs.get(ticket.source) === ticket && Date.now() < ticket.expires &&
@@ -282,6 +287,7 @@ export function createGuard({ home, usage, platform, launch, finish = finishHand
     if (!settings.enabled || !settings.providers.has(request.provider)) return
     const belay = request.target === 'belay'
     const deleteRequested = belay && settings.deleteBelayOriginal
+    const minutes=deleteRequested && settings.idleMinutes
     const prior = running.get(request.id)
     if (prior && prior.ended >= request.ended) return
     if (prior) prior.cancelled = true
@@ -306,7 +312,8 @@ export function createGuard({ home, usage, platform, launch, finish = finishHand
             const wanted = belay ? ticket.belay && job.deleteBelayOriginal && settings.deleteBelayOriginal :
               ticket.goal ? job.goal && settings.continueGoal : archive
             if (!job.cancelled && wanted) {
-              handoffs.set(request.id, { ...ticket, archive, expires: Date.now() + 1200000 })
+              handoffs.set(request.id, { ...ticket, archive, expires: Date.now() + 1200000,
+                ...(minutes && minutes===settings.idleMinutes ? {idleMinutes:minutes} : {}) })
             }
           },
           active: agents => !job.cancelled && (!job.checkParent || !!agents?.length) &&
@@ -370,6 +377,7 @@ export function createGuard({ home, usage, platform, launch, finish = finishHand
       tabMode: ctx.options?.tabMode === 'new' ? 'new' : 'same',
       askBranch: ctx.options?.askBranch === true,
       deleteBelayOriginal: belay && ctx.options?.deleteBelayOriginal === true,
+      idleMinutes: [5,15,30,60].includes(ctx.options?.belayIdleMinutes) ? ctx.options.belayIdleMinutes : 0,
       continueGoal: target === 'codexhost' && ctx.options?.continueGoal === true,
       archiveOriginal: target === 'codexhost' && ctx.options?.archiveOriginal === true
     }

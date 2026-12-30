@@ -19,7 +19,7 @@
     "hooks": "./pirten.hooks.mjs",
     "middleware": "./privacy.middleware.mjs",
     "permissions": ["providers:list"],
-    "options": { "enabled": true, "providers": [], "delaySeconds": 3, "tabMode": "same", "askBranch": false, "continueGoal": false, "archiveOriginal": false, "protectTools": true, "belay": false, "deleteBelayOriginal": false, "archiveClosedBelay": false },
+    "options": { "enabled": true, "providers": [], "delaySeconds": 3, "tabMode": "same", "askBranch": false, "continueGoal": false, "archiveOriginal": false, "protectTools": true, "belay": false, "deleteBelayOriginal": false, "archiveClosedBelay": false, "belayIdleMinutes": 0 },
     "page": {
       "title": "Pirten百轮守护 · CodexHost",
       "titles": { "zh": "Pirten百轮守护 · CodexHost", "zh-TW": "Pirten百輪守護 · CodexHost" },

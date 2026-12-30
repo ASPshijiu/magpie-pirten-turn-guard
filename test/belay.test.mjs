@@ -236,6 +236,7 @@ test('Belay 只在独立授权并核实摘要、原失败轮次和接手回执�
     assert.fail(reason+' '+logs.join(','))
   }
   const delayed=['late-exit','long-wait','reload','race','cancel-wait','config-changed','reader-continued','reader-missing',
+    'idle-done','idle-unrelated','idle-working','idle-unknown','idle-revoked','idle-busy','idle-restarted','idle-new-message',
     'lag-clear','lag-cancel','lag-reader','lag-unknown','lag-change',
     'chain','wrong-chain','no-chain','prior-turn','wrong-owner',
     'middle-limit','middle-compact','middle-fault','middle-unconfirmed','middle-queued','middle-wrong-prompt','middle-resumed','middle-cycle']
@@ -256,17 +257,21 @@ test('Belay 只在独立授权并核实摘要、原失败轮次和接手回执�
     await writeFile(config,'{}')
     const queue=archiveQueue(home,config)
     const monitor=()=>createGuard({home,usage,platform:'darwin',queue,belayConnect:async()=>api,
-      verifyDelete:()=>reason!=='config-off',finish:()=>assert.fail('Belay 不能调用 CodexHost')})
+      verifyDelete:()=>reason!=='config-off',verifyIdle:()=>reason!=='idle-revoked',finish:()=>assert.fail('Belay 不能调用 CodexHost')})
     let guard=monitor()
     const options={enabled:true,belay:true,providers:['pirten'],archiveOriginal:!delayed.includes(reason)&&reason!=='ok',askBranch:reason==='branch',
       deleteBelayOriginal:!['default','disabled-at-launch'].includes(reason)}
     if(reason==='default')delete options.deleteBelayOriginal
+    if(reason.startsWith('idle-'))options.belayIdleMinutes=5
     const start=session=>guard.onRequest({},{agent:'belay',protocol:'responses',session,options})
     const success=()=>appendFile(usage,JSON.stringify({...row,t:new Date(),status:200,upstream_status:200,session:reader,native_session:reader})+'\n')
     t.mock.timers.setTime(+date)
     start(id);await appendFile(usage,JSON.stringify(row)+'\n');await tick(guard,1000);await tick(guard,3000)
     await until(()=>logs.includes('belay-started'),reason)
     assert.equal(writes.filter(x=>x[0]==='delete').length,0)
+    const summary=JSON.parse(await readFile(saved,'utf8'))
+    if(delayed.includes(reason))assert.match(summary.backgroundNote,/1 项.*原授权.*其他会话/)
+    else assert.equal(summary.backgroundNote,undefined)
     const child=threads[1]
     if(reason==='disable')options.deleteBelayOriginal=false
     if(reason==='disabled-at-launch')options.deleteBelayOriginal=true
@@ -313,6 +318,33 @@ test('Belay 只在独立授权并核实摘要、原失败轮次和接手回执�
       const [job]=await queue.pending()
       assert.ok(job?.belay,reason)
       if(earlier)assert.deepEqual(job.commandTurns,{'77':'earlier'})
+      if(reason.startsWith('idle-')){
+        assert.equal(job.idleMinutes,5)
+        const bg={kind:'shell',name:'commandExecution',entry:'process',seq:33}
+        original.background_tasks=[bg]
+        sourceLog.unshift({id:bg.entry,session_id:original.id,turn:7,seq:33,body:{type:'tool',name:bg.name,kind:bg.kind,
+          status:'running',input:{type:bg.name,processId:reason==='idle-unknown'?'88':'77',status:'inProgress'}}})
+        child.updated_at=date.toISOString()
+        if(reason==='idle-working')child.status='working'
+        if(reason==='idle-busy')child.background_tasks=[bg]
+        if(reason==='idle-unrelated')original.background_tasks=[{...bg,entry:'other'}]
+        await tick(guard,5001)
+        await new Promise(resolve=>realTimer(resolve,15))
+        assert.ok(!writes.some(x=>x[0]==='delete'))
+        if(reason==='idle-restarted')child.updated_at=new Date().toISOString()
+        if(reason==='idle-new-message')await appendFile(file,user('继续一下'))
+        await tick(guard,301000)
+        if(reason==='idle-done'){
+          await until(()=>logs.includes('belay-deleted'),reason)
+          assert.deepEqual(writes.filter(x=>x[0]==='delete'),[['delete','project-a',original.id]])
+          assert.equal((await queue.pending()).length,0)
+        }else{
+          await new Promise(resolve=>realTimer(resolve,20))
+          assert.ok(!writes.some(x=>x[0]==='delete'),reason)
+        }
+        options.enabled=false;start(reader);await tick(guard,5001)
+        continue
+      }
       assert.doesNotMatch(JSON.stringify(job),/保留我的修改|读取「|command_sessions/)
       if(reason==='long-wait'){
         await tick(guard,55*60*1000)
@@ -482,6 +514,8 @@ test('Belay 开关单独保存，默认关闭，安装包含本机通道',async(
   const pkg=JSON.parse(await read('package.json'))
   assert.equal(pkg.magpie.options.belay,false)
   assert.equal(pkg.magpie.options.deleteBelayOriginal,false)
+  assert.equal(pkg.magpie.options.belayIdleMinutes,0)
+  assert.match(await read('page/index.html'),/id="belayIdleMinutes"/)
   assert.match(await read('page/index.html'),/id="deleteBelayOriginal" type="checkbox"/)
   assert.match(await read('page/index.html'),/不可恢复/)
   assert.match(await read('page/settings.js'),/deleteBelayOriginal\.checked = options\.deleteBelayOriginal === true/)

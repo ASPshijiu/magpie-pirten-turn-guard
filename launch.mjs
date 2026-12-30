@@ -255,6 +255,9 @@ export async function transfer(home, request, launch, connect = archiveChannel) 
     let briefDigest
     async function saveBrief() {
       brief.sourceBytes = version.size
+      if (belay && request.deleteBelayOriginal && runningCommands.length && runningCommands.every(id=>/^\d+$/.test(id))) {
+        brief.backgroundNote = '原会话交接时仍有 ' + runningCommands.length + ' 项后台命令。完成任务后请在原授权范围内核实并正常释放本任务独占且已用完的临时资源。保留仍在使用、归属不明或其他会话依赖的进程。'
+      } else delete brief.backgroundNote
       const body = JSON.stringify(brief, null, 2)
       if (belay) briefDigest = digest(body)
       await writeFile(saved, body, { mode: 0o600 })

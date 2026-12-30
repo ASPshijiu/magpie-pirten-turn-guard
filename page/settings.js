@@ -7,6 +7,7 @@ const enabled = document.querySelector('#enabled')
 const belay = document.querySelector('#belay')
 const deleteBelayOriginal = document.querySelector('#deleteBelayOriginal')
 const archiveClosedBelay = document.querySelector('#archiveClosedBelay')
+const belayIdleMinutes = document.querySelector('#belayIdleMinutes')
 const protectTools = document.querySelector('#protect-tools')
 const askBranch = document.querySelector('#askBranch')
 const continueGoal = document.querySelector('#continueGoal')
@@ -34,6 +35,10 @@ function render() {
   if (archiveClosedBelay) {
     archiveClosedBelay.checked = options.archiveClosedBelay === true && belay.checked
     archiveClosedBelay.disabled = !enabled.checked || !belay.checked
+  }
+  if (belayIdleMinutes) {
+    belayIdleMinutes.value = String([5,15,30,60].includes(options.belayIdleMinutes) ? options.belayIdleMinutes : 0)
+    belayIdleMinutes.disabled = !enabled.checked || !belay.checked || !deleteBelayOriginal.checked
   }
   askBranch.checked = options.askBranch === true
   askBranch.disabled = !enabled.checked
@@ -128,6 +133,7 @@ fields.addEventListener('change', () => {
     ...(belay ? {belay: belay.checked} : {}),
     ...(deleteBelayOriginal ? {deleteBelayOriginal: belay.checked && deleteBelayOriginal.checked} : {}),
     ...(archiveClosedBelay ? {archiveClosedBelay: belay.checked && archiveClosedBelay.checked} : {}),
+    ...(belayIdleMinutes ? {belayIdleMinutes: belay.checked && deleteBelayOriginal.checked ? Number(belayIdleMinutes.value) : 0} : {}),
     continueGoal: continueGoal.checked,
     protectTools: protectTools ? protectTools.checked : options.protectTools !== false,
     delaySeconds: Number(delay.value), tabMode: tabMode.value })

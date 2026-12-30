@@ -214,7 +214,8 @@ async function readerAccepted(home,client,ticket) {
       if (last.turn!==sent.turn || user!==sent) {
         if (!follow || !entries.some(e=>e.turn===sent.turn && e.body?.type==='turn' && e.body.status==='completed')) return
       }
-      if (child.status==='working' || (child.status==='idle' && child.last_turn?.status==='completed')) return child
+      if (child.status==='working' || (child.status==='idle' && child.last_turn?.status==='completed' &&
+          last.body.type==='turn' && last.body.status==='completed')) return child
       const fault=child.last_turn?.fault?.text
       if (child.status!=='error' || child.last_turn?.status!=='failed' || last.body?.type!=='turn' || last.body.status!=='failed' ||
           user!==sent || sent.turn!==last.turn || !(handoffError(fault) || handoffError(fault,'compact'))) return
@@ -255,6 +256,47 @@ async function waitForBelayTasks(client,ticket,snapshot,active) {
   return false
 }
 
+// 超时从接手方完成且空闲开始。恢复等待、重新活动、换接手方或读取失败后重新计时。
+function idleTimer(home,ticket,connect) {
+  let since,stamp,checkAt=0
+  function key(child) {
+    if (child?.status==='idle' && child.last_turn?.status==='completed' && !child.background_tasks?.length &&
+        Number.isFinite(Date.parse(child.updated_at))) return child.id+'/'+child.updated_at
+  }
+  return {
+    async ready() {
+      const now=Date.now()
+      if (now<checkAt || !ticket.allowIdleClose()) return false
+      checkAt=now+30000
+      let current
+      try { current=key(await readerAccepted(home,await connect(),ticket)) } catch { /* 不能确认空闲 */ }
+      if (!current || current!==stamp) {
+        since=now
+        stamp=current
+        return false
+      }
+      return now-since>=ticket.idleMinutes*60000
+    },
+    same:child=>!!stamp && key(child)===stamp && ticket.allowIdleClose()
+  }
+}
+
+// 允许超时关闭时，剩余命令必须与 Belay 同一会话的后台任务逐一对应。
+async function knownPending(client,ticket,session,pending) {
+  const tasks=session.background_tasks
+  if (!Array.isArray(tasks) || !pending.size || tasks.length!==pending.size) return false
+  const entries=await client.entries(ticket.belay.ws,session.id)
+  const left=new Set(pending)
+  for (const task of tasks) {
+    const entry=entries.find(e=>e.session_id===session.id && e.id===task.entry && e.seq===task.seq)
+    const body=entry?.body
+    if (!task.entry || !Number.isSafeInteger(task.seq) || task.kind!=='shell' || task.name!=='commandExecution' ||
+        body?.type!=='tool' || body.kind!==task.kind || body.name!==task.name || body.status!=='running' ||
+        body.input?.type!==task.name || body.input.status!=='inProgress' || !left.delete(body.input.processId)) return false
+  }
+  return left.size===0
+}
+
 // 只有在收到真实交接回执后才登记等待。恢复时再次确认两边的身份与原失败轮次。
 export async function finishBelayDeletion(home,ticket,active,connect=belayChannel) {
   const skipped='belay-delete-skipped',unknown='belay-delete-unconfirmed'
@@ -269,10 +311,11 @@ export async function finishBelayDeletion(home,ticket,active,connect=belayChanne
       if (!await readerAccepted(home,await connect(),ticket) || !active()) return skipped
       ticket.verifiedReader=true
     }
-    const snapshot=await sourceSnapshot(home,ticket,active,true)
+    const idle=ticket.allowIdleClose && [5,15,30,60].includes(ticket.idleMinutes) ? idleTimer(home,ticket,connect) : null
+    const snapshot=await sourceSnapshot(home,ticket,active,true,idle?.ready)
     if (!snapshot || !active()) return skipped
     const client=await connect()
-    if (ticket.runningCommands?.length && ticket.waitForCommands &&
+    if (!snapshot.pending && ticket.runningCommands?.length && ticket.waitForCommands &&
         !await waitForBelayTasks(client,ticket,snapshot,active)) return skipped
     const turn={cwd,model:settings.model,turn_id:sourceTurn}
     const child=await readerAccepted(home,client,ticket)
@@ -280,8 +323,10 @@ export async function finishBelayDeletion(home,ticket,active,connect=belayChanne
     const original=(await client.sessions(ws)).find(s=>s.id===sourceId)
     if (!original) return 'belay-source-gone'
     if (original?.provider_session_id!==source || !sameSettings(original,proof) ||
-        (original.background_tasks!==undefined && (!Array.isArray(original.background_tasks) || original.background_tasks.length)) ||
         !await failedTurn(client,ws,original,turn,kind)) return skipped
+    if (snapshot.pending) {
+      if (!idle?.same(child) || !await knownPending(client,ticket,original,snapshot.pending)) return skipped
+    } else if (original.background_tasks!==undefined && (!Array.isArray(original.background_tasks) || original.background_tasks.length)) return skipped
     // 等待期间可能恢复了另一段会话，或原轮次又追加了记录。
     const {file,info}=snapshot
     if (await findRollout(home,source,'belay')!==file) return skipped
@@ -289,6 +334,7 @@ export async function finishBelayDeletion(home,ticket,active,connect=belayChanne
     const latest=await lstat(file)
     if (!latest.isFile() || latest.ino!==info.ino || latest.dev!==info.dev || latest.size!==info.size ||
         latest.mtimeMs!==info.mtimeMs || !active()) return skipped
+    if (snapshot.pending && !ticket.allowIdleClose()) return skipped
     submitted=true
     await client.deleteSession(ws,sourceId)
     const after=await client.sessions(ws)

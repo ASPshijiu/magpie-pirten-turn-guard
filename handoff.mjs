@@ -318,13 +318,31 @@ function belayLimitNotice(record,agents) {
 }
 
 // 仅在文件变化时检查新增记录。所有命令结束后再核对交接时的原始字节。
-export async function commandExitState(file, {sourceBytes, sourceMtime, sourceDigest, sourceTurn, runningCommands, commandTurns, belayAgents}, info) {
+export async function commandExitState(file, {sourceBytes, sourceMtime, sourceDigest, sourceTurn, runningCommands, commandTurns, belayAgents}, info, includePending=false) {
   const {size} = info
   if (!Array.isArray(runningCommands) || (!runningCommands.length && !belayAgents?.length) ||
       !runningCommands.every(id => /^\d+$/.test(id)) || !sourceDigest ||
       !Number.isSafeInteger(sourceBytes) || sourceBytes < 1 || size < sourceBytes) return 'changed'
-  if (size === sourceBytes) return info.mtimeMs === sourceMtime ? 'waiting' : 'changed'
   const remaining = new Set(runningCommands)
+  if (size === sourceBytes) {
+    if (info.mtimeMs !== sourceMtime) return 'changed'
+    if (!includePending) return 'waiting'
+  } else {
+    const tail = await readExits(file,sourceBytes,size,remaining,sourceTurn,commandTurns,belayAgents)
+    if (tail!=='complete') return tail
+  }
+  if (remaining.size && !includePending) return 'waiting'
+  const hash = createHash('sha256')
+  let last
+  for await (const chunk of createReadStream(file, {end:sourceBytes-1})) {
+    hash.update(chunk)
+    last = chunk.at(-1)
+  }
+  if (last !== 10 || hash.digest('hex') !== sourceDigest) return 'changed'
+  return remaining.size ? remaining : 'finished'
+}
+
+async function readExits(file,sourceBytes,size,remaining,sourceTurn,commandTurns,belayAgents) {
   const input = createReadStream(file, {start:sourceBytes, end:size-1})
   const lines = createInterface({input, crlfDelay:Infinity})
   let complete = false
@@ -339,17 +357,10 @@ export async function commandExitState(file, {sourceBytes, sourceMtime, sourceDi
         p.item?.type !== 'CommandExecution' || !commandExited(p.item) ||
         !remaining.delete(String(p.item.process_id))) return 'changed'
   }
-  if (!complete || remaining.size) return 'waiting'
-  const hash = createHash('sha256')
-  let last
-  for await (const chunk of createReadStream(file, {end:sourceBytes-1})) {
-    hash.update(chunk)
-    last = chunk.at(-1)
-  }
-  return last === 10 && hash.digest('hex') === sourceDigest ? 'finished' : 'changed'
+  return complete ? 'complete' : 'waiting'
 }
 
-export async function sourceSnapshot(home, ticket, active, archiving = false) {
+export async function sourceSnapshot(home, ticket, active, archiving = false, idleCheck) {
   const {source,sourceBytes,sourceMtime} = ticket
   const file = await findRollout(home, source, ticket.belay ? 'belay' : undefined)
   if (!file || (ticket.belay && file !== ticket.belay.sourceFile)) return false
@@ -364,7 +375,14 @@ export async function sourceSnapshot(home, ticket, active, archiving = false) {
       if (!active()) return false
       const next = await lstat(file)
       if (!next.isFile() || next.ino !== info.ino || next.dev !== info.dev || next.size < info.size) return false
-      if (next.size === info.size && next.mtimeMs === info.mtimeMs) continue
+      if (next.size === info.size && next.mtimeMs === info.mtimeMs) {
+        if (ticket.belay && idleCheck && await idleCheck()) {
+          const pending=await commandExitState(file,ticket,info,true)
+          if (pending==='changed') return false
+          if (pending instanceof Set && active()) return {file,info,pending}
+        }
+        continue
+      }
       info = next
       state = await commandExitState(file,ticket,info)
     }
