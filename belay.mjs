@@ -197,13 +197,23 @@ async function readerAccepted(home,client,ticket) {
   const follow=ticket.verifiedReader && ticket.runningCommands?.length>0
   const seen=new Set([source])
   let parent=source, current=reader
+  // 恢复等待时若中间会话已关闭，使用已核实的下一条交接消息。
+  // 两段回执必须仍然相连，且中间会话不能已经恢复。
+  if (proof.receiptReader) {
+    if (!follow || !sessionId.test(proof.receiptReader) || list.some(s=>s.provider_session_id===reader)) return
+    const link=JSON.parse(await localFile(path.join(home,'pirten-handoff',reader,'launch.lock')))
+    if (link.reader!==proof.receiptReader || link.digest!==proof.receiptDigest || !/^[0-9a-f]{64}$/.test(link.digest)) return
+    seen.add(reader)
+    parent=reader
+    current=proof.receiptReader
+  }
   while (!seen.has(current)) {
     seen.add(current)
     const matches=list.filter(s=>s.provider_session_id===current)
     if (matches.length>1) return
     const child=matches[0]
     if (child) {
-      const direct=current===reader
+      const direct=current===(proof.receiptReader || reader)
       if ((direct && child.id!==readerId) || !eligible(child,{cwd,model:settings.model}) || !sameSettings(child,proof)) return
       const entries=await client.entries(ws,child.id)
       const prompt=promptFor(parent,path.join(home,'pirten-handoff',parent,'brief.json'))

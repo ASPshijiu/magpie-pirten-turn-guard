@@ -239,6 +239,7 @@ test('Belay 只在独立授权并核实摘要、原失败轮次和接手回执�
     'idle-done','idle-unrelated','idle-working','idle-unknown','idle-revoked','idle-busy','idle-restarted','idle-new-message',
     'lag-clear','lag-cancel','lag-reader','lag-unknown','lag-change',
     'chain','wrong-chain','no-chain','prior-turn','wrong-owner',
+    'rebound-chain','rebound-entry-chain','rebound-turn-chain','rebound-digest-chain',
     'middle-limit','middle-compact','middle-fault','middle-unconfirmed','middle-queued','middle-wrong-prompt','middle-resumed','middle-cycle']
   for(const reason of ['ok','working',...delayed,'branch','default','disable','disabled-at-launch','config-off',
     'cancel','manual','resume','changed','new-segment','queued','questions','goal','background','unknown',
@@ -384,18 +385,29 @@ test('Belay 只在独立授权并核实摘要、原失败轮次和接手回执�
         nextLog[0]={id:'new',session_id:child.id,turn:0,body:{type:'user',provider_turn:'chain-start',
           text:reason==='wrong-chain'?'其他任务':promptFor(reader,path.join(folder,'brief.json'))}}
         if(reason!=='no-chain')await writeFile(path.join(folder,'launch.lock'),JSON.stringify({reader:successor,digest:'a'.repeat(64)}),{mode:0o600})
+        if(reason.startsWith('rebound-')){
+          assert.ok(await queue.claim(job))
+          const belay={...job.belay,readerId:child.id,entryId:'new',entryTurn:0,receiptReader:successor,receiptDigest:'a'.repeat(64)}
+          await queue.save({...job,verifiedReader:true,readerTurn:'chain-start',idleMinutes:5,belay})
+          const [savedJob]=await queue.pending()
+          assert.equal(savedJob.belay.receiptReader,successor)
+          if(reason==='rebound-entry-chain')nextLog[0].id='changed'
+          if(reason==='rebound-turn-chain')nextLog[0].body.provider_turn='changed'
+        }
       }
       if(reason==='reader-continued'){
         child.status='working'
         nextLog.push({turn:1,id:'later',body:{type:'user',provider_turn:'resumed'}})
       }
-      if(reason==='reload'||reason==='race'||earlier){
+      if(reason==='reload'||reason==='race'||earlier||reason.startsWith('rebound-')){
         if(reason!=='race'){
           t.mock.timers.reset()
           t.mock.timers.enable({apis:['Date','setInterval','setTimeout'],now:+date+3600000})
         }
         guard=monitor();start(reader)
         await until(()=>logs.includes('belay-delete-resumed'),reason)
+        if(reason==='rebound-digest-chain')await writeFile(path.join(home,'pirten-handoff',reader,'launch.lock'),
+          JSON.stringify({reader:child.provider_session_id,digest:'c'.repeat(64)}))
       }
       if(reason.startsWith('lag-')){
         const task={entry:'shell',seq:3,kind:'shell',name:'commandExecution'}
@@ -419,7 +431,7 @@ test('Belay 只在独立授权并核实摘要、原失败轮次和接手回执�
       await until(async()=>!(await queue.pending()).length,reason)
     }
     const removed=['ok','working','late-exit','branch','long-wait','reload','race','reader-continued','chain','prior-turn',
-      'middle-limit','middle-compact','lag-clear'].includes(reason)
+      'middle-limit','middle-compact','lag-clear','rebound-chain'].includes(reason)
     if(reason==='manual')await until(()=>logs.includes('belay-source-gone'),reason)
     const uncertain=['lost-response','not-deleted'].includes(reason)
     if(removed||uncertain)await until(()=>logs.includes(removed?'belay-deleted':'belay-delete-unconfirmed'),reason)

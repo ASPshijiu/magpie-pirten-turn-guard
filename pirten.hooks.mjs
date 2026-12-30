@@ -96,12 +96,17 @@ export function archiveQueue(home, config = path.join(os.homedir(), '.config', '
           r.runningCommands.includes(id) && typeof turn==='string' && /^[\w-]{1,100}$/.test(turn)))) &&
       r.runningCommands.every(id=>typeof id === 'string' && /^\d+$/.test(id))
   }
-  function belayProof(ticket,digest) {
+  async function belayProof(ticket,digest) {
     const {ws,sourceId,readerId,entryId,entryTurn,sourceFile,kind,briefDigest,endpoint,settings}=ticket.belay
+    const {receiptReader,receiptDigest}=ticket.belay
+    if (receiptReader!==undefined || receiptDigest!==undefined) {
+      if (!sessionId.test(receiptReader) || [ticket.source,ticket.reader].includes(receiptReader) ||
+          await proof(ticket.reader,receiptReader)!==receiptDigest) throw new Error('belay-successor-receipt')
+    }
     if (!ws || !sourceId || !readerId || !entryId || !Number.isSafeInteger(entryTurn) || !path.isAbsolute(sourceFile) ||
         !settings?.model || settings.approvals!=='full' || briefDigest!==digest) throw new Error('belay-receipt')
     const {model,effort,approvals,extended_context,speed}=settings
-    return {ws,sourceId,readerId,entryId,entryTurn,sourceFile,kind,briefDigest,endpoint,
+    return {ws,sourceId,readerId,entryId,entryTurn,sourceFile,kind,briefDigest,endpoint,receiptReader,receiptDigest,
       settings:{model,effort,approvals,extended_context,speed}}
   }
   async function save(ticket) {
@@ -112,7 +117,7 @@ export function archiveQueue(home, config = path.join(os.homedir(), '.config', '
     }
     const digest = await proof(source,reader)
     const record = {source,sourceTurn,reader,readerTurn,provider,cwd,sourceBytes,sourceMtime,sourceDigest,runningCommands,version,digest}
-    if (ticket.belay) record.belay = belayProof(ticket,digest)
+    if (ticket.belay) record.belay = await belayProof(ticket,digest)
     if (ticket.idleMinutes) record.idleMinutes=ticket.idleMinutes
     if (ticket.commandTurns) record.commandTurns = ticket.commandTurns
     if (ticket.belayAgents) record.belayAgents = ticket.belayAgents
@@ -121,7 +126,7 @@ export function archiveQueue(home, config = path.join(os.homedir(), '.config', '
   }
   async function valid(record) {
     return record.version && record.version === revision() && validFields(record) &&
-      (!record.belay || !!belayProof(record,record.digest)) &&
+      (!record.belay || !!await belayProof(record,record.digest)) &&
       record.digest === await proof(record.source,record.reader)
   }
   async function pending() {
