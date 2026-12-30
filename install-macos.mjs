@@ -43,7 +43,8 @@ const knownBuilds = new Set([
   'b93a159c1f7a53d3a19a7f88104a87e8f6953e93234dae46273dde054dbb299d',
   'e301b75be34069a8a565d0c1c9fd7b1abbdd959408f9bb735c5addb555b15681',
   '61d41d78a1995b3e77656f3ee7a068e9ef4c57dd59a8d9cde282634cf58f7de4',
-  '38ecade38f14365ad08ef777cee9205053112f97f2b58dbaf7173e9b93b8f559'
+  '38ecade38f14365ad08ef777cee9205053112f97f2b58dbaf7173e9b93b8f559',
+  'dc46818108331fc365616a47ec5149bb500fc33a5bc1a2f55d3d44f080fd6451'
 ])
 async function upgradeKnownBuild(pkg) {
   const files = ['package.json', ...pkg.files]
@@ -56,7 +57,7 @@ async function upgradeKnownBuild(pkg) {
       if (error.code !== 'ENOENT') throw error
     })
     // 旧版清单不含 Belay 入口，校验原有全部文件后才添加新模块。
-    if (!info && name === 'belay.mjs' && updates.length) {
+    if (!info && ['belay.mjs','belay-sync.mjs'].includes(name) && updates.length) {
       updates.unshift({file,next:await readFile(path.join(source,name))})
       continue
     }

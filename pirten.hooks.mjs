@@ -7,6 +7,7 @@ import { candidate, cleanupReadBrief, isLocalCodexUsage, selectedProviders, sess
 import { recoverWaiting, transfer } from './launch.mjs'
 import { finishHandoff } from './codexhost.mjs'
 import { finishBelayDeletion } from './belay.mjs'
+import { createBelaySync } from './belay-sync.mjs'
 
 const defaultHome = process.env.CODEX_HOME || path.join(os.homedir(), '.codex')
 const defaultUsage = path.join(os.homedir(), '.config', 'magpie', 'usage.jsonl')
@@ -158,25 +159,29 @@ export function archiveQueue(home, config = path.join(os.homedir(), '.config', '
 }
 
 // 等待期间即使没有新请求，也要以本机插件当前的显式授权为准。
-function belayDeleteEnabled(provider) {
+function liveBelayOptions() {
   const spec=path.join(os.homedir(),'.local/share/magpie-pirten-codexhost')
   const file=path.join(os.homedir(),'.config/magpie/plugins.json')
   try {
     const plugin=JSON.parse(readFileSync(file,'utf8')).plugins.find(p=>p.spec===spec)
     const options=plugin?.options
-    return !plugin?.off && options?.enabled!==false && options?.belay===true &&
-      options.deleteBelayOriginal===true && selectedProviders(options).has(provider)
+    if (!plugin?.off && options?.enabled!==false && options?.belay===true) return options
   } catch (error) {
     logError(error)
-    return false
   }
 }
 
+function belayDeleteEnabled(provider) {
+  const options=liveBelayOptions()
+  return options?.deleteBelayOriginal===true && selectedProviders(options).has(provider)
+}
+
 export function createGuard({ home, usage, platform, launch, finish = finishHandoff, connect, queue, belayConnect,
-  verifyDelete = belayDeleteEnabled }) {
+  verifyDelete = belayDeleteEnabled, startSync = createBelaySync }) {
   const target = platform === 'darwin' ? 'codexhost' : platform === 'win32' ? 'cli' : undefined
   let timer, until, delay, current, settings, read, inFlight
   let seenBelay=false
+  let sync,nextSync=0
   const pending = new Map()
   const running = new Map()
   const checked = new Set()
@@ -228,6 +233,7 @@ export function createGuard({ home, usage, platform, launch, finish = finishHand
     try {
       const status = ticket.belay ? await finishBelayDeletion(home,ticket,active,belayConnect) :
         active() ? await finish(home, ticket, active, undefined, connect) : 'handoff-stopped'
+      if (status==='belay-deleted') sync?.removed(ticket)
       console.info('[pirten-handoff]', ticket.source.slice(0, 8), status)
     } finally {
       if (pendingRecord) await queue.claim(pendingRecord)
@@ -317,6 +323,8 @@ export function createGuard({ home, usage, platform, launch, finish = finishHand
   }
 
   function stop() {
+    sync=undefined
+    nextSync=0
     resuming = undefined
     current = undefined
     read = undefined
@@ -384,12 +392,18 @@ export function createGuard({ home, usage, platform, launch, finish = finishHand
     }
     delay = Math.max(2, Math.min(30, Number(ctx.options?.delaySeconds) || 3)) * 1000
     until = Date.now() + 1200000
-    const key = JSON.stringify([belay,...providers])
+    const archiveClosed=belay && ctx.options.archiveClosedBelay===true
+    const key = JSON.stringify([belay,archiveClosed,...providers])
     if (timer && current === key) return
     stop()
     current = key
 
     try {
+      if (archiveClosed) {
+        sync=startSync(home,()=>current===key && liveBelayOptions()?.archiveClosedBelay===true)
+        void sync.poll().catch(logError)
+        console.info('[pirten-handoff]','belay-codex-sync-on')
+      }
       const deliver = fn => (...args) => { if (key === current) fn(...args) }
       const tail = followUsage(usage, deliver(schedule), deliver(scheduleCleanup), target, belay)
       read = () => tail(Date.now(), providers)
@@ -419,10 +433,14 @@ export function createGuard({ home, usage, platform, launch, finish = finishHand
   }
 
   function poll() {
+    if (sync && Date.now()>=nextSync) {
+      nextSync=Date.now()+5000
+      void sync.poll().catch(logError)
+    }
     if (!read || inFlight) return inFlight
     for (const [id, ticket] of handoffs) if (Date.now() >= ticket.expires) handoffs.delete(id)
     if (Date.now() > until && !pending.size && !running.size) {
-      if (!handoffs.size) stop()
+      if (!handoffs.size && !sync) stop()
       return
     }
     inFlight = read().catch(error => {

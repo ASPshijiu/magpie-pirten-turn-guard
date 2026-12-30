@@ -37,6 +37,11 @@
         <input id="deleteBelayOriginal" type="checkbox" role="switch" aria-describedby="belay-delete-note">
       </label>
       <p class="mac" id="belay-delete-note"><strong>删除后在 Belay 中不可恢复。</strong>默认保留原对话。开启后，仅当新对话读完摘要并收到模型回复、原对话没有新消息且后台命令都已退出时才删除。请先保存草稿。</p>
+      <label class="mac">
+        <span>Belay 关闭会话后，在 Codex 中同步归档</span>
+        <input id="archiveClosedBelay" type="checkbox" role="switch" aria-describedby="belay-sync-note">
+      </label>
+      <p class="mac" id="belay-sync-note">适用于本机观察到的手动关闭和自动删除。可在 Codex 的已归档列表中恢复。跳过已置顶、已分组或仍有任务的会话。</p>
       <label>
         <span>接续前多发一句「查询当前git分支」</span>
         <input id="askBranch" type="checkbox" role="switch">
