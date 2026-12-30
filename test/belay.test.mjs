@@ -4,7 +4,7 @@ import {appendFile, mkdir, mkdtemp, readFile, realpath, rm, writeFile} from 'nod
 import path from 'node:path'
 import os from 'node:os'
 import {branchPrompt, candidate, cleanupReadBrief, findRollout, promptFor, readHandoff} from '../handoff.mjs'
-import {createGuard} from '../pirten.hooks.mjs'
+import {archiveQueue, createGuard} from '../pirten.hooks.mjs'
 import {onProvider} from '../privacy.middleware.mjs'
 import {transfer} from '../launch.mjs'
 
@@ -226,19 +226,25 @@ test('Belay 只在独立授权并核实摘要、原失败轮次和接手回执�
     }
     assert.fail(reason+' '+logs.join(','))
   }
-  for(const reason of ['ok','working','late-exit','branch','default','disable','disabled-at-launch','config-off',
+  const delayed=['late-exit','long-wait','reload','race','cancel-wait','config-changed','reader-continued','reader-missing',
+    'chain','wrong-chain','no-chain']
+  for(const reason of ['ok','working',...delayed,'branch','default','disable','disabled-at-launch','config-off',
     'cancel','manual','resume','changed','new-segment','queued','questions','goal','background','unknown',
     'failed-child','later-turn','wrong-child-turn','changed-entry','other-reader','changed-prompt','changed-brief','wrong-token',
     'lost-response','not-deleted','expired']){
     logs.length=0
     const {home,dir,cwd,file,log,saved}=await fixture(t)
     const {api,threads,writes,original,nextLog,sourceLog}=server(cwd)
-    if(reason==='late-exit'||reason==='unknown')await writeFile(file,log+commands(reason==='unknown'?'?':'running 77')+end())
+    if(delayed.includes(reason)||reason==='unknown')await writeFile(file,log+commands(reason==='unknown'?'?':'running 77')+end())
     const usage=path.join(home,'usage.jsonl')
     await writeFile(usage,'')
-    const guard=createGuard({home,usage,platform:'darwin',belayConnect:async()=>api,
+    const config=path.join(home,'plugins.json')
+    await writeFile(config,'{}')
+    const queue=archiveQueue(home,config)
+    const monitor=()=>createGuard({home,usage,platform:'darwin',queue,belayConnect:async()=>api,
       verifyDelete:()=>reason!=='config-off',finish:()=>assert.fail('Belay 不能调用 CodexHost')})
-    const options={enabled:true,belay:true,providers:['pirten'],archiveOriginal:reason!=='ok',askBranch:reason==='branch',
+    let guard=monitor()
+    const options={enabled:true,belay:true,providers:['pirten'],archiveOriginal:!delayed.includes(reason)&&reason!=='ok',askBranch:reason==='branch',
       deleteBelayOriginal:!['default','disabled-at-launch'].includes(reason)}
     if(reason==='default')delete options.deleteBelayOriginal
     const start=session=>guard.onRequest({},{agent:'belay',protocol:'responses',session,options})
@@ -286,16 +292,53 @@ test('Belay 只在独立授权并核实摘要、原失败轮次和接手回执�
     await appendFile(dest,record('token_usage_record',{thread_id:reader,turn_id:reason==='wrong-token'?'other':'handoff'}))
     await success();await tick(guard,1000);await tick(guard,1600)
     await until(async()=>!(await readFile(saved).catch(()=>null)),reason)
-    if(reason==='late-exit'){
+    const first=guard
+    if(delayed.includes(reason)){
       await until(()=>logs.includes('belay-delete-waiting'),reason)
       assert.equal(threads.length,2)
+      const [job]=await queue.pending()
+      assert.ok(job?.belay,reason)
+      assert.doesNotMatch(JSON.stringify(job),/保留我的修改|读取「|command_sessions/)
+      if(reason==='long-wait'){
+        await tick(guard,55*60*1000)
+        await new Promise(resolve=>realTimer(resolve,10))
+        assert.equal((await queue.pending()).length,1)
+      }
+      if(reason==='cancel-wait')start(id)
+      if(reason==='config-changed')await writeFile(config,'{"disabled":true}')
+      if(reason==='reader-missing')child.provider_session_id=id
+      if(reason.endsWith('chain')){
+        const successor=reader.slice(0,-1)+'4'
+        child.id='00000000-0000-4000-8000-000000000003'
+        child.provider_session_id=successor
+        const folder=path.join(home,'pirten-handoff',reader)
+        await mkdir(folder)
+        nextLog[0]={id:'new',session_id:child.id,turn:0,body:{type:'user',provider_turn:'chain-start',
+          text:reason==='wrong-chain'?'其他任务':promptFor(reader,path.join(folder,'brief.json'))}}
+        if(reason!=='no-chain')await writeFile(path.join(folder,'launch.lock'),JSON.stringify({reader:successor,digest:'a'.repeat(64)}),{mode:0o600})
+      }
+      if(reason==='reader-continued'){
+        child.status='working'
+        nextLog.push({turn:1,id:'later',body:{type:'user',provider_turn:'resumed'}})
+      }
+      if(reason==='reload'||reason==='race'){
+        if(reason==='reload')t.mock.timers.reset()
+        if(reason==='reload')t.mock.timers.enable({apis:['Date','setInterval','setTimeout'],now:+date+3600000})
+        guard=monitor();start(reader)
+        await until(()=>logs.includes('belay-delete-resumed'),reason)
+      }
       await appendFile(file,record('event_msg',{type:'item_completed',turn_id:'first',item:{type:'CommandExecution',
         process_id:'77',exit_code:0,status:'completed'}}))
       await tick(guard,5001)
+      await until(async()=>!(await queue.pending()).length,reason)
     }
-    const removed=['ok','working','late-exit','branch'].includes(reason)
+    const removed=['ok','working','late-exit','branch','long-wait','reload','race','reader-continued','chain'].includes(reason)
     const uncertain=['lost-response','not-deleted'].includes(reason)
     if(removed||uncertain)await until(()=>logs.includes(removed?'belay-deleted':'belay-delete-unconfirmed'),reason)
+    if(reason==='race'){
+      await until(()=>logs.includes('belay-delete-skipped'),reason)
+      first.onRequest({},{agent:'codex',protocol:'responses',options:{enabled:false}})
+    }
     await success();await tick(guard,3000);await tick(guard,1700)
     for(let i=0;i<30;i++)await new Promise(resolve=>setImmediate(resolve))
     assert.deepEqual(writes.filter(x=>x[0]==='delete'),removed||uncertain?[['delete','project-a',original.id]]:[],reason)

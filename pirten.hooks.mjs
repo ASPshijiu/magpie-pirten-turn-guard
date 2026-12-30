@@ -58,11 +58,12 @@ export function followUsage(file, consume, onSuccess, target, belay = false) {
   }
 }
 
-// 仅保存核对过的普通交接等待项，不保存消息或命令正文。
-// 单独的 launch.lock 不表示用户开启了自动归档。
+// 只保存已经核实接手轮次、仍在等待命令退出的交接。两种操作不共用文件，
+// 单独的 launch.lock 不能授权归档或删除，也不保存消息、命令或连接凭据。
 export function archiveQueue(home, config = path.join(os.homedir(), '.config', 'magpie', 'plugins.json')) {
   const root = path.join(home,'pirten-handoff')
-  const file = source => path.join(root,source+'.archive-wait.json')
+  const suffix = belay => belay ? '.belay-delete-wait.json' : '.archive-wait.json'
+  const file = (source,belay) => path.join(root,source+suffix(belay))
   function revision() {
     const info = statSync(config,{throwIfNoEntry:false})
     return info && [info.ino,info.size,info.mtimeMs].join('/')
@@ -88,17 +89,29 @@ export function archiveQueue(home, config = path.join(os.homedir(), '.config', '
       Array.isArray(r.runningCommands) && r.runningCommands.length > 0 &&
       r.runningCommands.every(id=>typeof id === 'string' && /^\d+$/.test(id))
   }
+  function belayProof(ticket,digest) {
+    const {ws,sourceId,readerId,entryId,entryTurn,sourceFile,kind,briefDigest,endpoint,settings}=ticket.belay
+    if (!ws || !sourceId || !readerId || !entryId || !Number.isSafeInteger(entryTurn) || !path.isAbsolute(sourceFile) ||
+        !settings?.model || settings.approvals!=='full' || briefDigest!==digest) throw new Error('belay-receipt')
+    const {model,effort,approvals,extended_context,speed}=settings
+    return {ws,sourceId,readerId,entryId,entryTurn,sourceFile,kind,briefDigest,endpoint,
+      settings:{model,effort,approvals,extended_context,speed}}
+  }
   async function save(ticket) {
     const {source,sourceTurn,reader,readerTurn,provider,cwd,sourceBytes,sourceMtime,sourceDigest,runningCommands} = ticket
     const version = revision()
-    if (!version || !ticket.archive || !validFields(ticket)) throw new Error('archive-ticket')
+    if (!version || !validFields(ticket) || (ticket.belay ? ticket.archive || !ticket.verifiedReader : !ticket.archive)) {
+      throw new Error('archive-ticket')
+    }
     const digest = await proof(source,reader)
     const record = {source,sourceTurn,reader,readerTurn,provider,cwd,sourceBytes,sourceMtime,sourceDigest,runningCommands,version,digest}
-    await writeFile(file(source),JSON.stringify(record),{flag:'wx',mode:0o600})
+    if (ticket.belay) record.belay = belayProof(ticket,digest)
+    await writeFile(file(source,ticket.belay),JSON.stringify(record),{flag:'wx',mode:0o600})
     return record
   }
   async function valid(record) {
     return record.version && record.version === revision() && validFields(record) &&
+      (!record.belay || !!belayProof(record,record.digest)) &&
       record.digest === await proof(record.source,record.reader)
   }
   async function pending() {
@@ -107,14 +120,15 @@ export function archiveQueue(home, config = path.join(os.homedir(), '.config', '
       if (error.code === 'ENOENT') return []
       throw error
     })) {
-      if (!name.endsWith('.archive-wait.json')) continue
-      const source=name.slice(0,-'.archive-wait.json'.length)
+      const belay=name.endsWith(suffix(true))
+      if (!belay && !name.endsWith(suffix(false))) continue
+      const source=name.slice(0,-suffix(belay).length)
       if (!sessionId.test(source)) continue
       try {
-        const entry = await read(file(source))
-        if (entry.source === source && await valid(entry)) { jobs.push(entry); continue }
+        const entry = await read(file(source,belay))
+        if (!!entry.belay===belay && entry.source === source && await valid(entry)) { jobs.push(entry); continue }
       } catch (error) { if (error.code !== 'ENOENT') logError(error) }
-      await unlink(file(source)).catch(error=>{ if (error.code !== 'ENOENT') logError(error) })
+      await unlink(file(source,belay)).catch(error=>{ if (error.code !== 'ENOENT') logError(error) })
     }
     return jobs
   }
@@ -122,7 +136,7 @@ export function archiveQueue(home, config = path.join(os.homedir(), '.config', '
   // 那份等待项的实例才可提交，归档结果不明时也不再重放。
   async function claim(record) {
     try {
-      const name = file(record.source)
+      const name = file(record.source,record.belay)
       const owned = name + '.' + randomUUID()
       await rename(name,owned)
       try {
@@ -171,19 +185,13 @@ export function createGuard({ home, usage, platform, launch, finish = finishHand
     if (ticket.belay) {
       if (!receipt.belayDigest || receipt.belayDigest !== ticket.belay.briefDigest || !receipt.readerTurn) return
       ticket.readerTurn = receipt.readerTurn
-      let waiting = false
-      ticket.waitForCommands = () => {
-        if (!waiting) console.info('[pirten-handoff]',ticket.source.slice(0,8),'belay-delete-waiting')
-        waiting = true
-        return new Promise(resolve=>setTimeout(resolve,5000).unref?.())
-      }
     } else if (receipt.belayDigest || ticket.readerTurn !== receipt.readerTurn) return
     ticket.checking = true
     const active = () => handoffs.get(ticket.source) === ticket && Date.now() < ticket.expires &&
       settings.enabled && settings.providers.has(ticket.provider) && (!pendingRecord || queue.current(pendingRecord)) &&
       (ticket.belay ? settings.deleteBelayOriginal && verifyDelete(ticket.provider) :
         ticket.goal ? settings.continueGoal : ticket.archive && settings.archiveOriginal)
-    if (!ticket.goal && ticket.archive) {
+    if (!ticket.goal && (ticket.archive || ticket.belay)) {
       // 20 分钟只限制取得收据的时间，收到后可以在本地等待命令退出。
       ticket.waitForCommands = async () => {
         if (ticket.expires !== Infinity) {
@@ -192,16 +200,18 @@ export function createGuard({ home, usage, platform, launch, finish = finishHand
             logError(error)
             throw error
           })
-          console.info('[pirten-handoff]',ticket.source.slice(0,8),'archive-waiting-commands')
+          console.info('[pirten-handoff]',ticket.source.slice(0,8),ticket.belay ? 'belay-delete-waiting' : 'archive-waiting-commands')
         }
         return new Promise(resolve => setTimeout(resolve,5000).unref?.())
       }
-      ticket.claimArchive = async () => {
+      const claim = async () => {
         if (!pendingRecord) return true
         const record = pendingRecord
         pendingRecord = undefined
         return queue.claim(record)
       }
+      if (ticket.belay) ticket.claimDelete = claim
+      else ticket.claimArchive = claim
     }
     try {
       const status = ticket.belay ? await finishBelayDeletion(home,ticket,active,belayConnect) :
@@ -216,14 +226,15 @@ export function createGuard({ home, usage, platform, launch, finish = finishHand
   async function restore(interrupted) {
     for (const record of await queue.pending()) {
       if (interrupted !== resuming) return
-      if (interrupted.has(record.source) || !settings.archiveOriginal || !settings.providers.has(record.provider)) {
+      const permitted = record.belay ? settings.deleteBelayOriginal && verifyDelete(record.provider) : settings.archiveOriginal
+      if (interrupted.has(record.source) || !permitted || !settings.providers.has(record.provider)) {
         await queue.claim(record)
         continue
       }
       if (handoffs.has(record.source) || running.has(record.source) || pending.has(record.source)) continue
-      handoffs.set(record.source,{...record,verifiedReader:true,archive:true,expires:Date.now()+1200000})
-      console.info('[pirten-handoff]',record.source.slice(0,8),'archive-resumed')
-      void received(record,record).catch(logError)
+      handoffs.set(record.source,{...record,verifiedReader:true,archive:!record.belay,expires:Date.now()+1200000})
+      console.info('[pirten-handoff]',record.source.slice(0,8),record.belay ? 'belay-delete-resumed' : 'archive-resumed')
+      void received(record.belay ? {...record,belayDigest:record.digest} : record,record).catch(logError)
     }
   }
 

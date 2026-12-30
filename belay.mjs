@@ -188,7 +188,56 @@ export async function launchBelay(turn,brief,saved,options) {
   }
 }
 
-// 删除只接受本次交接的内存凭证。历史收据、启动成功或分支查询均不能触发。
+// 等待期间接手会话可能再次到达上限并已被删除。只沿已确认的交接收据
+// 查找同一工作区内仍在执行的后继，不能用项目名或相似标题替代凭证。
+async function nextReader(home,client,ticket,list) {
+  const seen=new Set([ticket.source])
+  let parent=ticket.reader
+  while (!seen.has(parent)) {
+    seen.add(parent)
+    const dir=path.join(home,'pirten-handoff',parent)
+    const {reader,digest}=JSON.parse(await localFile(path.join(dir,'launch.lock')))
+    if (!sessionId.test(reader) || seen.has(reader) || !/^[0-9a-f]{64}$/.test(digest)) return
+    const matches=list.filter(s=>s.provider_session_id===reader)
+    if (matches.length>1) return
+    const child=matches[0]
+    if (child) {
+      const entries=await client.entries(ticket.belay.ws,child.id)
+      const prompt=promptFor(parent,path.join(dir,'brief.json'))
+      if (!entries.some(e=>e.session_id===child.id && e.body?.type==='user' && e.body.provider_turn && e.body.text===prompt)) return
+      return child
+    }
+    parent=reader
+  }
+}
+
+// 首次确认时提示必须仍是接手的当前轮次。长命令退出后允许已经成功
+// 完成交接的会话继续其他轮次，仍需核对原始消息。
+async function readerAccepted(home,client,ticket) {
+  const {source,reader,readerTurn,cwd,belay:proof}=ticket
+  const {ws,readerId,entryId,entryTurn,settings}=proof
+  const list=await client.sessions(ws)
+  const matches=list.filter(s=>s.provider_session_id===reader)
+  if (matches.length>1) return
+  let child=matches[0]
+  if (child) {
+    if (child.id!==readerId) return
+    const entries=await client.entries(ws,readerId)
+    const sent=entries.find(e=>e.id===entryId)
+    if (!sent || sent.session_id!==readerId || sent.turn!==entryTurn || sent.body?.type!=='user' ||
+        sent.body.provider_turn!==readerTurn || sent.body.text!==promptFor(source,path.join(home,'pirten-handoff',source,'brief.json'))) return
+    if (entries.at(-1)?.turn!==entryTurn || entries.findLast(e=>e.body?.type==='user')!==sent) {
+      if (!ticket.verifiedReader || !entries.some(e=>e.turn===entryTurn && e.body?.type==='turn' && e.body.status==='completed')) return
+    }
+  } else if (ticket.verifiedReader && ticket.runningCommands?.length) {
+    child=await nextReader(home,client,ticket,list)
+  }
+  if (!eligible(child,{cwd,model:settings.model}) || !sameSettings(child,proof) ||
+      !(child.status==='working' || (child.status==='idle' && child.last_turn?.status==='completed'))) return
+  return child
+}
+
+// 只有在收到真实交接回执后才登记等待。恢复时再次确认两边的身份与原失败轮次。
 export async function finishBelayDeletion(home,ticket,active,connect=belayChannel) {
   const skipped='belay-delete-skipped',unknown='belay-delete-unconfirmed'
   let submitted=false
@@ -198,32 +247,31 @@ export async function finishBelayDeletion(home,ticket,active,connect=belayChanne
     if (!active() || !sessionId.test(source) || !sessionId.test(reader) || source===reader ||
         !uuid.test(sourceId) || !uuid.test(readerId) || sourceId===readerId || !sourceTurn || !readerTurn ||
         !entryId || !Number.isSafeInteger(entryTurn) || entryTurn<0 || ticket.goal || ticket.archive) return skipped
+    if (ticket.runningCommands?.length && !ticket.verifiedReader) {
+      if (!await readerAccepted(home,await connect(),ticket) || !active()) return skipped
+      ticket.verifiedReader=true
+    }
     const snapshot=await sourceSnapshot(home,ticket,active,true)
     if (!snapshot || !active()) return skipped
     const client=await connect()
     const turn={cwd,model:settings.model,turn_id:sourceTurn}
-    const entries=await client.entries(ws,readerId)
-    const sent=entries.findLast(e=>e.body?.type==='user')
-    if (sent?.id!==entryId || sent.session_id!==readerId || sent.turn!==entryTurn ||
-        sent.body.provider_turn!==readerTurn || entries.at(-1)?.turn!==entryTurn ||
-        sent.body.text!==promptFor(source,path.join(home,'pirten-handoff',source,'brief.json'))) return skipped
-    const list=await client.sessions(ws)
-    const child=list.find(s=>s.id===readerId),original=list.find(s=>s.id===sourceId)
-    if (!eligible(child,turn) || child.provider_session_id!==reader || !sameSettings(child,proof) ||
-        !(child.status==='working' || (child.status==='idle' && child.last_turn?.status==='completed')) ||
-        original?.provider_session_id!==source || !sameSettings(original,proof) ||
+    const child=await readerAccepted(home,client,ticket)
+    if (!child || !active()) return skipped
+    const original=(await client.sessions(ws)).find(s=>s.id===sourceId)
+    if (original?.provider_session_id!==source || !sameSettings(original,proof) ||
         (original.background_tasks!==undefined && (!Array.isArray(original.background_tasks) || original.background_tasks.length)) ||
         !await failedTurn(client,ws,original,turn,kind)) return skipped
     // 等待期间可能恢复了另一段会话，或原轮次又追加了记录。
     const {file,info}=snapshot
     if (await findRollout(home,source,'belay')!==file) return skipped
+    if (ticket.claimDelete && (!active() || !await ticket.claimDelete())) return skipped
     const latest=await lstat(file)
     if (!latest.isFile() || latest.ino!==info.ino || latest.dev!==info.dev || latest.size!==info.size ||
         latest.mtimeMs!==info.mtimeMs || !active()) return skipped
     submitted=true
     await client.deleteSession(ws,sourceId)
     const after=await client.sessions(ws)
-    return !after.some(s=>s.id===sourceId) && after.some(s=>s.id===readerId && s.provider_session_id===reader)
+    return !after.some(s=>s.id===sourceId) && after.some(s=>s.id===child.id && s.provider_session_id===child.provider_session_id)
       ? 'belay-deleted' : unknown
   } catch {
     return submitted ? unknown : skipped
