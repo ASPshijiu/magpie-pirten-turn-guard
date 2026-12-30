@@ -1,8 +1,9 @@
-import { statSync } from 'node:fs'
-import { open } from 'node:fs/promises'
+import { randomUUID } from 'node:crypto'
+import { constants, statSync } from 'node:fs'
+import { open, readdir, rename, unlink, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
-import { candidate, cleanupReadBrief, isLocalCodexUsage, selectedProviders } from './handoff.mjs'
+import { candidate, cleanupReadBrief, isLocalCodexUsage, selectedProviders, sessionId } from './handoff.mjs'
 import { recoverWaiting, transfer } from './launch.mjs'
 import { finishHandoff } from './codexhost.mjs'
 
@@ -55,29 +56,143 @@ export function followUsage(file, consume, onSuccess, target) {
   }
 }
 
-export function createGuard({ home, usage, platform, launch, finish = finishHandoff, connect }) {
+// 仅保存核对过的普通交接等待项，不保存消息或命令正文。
+// 单独的 launch.lock 不表示用户开启了自动归档。
+export function archiveQueue(home, config = path.join(os.homedir(), '.config', 'magpie', 'plugins.json')) {
+  const root = path.join(home,'pirten-handoff')
+  const file = source => path.join(root,source+'.archive-wait.json')
+  function revision() {
+    const info = statSync(config,{throwIfNoEntry:false})
+    return info && [info.ino,info.size,info.mtimeMs].join('/')
+  }
+  async function read(name) {
+    const handle = await open(name,constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
+    try {
+      const info = await handle.stat()
+      if (!info.isFile() || info.size > 32768 || info.uid !== process.getuid() || info.mode & 0o077) throw new Error('archive-record')
+      return JSON.parse(await handle.readFile('utf8'))
+    } finally { await handle.close() }
+  }
+  async function proof(source,reader) {
+    const receipt = await read(path.join(root,source,'launch.lock'))
+    if (receipt.reader !== reader || !/^[0-9a-f]{64}$/.test(receipt.digest)) throw new Error('archive-receipt')
+    return receipt.digest
+  }
+  function validFields(r) {
+    return sessionId.test(r.source) && sessionId.test(r.reader) && r.reader !== r.source && !r.goal &&
+      [r.sourceTurn,r.readerTurn,r.provider].every(value=>typeof value === 'string' && value.length) &&
+      typeof r.cwd === 'string' && path.isAbsolute(r.cwd) && Number.isSafeInteger(r.sourceBytes) &&
+      r.sourceBytes > 0 && Number.isFinite(r.sourceMtime) && /^[0-9a-f]{64}$/.test(r.sourceDigest) &&
+      Array.isArray(r.runningCommands) && r.runningCommands.length > 0 &&
+      r.runningCommands.every(id=>typeof id === 'string' && /^\d+$/.test(id))
+  }
+  async function save(ticket) {
+    const {source,sourceTurn,reader,readerTurn,provider,cwd,sourceBytes,sourceMtime,sourceDigest,runningCommands} = ticket
+    const version = revision()
+    if (!version || !ticket.archive || !validFields(ticket)) throw new Error('archive-ticket')
+    const digest = await proof(source,reader)
+    const record = {source,sourceTurn,reader,readerTurn,provider,cwd,sourceBytes,sourceMtime,sourceDigest,runningCommands,version,digest}
+    await writeFile(file(source),JSON.stringify(record),{flag:'wx',mode:0o600})
+    return record
+  }
+  async function valid(record) {
+    return record.version && record.version === revision() && validFields(record) &&
+      record.digest === await proof(record.source,record.reader)
+  }
+  async function pending() {
+    const jobs=[]
+    for (const name of await readdir(root).catch(error=>{
+      if (error.code === 'ENOENT') return []
+      throw error
+    })) {
+      if (!name.endsWith('.archive-wait.json')) continue
+      const source=name.slice(0,-'.archive-wait.json'.length)
+      if (!sessionId.test(source)) continue
+      try {
+        const entry = await read(file(source))
+        if (entry.source === source && await valid(entry)) { jobs.push(entry); continue }
+      } catch (error) { if (error.code !== 'ENOENT') logError(error) }
+      await unlink(file(source)).catch(error=>{ if (error.code !== 'ENOENT') logError(error) })
+    }
+    return jobs
+  }
+  // 并发 unlink 在 Mac 上可能多次返回成功。只有能读到自己移走的
+  // 那份等待项的实例才可提交，归档结果不明时也不再重放。
+  async function claim(record) {
+    try {
+      const name = file(record.source)
+      const owned = name + '.' + randomUUID()
+      await rename(name,owned)
+      try {
+        return JSON.stringify(await read(owned)) === JSON.stringify(record) && !!await valid(record)
+      } finally { await unlink(owned) }
+    } catch (error) {
+      if (error.code !== 'ENOENT') logError(error)
+      return false
+    }
+  }
+  return {save,pending,claim,current:record=>record.version === revision()}
+}
+
+export function createGuard({ home, usage, platform, launch, finish = finishHandoff, connect, queue }) {
   const target = platform === 'darwin' ? 'codexhost' : platform === 'win32' ? 'cli' : undefined
   let timer, until, delay, current, settings, read, inFlight
   const pending = new Map()
   const running = new Map()
   const checked = new Set()
   const cleaning = new Map()
-  // Eligibility exists only in this active watcher. Never sweep old receipts,
-  // replay an archive on startup, or use an earlier launch after re-enabling.
+  // 恢复期间原对话一旦有新请求，尚未读出的等待项也必须撤销。
+  let resuming
   const handoffs = new Map()
 
-  async function received(receipt) {
+  async function received(receipt, pendingRecord) {
     const ticket = handoffs.get(receipt.source)
-    if (!ticket || ticket.reader !== receipt.reader || ticket.readerTurn !== receipt.readerTurn ||
+    if (!ticket || ticket.checking || ticket.reader !== receipt.reader || ticket.readerTurn !== receipt.readerTurn ||
         ticket.cwd !== receipt.cwd || ticket.sourceBytes !== receipt.sourceBytes) return
+    ticket.checking = true
     const active = () => handoffs.get(ticket.source) === ticket && Date.now() < ticket.expires &&
       (ticket.goal ? settings.continueGoal : ticket.archive && settings.archiveOriginal) &&
-      settings.enabled && settings.providers.has(ticket.provider)
+      settings.enabled && settings.providers.has(ticket.provider) && (!pendingRecord || queue.current(pendingRecord))
+    if (!ticket.goal && ticket.archive) {
+      // 20 分钟只限制取得收据的时间，收到后可以在本地等待命令退出。
+      ticket.waitForCommands = async () => {
+        if (ticket.expires !== Infinity) {
+          ticket.expires = Infinity
+          if (queue && !pendingRecord) pendingRecord = await queue.save(ticket).catch(error=>{
+            logError(error)
+            throw error
+          })
+          console.info('[pirten-handoff]',ticket.source.slice(0,8),'archive-waiting-commands')
+        }
+        return new Promise(resolve => setTimeout(resolve,5000).unref?.())
+      }
+      ticket.claimArchive = async () => {
+        if (!pendingRecord) return true
+        const record = pendingRecord
+        pendingRecord = undefined
+        return queue.claim(record)
+      }
+    }
     try {
       const status = active() ? await finish(home, ticket, active, undefined, connect) : 'handoff-stopped'
       console.info('[pirten-handoff]', ticket.source.slice(0, 8), status)
     } finally {
+      if (pendingRecord) await queue.claim(pendingRecord)
       if (handoffs.get(ticket.source) === ticket) handoffs.delete(ticket.source)
+    }
+  }
+
+  async function restore(interrupted) {
+    for (const record of await queue.pending()) {
+      if (interrupted !== resuming) return
+      if (interrupted.has(record.source) || !settings.archiveOriginal || !settings.providers.has(record.provider)) {
+        await queue.claim(record)
+        continue
+      }
+      if (handoffs.has(record.source) || running.has(record.source) || pending.has(record.source)) continue
+      handoffs.set(record.source,{...record,verifiedReader:true,archive:true,expires:Date.now()+1200000})
+      console.info('[pirten-handoff]',record.source.slice(0,8),'archive-resumed')
+      void received(record,record).catch(logError)
     }
   }
 
@@ -86,7 +201,10 @@ export function createGuard({ home, usage, platform, launch, finish = finishHand
     // The gateway can finish slightly before Codex flushes its usage record.
     const task = setTimeout(async () => {
       try {
-        const result = await cleanupReadBrief(home, reader, target, received)
+        // 不让长时间运行的构建或模拟器占住接手对话的文件流。
+        const result = await cleanupReadBrief(home, reader, target, receipt => {
+          void received(receipt).catch(logError)
+        })
         if (result !== 'waiting') {
           if (checked.size >= 256) checked.delete(checked.values().next().value)
           checked.add(reader)
@@ -137,6 +255,7 @@ export function createGuard({ home, usage, platform, launch, finish = finishHand
   }
 
   function stop() {
+    resuming = undefined
     current = undefined
     read = undefined
     clearInterval(timer)
@@ -154,6 +273,7 @@ export function createGuard({ home, usage, platform, launch, finish = finishHand
     // A new turn takes priority over a delayed transfer, even if the new turn
     // goes to a different model and hasn't appeared in the usage log yet.
     if (ctx.session && !ctx.kind) {
+      resuming?.add(ctx.session)
       clearTimeout(pending.get(ctx.session))
       pending.delete(ctx.session)
       handoffs.delete(ctx.session)
@@ -197,7 +317,13 @@ export function createGuard({ home, usage, platform, launch, finish = finishHand
           for (const [id, status] of results) console.info('[pirten-handoff]', id, status)
         }).catch(logError)
       } else {
-        console.info('[pirten-handoff]', 'codexhost-ready', 'external-client', 'compact-guard', 'async-questions', 'late-command-check',
+        if (queue) {
+          const interrupted = resuming = new Set(ctx.kind ? [] : [ctx.session])
+          void restore(interrupted).catch(logError).finally(()=>{
+            if (resuming === interrupted) resuming = undefined
+          })
+        }
+        console.info('[pirten-handoff]', 'codexhost-ready', 'external-client', 'compact-guard', 'async-questions', 'deferred-archive',
           settings.continueGoal ? 'goal-on' : 'goal-off',
           settings.archiveOriginal ? 'archive-on' : 'archive-off')
       }
@@ -211,8 +337,11 @@ export function createGuard({ home, usage, platform, launch, finish = finishHand
 
   function poll() {
     if (!read || inFlight) return inFlight
-    if (Date.now() > until && !pending.size && !running.size) return stop()
     for (const [id, ticket] of handoffs) if (Date.now() >= ticket.expires) handoffs.delete(id)
+    if (Date.now() > until && !pending.size && !running.size) {
+      if (!handoffs.size) stop()
+      return
+    }
     inFlight = read().catch(error => {
       if (error.code !== 'ENOENT') logError(error)
     }).finally(() => { inFlight = undefined })
@@ -222,7 +351,8 @@ export function createGuard({ home, usage, platform, launch, finish = finishHand
   return { onRequest, poll }
 }
 
-const guard = createGuard({ home: defaultHome, usage: defaultUsage, platform: process.platform })
+const guard = createGuard({ home: defaultHome, usage: defaultUsage, platform: process.platform,
+  queue: process.platform === 'darwin' ? archiveQueue(defaultHome) : undefined })
 
 export function onRequest(body, ctx) {
   guard.onRequest(body, ctx)

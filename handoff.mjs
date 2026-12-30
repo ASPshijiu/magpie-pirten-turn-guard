@@ -270,31 +270,39 @@ function commandSessions(text) {
   return ids ? new Set(ids.split(' ')) : new Set(['unknown'])
 }
 
-// An outstanding command can finish after the new thread reads its brief.
-// Only accept complete success records from that failed turn. Verify every
-// original byte first, so an edit followed by an append cannot pass this check.
-export async function onlyLateCommandResults(file, {sourceBytes, sourceDigest, sourceTurn, runningCommands}, size) {
+// 命令失败也可以确认进程已退出。状态与退出码矛盾时保留原对话。
+function commandExited(item) {
+  return Number.isInteger(item.exit_code) &&
+    (item.status === 'completed' ? item.exit_code === 0 : item.status === 'failed' && item.exit_code !== 0)
+}
+
+// 仅在文件变化时检查新增记录。所有命令结束后再核对交接时的原始字节。
+export async function commandExitState(file, {sourceBytes, sourceMtime, sourceDigest, sourceTurn, runningCommands}, info) {
+  const {size} = info
   if (!runningCommands?.length || !runningCommands.every(id => /^\d+$/.test(id)) || !sourceDigest ||
-      !Number.isSafeInteger(sourceBytes) || sourceBytes < 1 || size <= sourceBytes) return false
+      !Number.isSafeInteger(sourceBytes) || sourceBytes < 1 || size < sourceBytes) return 'changed'
+  if (size === sourceBytes) return info.mtimeMs === sourceMtime ? 'waiting' : 'changed'
   const remaining = new Set(runningCommands)
+  const input = createReadStream(file, {start:sourceBytes, end:size-1})
+  const lines = createInterface({input, crlfDelay:Infinity})
+  let complete = false
+  input.on('data', chunk => { complete = chunk.at(-1) === 10 })
+  for await (const raw of lines) {
+    let event
+    try { event = JSON.parse(raw) } catch { return complete ? 'changed' : 'waiting' }
+    const {type,payload:p} = event
+    if (type !== 'event_msg' || p?.type !== 'item_completed' || p.turn_id !== sourceTurn ||
+        p.item?.type !== 'CommandExecution' || !commandExited(p.item) ||
+        !remaining.delete(String(p.item.process_id))) return 'changed'
+  }
+  if (!complete || remaining.size) return 'waiting'
   const hash = createHash('sha256')
   let last
   for await (const chunk of createReadStream(file, {end:sourceBytes-1})) {
     hash.update(chunk)
     last = chunk.at(-1)
   }
-  if (last !== 10 || hash.digest('hex') !== sourceDigest) return false
-  const input = createReadStream(file, {start:sourceBytes, end:size-1})
-  const lines = createInterface({input, crlfDelay:Infinity})
-  let complete = false
-  input.on('data', chunk => { complete = chunk.at(-1) === 10 })
-  for await (const raw of lines) {
-    const {type,payload:p} = JSON.parse(raw)
-    if (type !== 'event_msg' || p?.type !== 'item_completed' || p.turn_id !== sourceTurn ||
-        p.item?.type !== 'CommandExecution' || p.item.status !== 'completed' || p.item.exit_code !== 0 ||
-        !remaining.delete(String(p.item.process_id))) return false
-  }
-  return complete && !remaining.size
+  return last === 10 && hash.digest('hex') === sourceDigest ? 'finished' : 'changed'
 }
 
 // Read public dialogue only. Tool output, reasoning and system prompts stay in the original log.
@@ -352,7 +360,7 @@ export async function readHandoff(home, file, request) {
       // the command event, without copying the command or its output.
       if (p.type === 'item_completed' && p.item?.type === 'CommandExecution' &&
           p.turn_id === started && Number.isInteger(p.item.exit_code)) {
-        if (end && (p.item.status !== 'completed' || p.item.exit_code !== 0)) {
+        if ((end || runningCommands.has(String(p.item.process_id))) && !commandExited(p.item)) {
           runningCommands.add('unconfirmed')
         } else if (/^\d+$/.test(p.item.process_id)) {
           runningCommands.delete(String(p.item.process_id))

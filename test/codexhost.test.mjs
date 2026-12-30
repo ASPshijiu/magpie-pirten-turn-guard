@@ -452,6 +452,8 @@ test('a handoff may start with running commands, but archival must leave them al
     ['running 17','','',false],['running 17 (in use)','','',false],['running 17 18','',commandDone(),false],
     ['running 17 18','',commandDone()+commandDone('t1',{process_id:18}),true],
     ['running 17 | exited; poll to collect 15','',commandDone(),true],['running 17',commandDone(),'',true],
+    ['running 17',commandDone('t1',{status:'failed',exit_code:1}),'',true],
+    ['running 17',commandDone('t1',{status:'completed',exit_code:1}),'',false],
     ['running 17',commandSessions('none'),'',true],['exited; poll to collect 17','','',true],
     ['running ???','','',false],['none','',commandDone(),false],['running 17','',commandDone('t1',{process_id:99}),false]
   ]){
@@ -498,6 +500,43 @@ test('late successful commands from the failed turn allow archive only with an i
     const result=await archiveOriginal(home,attempt,()=>true,run,channel)
     assert.equal(result,allowed?'codexhost-archived':'archive-skipped',mode)
     assert.deepEqual(calls,allowed?[id]:[],mode)
+  }
+})
+
+test('deferred archive waits for every known command, including a nonzero exit, and rechecks the source',async t=>{
+  const {archiveOriginal} = await import('../codexhost.mjs')
+  for (const mode of ['ok','failed','new-message','changed','queue','question','goal','cancel','manual','unknown','partial','timeout']) {
+    const {home,ticket,cwd,file,readerTurn} = await accepted(t,true,commandSessions('running 17 18'))
+    let checks=0,active=true
+    const calls=[]
+    const run=async args=>{
+      const original=args[2]===id,status=original?'failed':'running'
+      return {threadId:args[2],harnessId:'codex',cwd,status,turn:{turnId:original?'t1':readerTurn,status},
+        pendingQuestions:original && checks && mode==='question'?[{}]:[]}
+    }
+    const channel=async()=>({getGoal:async()=>checks&&mode==='goal'?{status:'active',objective}:null,
+      queueEmpty:async()=>!(checks&&mode==='queue'),archive:async thread=>{
+        calls.push(thread)
+        if(mode==='timeout')throw new Error('unknown response')
+      },confirmed:async()=>true})
+    const last=commandDone('t1',{process_id:18,...(mode==='failed'?{status:'failed',exit_code:1}:{})})
+    ticket.waitForCommands=async()=>{
+      assert.equal(calls.length,0)
+      if(++checks===1) return appendFile(file,commandDone())
+      if(checks>3)throw new Error('unexpected retry')
+      if(mode==='cancel')active=false
+      if(mode==='manual')return rm(file)
+      if(mode==='new-message')await appendFile(file,msg('继续'))
+      if(mode==='changed')await writeFile(file,(await readFile(file,'utf8')).replace('保留','删除'))
+      if(mode==='unknown')return appendFile(file,commandDone('t1',{process_id:99}))
+      if(mode==='partial')return appendFile(file,checks===2?last.slice(0,-5):last.slice(-5))
+      await appendFile(file,last)
+    }
+    const result=await archiveOriginal(home,ticket,()=>active,run,channel)
+    const allowed=['ok','failed','partial','timeout'].includes(mode)
+    assert.equal(result,mode==='timeout'?'archive-unconfirmed':allowed?'codexhost-archived':'archive-skipped',mode)
+    assert.deepEqual(calls,allowed?[id]:[],mode)
+    assert.equal(checks,mode==='partial'?3:2,mode)
   }
 })
 
@@ -575,6 +614,175 @@ for (const mode of ['enabled','off','late-enabled','disabled','resumed','differe
     const expected=mode==='enabled'||(withGoal&&mode!=='goal-disable')
     assert.deepEqual(archiveCalls,expected?[[id,child,true,withGoal?objective:undefined,
       mode==='enabled'||mode==='goal-archive']]:[])
+    guard.onRequest({},{protocol:'responses',options:{enabled:false}})
+  })
+}
+
+for (const mode of ['idle','resumed','disabled','stop','manual','changed','unconfirmed']) {
+  test('live watcher handles late command exits without another model request: '+mode,{timeout:8000},async t=>{
+    const {archiveOriginal}=await import('../codexhost.mjs')
+    const {home,dir,meta,cwd,saved,file,log}=await fixture(t)
+    const {archiveQueue}=await import('../pirten.hooks.mjs')
+    const config=path.join(home,'plugins.json')
+    await writeFile(config,'{}')
+    const queue=archiveQueue(home,config)
+    const queued=Promise.withResolvers()
+    await writeFile(file,log+commandSessions('running 17 18')+stop(limit))
+    const usage=path.join(home,'usage.jsonl')
+    await writeFile(usage,'')
+    const launched=Promise.withResolvers(), finished=Promise.withResolvers()
+    let polls=0,hostReads=0
+    const mutations=[]
+    const run=async args=>{
+      hostReads++
+      const status=args[2]===id?'failed':'running'
+      return {threadId:args[2],cwd,harnessId:'codex',status,pendingQuestions:[],
+        turn:{turnId:args[2]===id?'t1':'assigned',status}}
+    }
+    const channel=async()=>({getGoal:async()=>null,queueEmpty:async()=>true,
+      archive:async thread=>mutations.push(thread),confirmed:async()=>mode!=='unconfirmed'})
+    t.mock.timers.enable({apis:['Date','setTimeout','setInterval'],now:+date})
+    const guard=createGuard({home,usage,platform:'darwin',connect:channel,
+      queue:{...queue,save:async ticket=>{
+        const record=await queue.save(ticket)
+        queued.resolve(record)
+        return record
+      }},
+      launch:async(_turn,_brief,_file,opts)=>{
+        opts.claimTab();opts.onHandoff(child,'assigned');launched.resolve()
+        return 'codexhost-started'
+      },finish:async (_home,ticket,active)=>{
+        const pause=ticket.waitForCommands
+        if (pause) ticket.waitForCommands=()=>{polls++;return pause()}
+        const result=await archiveOriginal(home,ticket,active,run,channel)
+        finished.resolve(result)
+        return result
+      }})
+    const request=(session,options={})=>guard.onRequest({},{session,protocol:'responses',agent:'codex',
+      options:{providers:['pirten'],archiveOriginal:true,...options}})
+    const tick=async ms=>{t.mock.timers.tick(ms);await guard.poll()}
+    const until=async n=>{
+      for(let i=0;i<500 && polls<n;i++)await new Promise(resolve=>setImmediate(resolve))
+      assert.equal(polls,n,mode)
+    }
+    request(id)
+    await appendFile(usage,JSON.stringify(row)+'\n')
+    await tick(1000);await tick(3000);await launched.promise
+    request(child)
+    await writeFile(path.join(dir,'rollout-demo-'+child+'.jsonl'),event('session_meta',{...meta,id:child})+
+      event('turn_context',{turn_id:'assigned'})+msg(promptFor(id,saved))+
+      event('response_item',{type:'custom_tool_call_output',output:await readFile(saved,'utf8')})+
+      event('token_usage_record',{turn_id:'assigned',thread_id:child}))
+    const ok=JSON.stringify({...row,session:child,native_session:child,status:200,upstream_status:200})+'\n'
+    await appendFile(usage,ok+ok)
+    await tick(1000);await tick(1500);await until(1)
+    const job=await queued.promise
+    assert.deepEqual(await queue.pending(),[job])
+    await tick(5000);await until(2)
+    await appendFile(file,commandDone())
+    await tick(5000);await until(3)
+    assert.deepEqual(mutations,[])
+    assert.equal(hostReads,1)
+    if(mode==='idle')await tick(55*60*1000)
+    if(mode==='resumed')request(id)
+    if(mode==='disabled')request(child,{archiveOriginal:false})
+    if(mode==='stop')request(child,{enabled:false})
+    if(mode==='changed')await appendFile(file,msg('先不要继续'))
+    if(mode==='manual')await rm(file)
+    else await appendFile(file,commandDone('t1',{process_id:'18',status:'failed',exit_code:1}))
+    if(mode==='idle')await until(4)
+    await tick(5000)
+    const result=await finished.promise
+    assert.equal(result,mode==='idle'?'codexhost-archived':mode==='unconfirmed'?'archive-unconfirmed':'archive-skipped')
+    await tick(10000)
+    assert.deepEqual(mutations,['idle','unconfirmed'].includes(mode)?[id]:[])
+    for(let n=0;n<20 && (await queue.pending()).length;n++)await new Promise(resolve=>setImmediate(resolve))
+    assert.deepEqual(await queue.pending(),[])
+    request(child,{enabled:false})
+  })
+}
+
+test('a waiting archive can be recovered only from its own receipt and unchanged plugin configuration',async t=>{
+  const {archiveQueue}=await import('../pirten.hooks.mjs')
+  const {home,ticket,receiver,prefix,read,usage,saved}=await accepted(t,true,commandSessions('running 17'))
+  await writeFile(receiver,prefix+read+usage)
+  await cleanupReadBrief(home,child,'codexhost')
+  const config=path.join(home,'plugins.json')
+  await writeFile(config,'{}')
+  const queue=archiveQueue(home,config)
+  assert.deepEqual(await queue.pending(),[])
+  const original={...ticket,archive:true,expires:Infinity,private:'never persist arbitrary values'}
+  const job=await queue.save(original)
+  const [recovered]=await archiveQueue(home,config).pending()
+  assert.equal(recovered.source,id)
+  assert.equal(recovered.reader,child)
+  assert.deepEqual(recovered.runningCommands,['17'])
+  assert.equal(recovered.private,undefined)
+  const claims=await Promise.all(Array.from({length:12},()=>archiveQueue(home,config).claim(job)))
+  assert.equal(claims.filter(Boolean).length,1)
+  assert.equal(await queue.claim(recovered),false)
+  assert.deepEqual(await queue.pending(),[])
+  await queue.save(original)
+  await writeFile(config,'{"changed":true}')
+  assert.deepEqual(await archiveQueue(home,config).pending(),[])
+  const next=archiveQueue(home,config)
+  await next.save(original)
+  await writeFile(path.join(path.dirname(saved),'launch.lock'),'{}')
+  assert.deepEqual(await next.pending(),[])
+})
+
+for (const mode of ['reloaded','source-active','revoked','duplicate','malformed']) {
+  test('recover only an authorized, unattended deferred archive: '+mode,{timeout:6000},async t=>{
+    const {archiveQueue}=await import('../pirten.hooks.mjs')
+    const {archiveOriginal}=await import('../codexhost.mjs')
+    const {home,cwd,ticket,file,receiver,prefix,read,usage}=await accepted(t,true,commandSessions('running 17'))
+    await writeFile(receiver,prefix+read+usage)
+    const config=path.join(home,'plugins.json'),log=path.join(home,'usage.jsonl')
+    await writeFile(config,'{}')
+    await writeFile(log,'')
+    const queue=archiveQueue(home,config)
+    const receipts=[]
+    await cleanupReadBrief(home,child,'codexhost',receipt=>receipts.push(receipt))
+    assert.equal(receipts[0].readerTurn,ticket.readerTurn)
+    const job=await queue.save({...ticket,archive:true})
+    if(mode==='malformed'){
+      await writeFile(path.join(home,'pirten-handoff',id+'.archive-wait.json'),JSON.stringify({...job,runningCommands:'17'}))
+      assert.deepEqual(await queue.pending(),[])
+      return
+    }
+    const calls=[],reads=[]
+    const run=async args=>{
+      reads.push(args[2])
+      return {threadId:id,harnessId:'codex',cwd,status:'failed',turn:{turnId:'t1',status:'failed'},pendingQuestions:[]}
+    }
+    const channel=async()=>({getGoal:async()=>null,queueEmpty:async()=>true,
+      archive:async source=>calls.push(source),confirmed:async()=>true})
+    const done=Promise.withResolvers(),waiting=Promise.withResolvers()
+    const guard=createGuard({home,usage:log,platform:'darwin',queue:{...queue,
+      claim:async record=>{const ok=await queue.claim(record);if(mode==='source-active')done.resolve('cancelled');return ok}},
+      finish:async (_home,ticket,active)=>{
+        const wait=ticket.waitForCommands
+        ticket.waitForCommands=()=>{waiting.resolve();return wait()}
+        const result=await archiveOriginal(home,ticket,active,run,channel)
+        waiting.resolve();done.resolve(result)
+        return result
+      }})
+    t.mock.timers.enable({apis:['Date','setTimeout','setInterval'],now:+date})
+    guard.onRequest({},{session:mode==='source-active'?id:child,protocol:'responses',
+      options:{providers:['pirten'],archiveOriginal:true}})
+    if(mode!=='source-active'){
+      await waiting.promise
+      assert.deepEqual(reads,[],'a previously verified reader may have advanced or been archived')
+      assert.deepEqual(calls,[])
+      if(mode==='revoked')await writeFile(config,'{"changed":true}')
+      if(mode==='duplicate')assert.equal(await queue.claim(job),true)
+      await appendFile(file,commandDone())
+      t.mock.timers.tick(5000)
+    }
+    const result=await done.promise
+    assert.equal(result,mode==='reloaded'?'codexhost-archived':mode==='source-active'?'cancelled':'archive-skipped')
+    assert.deepEqual(calls,mode==='reloaded'?[id]:[])
+    assert.deepEqual(await queue.pending(),[])
     guard.onRequest({},{protocol:'responses',options:{enabled:false}})
   })
 }

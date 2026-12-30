@@ -5,7 +5,7 @@ import { request } from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import { promisify } from 'node:util'
-import { branchPrompt, confirmedGoalTurn, findRollout, isModelRoute, onlyLateCommandResults, promptFor, sessionId } from './handoff.mjs'
+import { branchPrompt, commandExitState, confirmedGoalTurn, findRollout, isModelRoute, promptFor, sessionId } from './handoff.mjs'
 
 const execute = promisify(execFile)
 const binary = '/Applications/codexhost.app/Contents/MacOS/codexhost'
@@ -238,20 +238,40 @@ export async function sourceGoal(home, id, evidence, enabled, connect = archiveC
   }
 }
 
-async function sourceUnchanged(home, ticket, active, run, client, archiving = false) {
-  const {source,cwd,sourceTurn,sourceBytes,sourceMtime} = ticket
+async function sourceSnapshot(home, ticket, active, archiving = false) {
+  const {source,sourceBytes,sourceMtime} = ticket
   const file = await findRollout(home, source)
-  const info = await lstat(file)
+  let info = await lstat(file)
   if (!info.isFile()) return false
   if (archiving && ticket.runningCommands?.length) {
-    if (ticket.goal || !await onlyLateCommandResults(file, ticket, info.size) ||
-        await client.getGoal(source) !== null || !active()) return false
+    if (ticket.goal) return false
+    let state = await commandExitState(file,ticket,info)
+    while (state === 'waiting' && active() && ticket.waitForCommands) {
+      await ticket.waitForCommands()
+      if (!active()) return false
+      const next = await lstat(file)
+      if (!next.isFile() || next.ino !== info.ino || next.dev !== info.dev || next.size < info.size) return false
+      if (next.size === info.size && next.mtimeMs === info.mtimeMs) continue
+      info = next
+      state = await commandExitState(file,ticket,info)
+    }
+    if (state !== 'finished' || !active()) return false
   } else if (info.size !== sourceBytes || info.mtimeMs !== sourceMtime) return false
+  return {file,info}
+}
+
+async function sourceUnchanged(snapshot, ticket, active, run, client) {
+  if (!snapshot || !active()) return false
+  const {source,cwd,sourceTurn} = ticket
+  const {file,info} = snapshot
+  if (!ticket.goal && ticket.runningCommands?.length && await client.getGoal(source) !== null) return false
   const original = await run(['thread', 'read', source])
   if (!sameTurn(original, source, cwd, sourceTurn, 'failed') || !await client.queueEmpty(source)) return false
   if (ticket.goal) {
     const current = await client.getGoal(source)
     if (current?.status !== ticket.goal.status || current.objective !== ticket.goal.objective) return false
+  } else if (ticket.claimArchive && (!active() || !await ticket.claimArchive())) {
+    return false
   }
   const latest = await lstat(file)
   return latest.isFile() && latest.ino === info.ino && latest.dev === info.dev &&
@@ -283,7 +303,8 @@ export async function finishHandoff(home, ticket, active, run = runHost, connect
         !ticket.sourceTurn || !ticket.readerTurn || !path.isAbsolute(ticket.cwd) ||
         !await goalReady(ticket,active,run)) return stopped
     const client = await connect(home)
-    if (!await sourceUnchanged(home,ticket,active,run,client) || !await client.queueEmpty(reader) ||
+    const snapshot = await sourceSnapshot(home,ticket,active)
+    if (!await sourceUnchanged(snapshot,ticket,active,run,client) || !await client.queueEmpty(reader) ||
         await client.getGoal(reader) !== null) return stopped
     const next = await run(['thread','read',reader])
     if (!sameTurn(next,reader,ticket.cwd,ticket.readerTurn,'completed') || !active()) return stopped
@@ -305,13 +326,20 @@ export async function archiveOriginal(home, ticket, active, run = runHost, conne
   try {
     if (!active() || !sessionId.test(source) || !sessionId.test(reader) || source === reader ||
         !sourceTurn || !readerTurn || !path.isAbsolute(cwd)) return 'archive-skipped'
+    // 只有已经核对过接手轮次并保存了收据的普通对话可以恢复等待。
+    // 等待期间，接手对话本身可能又已完成下一次接续。
+    if (!ticket.verifiedReader || ticket.goal || !ticket.claimArchive || !ticket.runningCommands?.length) {
+      const expected = ticket.goal ? await confirmedGoalTurn(home, ticket, active) : readerTurn
+      if (!expected || !active()) return 'archive-skipped'
+      const next = await run(['thread', 'read', reader])
+      if (!['running', 'completed'].includes(next.status) ||
+          !sameTurn(next, reader, cwd, expected, next.status)) return 'archive-skipped'
+    }
+    // 后台命令可能持续很久，结束后再连接当前的 CodexHost。
+    const snapshot = await sourceSnapshot(home,ticket,active,true)
+    if (!snapshot || !active()) return 'archive-skipped'
     const client = await connect(home)
-    const expected = ticket.goal ? await confirmedGoalTurn(home, ticket, active) : readerTurn
-    if (!expected || !active()) return 'archive-skipped'
-    const next = await run(['thread', 'read', reader])
-    if (!['running', 'completed'].includes(next.status) ||
-        !sameTurn(next, reader, cwd, expected, next.status)) return 'archive-skipped'
-    if (!await sourceUnchanged(home,ticket,active,run,client,true)) return 'archive-skipped'
+    if (!await sourceUnchanged(snapshot,ticket,active,run,client)) return 'archive-skipped'
     if (ticket.goal) {
       const current = await client.getGoal(reader)
       if (current?.objective !== ticket.goal.objective || !['active','complete'].includes(current.status) ||
