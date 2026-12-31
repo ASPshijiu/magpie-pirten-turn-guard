@@ -1,13 +1,20 @@
 import { randomUUID } from 'node:crypto'
 import { constants, readFileSync, statSync } from 'node:fs'
 import { open, readdir, rename, unlink, writeFile } from 'node:fs/promises'
+import { spawn } from 'node:child_process'
+import { createInterface } from 'node:readline'
+import { fileURLToPath } from 'node:url'
 import os from 'node:os'
 import path from 'node:path'
 import { candidate, cleanupReadBrief, isLocalCodexUsage, selectedProviders, sessionId } from './handoff.mjs'
-import { recoverWaiting, transfer } from './launch.mjs'
+import { findCodex, recoverFocus, recoverWaiting, transfer } from './launch.mjs'
 import { finishHandoff } from './codexhost.mjs'
 import { finishBelayDeletion } from './belay.mjs'
 import { createBelaySync } from './belay-sync.mjs'
+
+import { isStopped, recordStop, rejectedContinuation } from './stop.mjs'
+
+const idleHelper = fileURLToPath(new URL('./idle_review.py', import.meta.url))
 
 const defaultHome = process.env.CODEX_HOME || path.join(os.homedir(), '.codex')
 const defaultUsage = path.join(os.homedir(), '.config', 'magpie', 'usage.jsonl')
@@ -19,13 +26,21 @@ function logError(error) {
 
 // Start at EOF on the first live request. The usage file is appended at response time.
 // No request or response is modified. The watcher stops when traffic goes idle.
-export function followUsage(file, consume, onSuccess, target, belay = false) {
+export function followUsage(file, consume, onSuccess, target, belay = false, onFailure) {
+  if (typeof target === 'function') {
+    onFailure = target
+    target = undefined
+  }
   const initial = statSync(file, { throwIfNoEntry: false })
   let offset = initial?.size || 0
   let inode = initial?.ino
   let fragment = Buffer.alloc(0)
   return async function readNew(now, provider) {
-    const handle = await open(file, 'r')
+    let handle
+    try { handle = await open(file, 'r') } catch (error) {
+      if (error.code === 'ENOENT') return
+      throw error
+    }
     try {
       const { size, ino } = await handle.stat()
       if (ino !== inode || size < offset) {
@@ -46,6 +61,7 @@ export function followUsage(file, consume, onSuccess, target, belay = false) {
         try { row = JSON.parse(line) } catch { continue }
         const selected = provider instanceof Set ? (provider.has(row?.provider) && row.provider) : provider
         const client = belay && row?.agent === 'belay' ? 'belay' : target
+        if (row?.status >= 400) await onFailure?.(row)
         const request = candidate(row, now, selected, client)
         if (request) consume(request)
         // A routed handoff can finish reading its brief on a different provider.
@@ -56,6 +72,88 @@ export function followUsage(file, consume, onSuccess, target, belay = false) {
     } finally {
       await handle.close()
     }
+  }
+}
+
+// Separate lifetime: the limit watcher goes idle after 20 minutes, before
+// the first 30-minute review would ever be due.
+export function reviewScheduler(start, every = setInterval, cancel = clearInterval) {
+  let timer, since, child, ready
+  function tick() {
+    try {
+      if (!child) {
+        const worker = start()
+        if (!worker) return
+        child = worker
+        ready = true
+        const forget = () => { if (worker === child) child = undefined }
+        worker.on('error', error => { forget(); logError(error) })
+        worker.on('close', forget)
+        worker.stdin.on('error', forget)
+        createInterface({input: worker.stdout}).on('line', line => {
+          // The saved switch no longer matches: stop until a request brings new options.
+          if (line === 'stopped' && worker === child) {
+            cancel(timer)
+            child = timer = since = undefined
+          } else if (line === 'ready' && worker === child) ready = true
+          else if (/^(?:[0-9a-f]{8}|worker) [a-zA-Z-]+$/.test(line)) console.info('[pirten-review]', line)
+        })
+      }
+      if (ready && child.stdin.writable) {
+        ready = false
+        child.stdin.write(String(since) + '\n')
+      }
+    } catch (error) { logError(error) }
+  }
+  return options => {
+    // An empty selection still tracks children, but can never dispatch a review.
+    const next = options?.idleReview === true &&
+      Number.isSafeInteger(options.reviewSince) && options.reviewSince > 0 ? options.reviewSince : undefined
+    if (next === since) return
+    if (timer) cancel(timer)
+    child?.stdin.end()
+    child = timer = undefined
+    since = next
+    if (!since) return
+    timer = every(tick, 30000)
+    timer?.unref?.()
+    tick()
+  }
+}
+
+const review = reviewScheduler(() => {
+  // Desktop can still record children if its PATH does not include the CLI.
+  const codex = findCodex() || []
+  const python = path.join(process.env.SystemRoot || 'C:\\Windows', 'py.exe')
+  return spawn(python, ['-3', '-I', '-B', idleHelper, ...codex],
+    {windowsHide: true, shell: false, stdio: ['pipe', 'pipe', 'ignore']})
+})
+
+// The usage watcher can see an error up to a poll interval after it ended.
+// Count that interval toward the configured delay, not on top of it.
+export function handoffDelay(ended, seconds, now = Date.now()) {
+  const delay = Math.max(1, Math.min(30, Number(seconds) || 1)) * 1000
+  return Math.max(0, delay - Math.max(0, now - ended))
+}
+
+// A rejection written while the host was restarting is judged once on start.
+export async function rescan(file, judgeRow, since, limit = 256 * 1024) {
+  let handle
+  try { handle = await open(file, 'r') } catch (error) {
+    if (error.code === 'ENOENT') return
+    throw error
+  }
+  try {
+    const { size } = await handle.stat()
+    const chunk = Buffer.alloc(Math.min(size, limit))
+    await handle.read(chunk, 0, chunk.length, size - chunk.length)
+    for (const line of chunk.toString('utf8').split('\n')) {
+      let row
+      try { row = JSON.parse(line) } catch { continue }
+      if (row?.status >= 400 && Date.parse(row.t) + Number(row.ms) > since) await judgeRow(row)
+    }
+  } finally {
+    await handle.close()
   }
 }
 
@@ -187,7 +285,7 @@ export function createGuard({ home, usage, platform, launch, finish = finishHand
   verifyDelete = belayDeleteEnabled, startSync = createBelaySync,
   verifyIdle = minutes => liveBelayOptions()?.belayIdleMinutes===minutes }) {
   const target = platform === 'darwin' ? 'codexhost' : platform === 'win32' ? 'cli' : undefined
-  let timer, until, delay, current, settings, read, inFlight
+  let timer, until, current, settings, read, inFlight, recovering
   let seenBelay=false
   let sync,nextSync=0
   const pending = new Map()
@@ -301,7 +399,7 @@ export function createGuard({ home, usage, platform, launch, finish = finishHand
     job.timer = setTimeout(async () => {
       // Wait for the previous turn to release its launch.lock. A second 400
       // from a real follow-up must not be lost as a duplicate.
-      if (prior) await prior.done.catch(() => {}) // logged by the original job
+      if (prior?.done) await prior.done.catch(() => {}) // logged by the original job
       if (pending.get(request.id) !== job) return
       pending.delete(request.id)
       if (!settings.enabled || !settings.providers.has(request.provider)) return
@@ -310,7 +408,11 @@ export function createGuard({ home, usage, platform, launch, finish = finishHand
       job.deleteBelayOriginal = deleteRequested && settings.deleteBelayOriginal
       running.set(request.id, job)
       try {
-        job.done = transfer(home, { ...request, belayConnect, tabMode: settings.tabMode, askBranch: settings.askBranch,
+        if (settings.stopOnRejection && await isStopped(home, settings.resumeAfterStop)) {
+          console.info('[pirten-handoff]', request.id.slice(0, 8), 'stopped-after-rejection')
+          return
+        }
+        job.done = transfer(home, { ...request, belayConnect, queue:settings.queue, askBranch: settings.askBranch,
           continueGoal: job.goal, deleteBelayOriginal: job.deleteBelayOriginal,
           onHandoff: ticket => {
             const archive = job.archive && settings.archiveOriginal
@@ -330,11 +432,27 @@ export function createGuard({ home, usage, platform, launch, finish = finishHand
       } finally {
         if (running.get(request.id) === job) running.delete(request.id)
       }
-    }, delay)
+    }, handoffDelay(request.ended, settings.delaySeconds))
     pending.set(request.id, job)
   }
 
+  async function judge(row) {
+    if (!settings.stopOnRejection) return
+    try {
+      if (await isStopped(home, settings.resumeAfterStop)) return
+      const rejection = await rejectedContinuation(home, row, settings.providers)
+      if (!rejection) return
+      await recordStop(home, rejection)
+      // Waiting continuations stop too; a running helper sees it before its next key.
+      for (const job of pending.values()) clearTimeout(job.timer)
+      pending.clear()
+      for (const job of running.values()) job.cancelled = true
+      console.warn('[pirten-handoff]', rejection.session.slice(0, 8), 'stopped-after-rejection', rejection.category)
+    } catch (error) { logError(error) }
+  }
+
   function stop() {
+    recovering=undefined
     sync=undefined
     nextSync=0
     resuming = undefined
@@ -354,6 +472,7 @@ export function createGuard({ home, usage, platform, launch, finish = finishHand
     const belay = target === 'codexhost' && ctx.options?.belay === true
     if (!target || ctx.protocol !== 'responses') return
     if (ctx.agent && ctx.agent !== 'codex' && !(ctx.agent === 'belay' && target === 'codexhost' && (belay || timer))) return
+    if (target === 'cli') review(ctx.options)
     if (!belay) seenBelay=false
     if (belay && !seenBelay && ctx.agent === 'belay' && sessionId.test(ctx.session) && ctx.options?.enabled !== false) {
       seenBelay=true
@@ -363,6 +482,7 @@ export function createGuard({ home, usage, platform, launch, finish = finishHand
     // 本轮启动过子任务时才继续核实原失败轮次。用户新消息仍会使记录或客户端检查失败。
     if (ctx.session && !ctx.kind) {
       resuming?.add(ctx.session)
+      recovering?.add(ctx.session)
       const checkParent = belay && ctx.agent==='belay'
       const waiting = pending.get(ctx.session)
       if (checkParent && waiting?.belay) waiting.checkParent = true
@@ -379,7 +499,10 @@ export function createGuard({ home, usage, platform, launch, finish = finishHand
     settings = {
       providers,
       enabled: ctx.options?.enabled !== false,
-      tabMode: ctx.options?.tabMode === 'new' ? 'new' : 'same',
+      delaySeconds: ctx.options?.delaySeconds,
+      queue: ctx.options?.queueHandoff !== false,
+      stopOnRejection: target === 'cli' && ctx.options?.stopOnRejection !== false,
+      resumeAfterStop: ctx.options?.resumeAfterStop,
       askBranch: ctx.options?.askBranch === true,
       deleteBelayOriginal: belay && ctx.options?.deleteBelayOriginal === true,
       idleMinutes: [5,15,30,60].includes(ctx.options?.belayIdleMinutes) ? ctx.options.belayIdleMinutes : 0,
@@ -403,10 +526,9 @@ export function createGuard({ home, usage, platform, launch, finish = finishHand
       stop()
       return
     }
-    delay = Math.max(2, Math.min(30, Number(ctx.options?.delaySeconds) || 3)) * 1000
     until = Date.now() + 1200000
     const archiveClosed=belay && ctx.options.archiveClosedBelay===true
-    const key = JSON.stringify([belay,archiveClosed,...providers])
+    const key = target === 'cli' ? target : JSON.stringify([belay,archiveClosed,...providers])
     if (timer && current === key) return
     stop()
     current = key
@@ -418,11 +540,22 @@ export function createGuard({ home, usage, platform, launch, finish = finishHand
         console.info('[pirten-handoff]','belay-codex-sync-on')
       }
       const deliver = fn => (...args) => { if (key === current) fn(...args) }
-      const tail = followUsage(usage, deliver(schedule), deliver(scheduleCleanup), target, belay)
-      read = () => tail(Date.now(), providers)
+      const tail = followUsage(usage, deliver(schedule), deliver(scheduleCleanup), target, belay, judge)
+      read = () => tail(Date.now(), settings.providers)
       if (target === 'cli') {
-        void recoverWaiting(home, providers).then(results => {
-          for (const [id, status] of results) console.info('[pirten-handoff]', id, status)
+        const active = new Set(ctx.kind ? [] : [ctx.session])
+        recovering = active
+        const since = Math.max(Date.now() - 600_000, Number(settings.resumeAfterStop) || 0)
+        void rescan(usage, judge, since).catch(logError).then(() => recoverFocus(home, providers)).then(requests => {
+          if (recovering !== active) return
+          for (const request of requests) {
+            if (!active.has(request.id) && !pending.has(request.id) && !running.has(request.id)) schedule(request)
+          }
+        }).catch(logError).finally(() => {
+          if (recovering === active) recovering = undefined
+        }).then(async () => {
+          if (settings.stopOnRejection && await isStopped(home, settings.resumeAfterStop)) return
+          for (const [id, status] of await recoverWaiting(home, providers)) console.info('[pirten-handoff]', id, status)
         }).catch(logError)
       } else {
         if (queue) {
@@ -453,10 +586,14 @@ export function createGuard({ home, usage, platform, launch, finish = finishHand
     if (!read || inFlight) return inFlight
     for (const [id, ticket] of handoffs) if (Date.now() >= ticket.expires) handoffs.delete(id)
     if (Date.now() > until && !pending.size && !running.size) {
-      if (!handoffs.size && !sync) stop()
-      return
+      if (target !== 'cli') {
+        if (!handoffs.size && !sync) stop()
+        return
+      }
     }
-    inFlight = read().catch(error => {
+    inFlight = read().then(() => {
+      if (target === 'cli' && Date.now() > until && !pending.size && !running.size) stop()
+    }).catch(error => {
       if (error.code !== 'ENOENT') logError(error)
     }).finally(() => { inFlight = undefined })
     return inFlight

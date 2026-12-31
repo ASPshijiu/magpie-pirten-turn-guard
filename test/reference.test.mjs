@@ -7,8 +7,9 @@ import { promptFor } from '../handoff.mjs'
 const reference = 'pirten_ref:' + 'v1:' + 'a-B_7'.repeat(10)
 const own = 'pirten_ref:' + 'v1:' + 'q'.repeat(50)
 const line = JSON.stringify({type: 'reasoning', encrypted_content: reference})
+// A thread from before model output stopped being rewritten by default.
 const context = {
-  agent: 'codex', protocol: 'responses', provider: {id: 'p2'},
+  agent: 'codex', protocol: 'responses', provider: {id: 'p2'}, session: '01a00000-0000-7000-8000-000000000001',
   options: {enabled: true, providers: ['p2', 'pirten'], protectTools: true}
 }
 
@@ -179,6 +180,104 @@ test('A JSON result in a command log keeps the rest of the row after redaction',
 const first = '{{' + 'LOCAL_SAMPLE_a2b3c4d5' + '}}'
 const second = '{{' + 'SAMPLE_67abcdef' + '}}'
 
+test('Magpie protection removes reversible values only on the opted-in provider copy', () => {
+  const unselected = {id:'other'}
+  const body = {input:[{role:'user',content:first}], instructions:'before ' + second}
+  const off = {...context.options, enabled:false, protectTools:false}
+  const options = {...off, protectMagpie:true}
+  for (const patch of [{options:off}, {options:{...off,protectMagpie:false}},
+    {provider:unselected}, {agent:'claude'}, {protocol:'chat'}, {options:{...options,providers:[]}}]) {
+    const copy = structuredClone(body)
+    assert.equal(onProvider(copy, {...context,options,...patch}),undefined)
+    assert.deepEqual(copy, body)
+  }
+  for (const id of ['pirten','p2']) {
+    const ctx = {...context,options,provider:{id}}
+    const copy = structuredClone(body)
+    assert.ok(onProvider(copy,ctx))
+    assert.ok(copy.input[0].content.trim())
+    assert.ok(!JSON.stringify(copy).includes(first) && !JSON.stringify(copy).includes(second))
+    assert.equal(onProvider(copy,ctx),undefined)
+    const plain = {input:'prefix ' + first + ' end'}
+    assert.ok(onProvider(plain,ctx))
+    assert.ok(plain.input.startsWith('prefix ') && plain.input.endsWith(' end') && !plain.input.includes(first))
+  }
+})
+
+test('the full Responses body includes tool schemas, nested user notifications and structured output', () => {
+  const ctx = {...context,options:{...context.options,protectMagpie:true}}
+  const preserved = '{{template}} {{NAME_0189abcd}} {{not_a_native_value}}'
+  const notice = JSON.stringify({agent_id:'child',status:{completed:'see ' + first}})
+  const args = '{"id":1234567890123456789,"price":1.20,"path":"' + second + '"}'
+  const body = {
+    instructions:'Read ' + first, metadata:{note:second},
+    tools:[{type:'function', name:'read', parameters:{type:'object',properties:{
+      path:{type:'string',description:'Read ' + second}, name:{description:first}}}}],
+    input:[
+      {role:'developer',content:[{type:'input_text',text:preserved + ' ' + second}]},
+      {role:'user',content:'<subagent_notification>\n' + notice + '\n</subagent_notification>'},
+      {type:'function_call',name:'read',call_id:'a',arguments:args},
+      {type:'function_call_output',call_id:'a',output:[{type:'input_text',text:first}]},
+      {type:'custom_tool_call',call_id:'b',input:'read ' + second},
+      {type:'custom_tool_call_output',call_id:'b',output:{items:[{text:first}]}},
+      {type:'reasoning',encrypted_content:own,summary:[{type:'summary_text',text:first}]},
+      {role:'assistant',content:[{type:'output_text',text:second}]}
+    ]
+  }
+  assert.ok(onProvider(body,ctx))
+  assert.ok(!JSON.stringify(body).includes(first) && !JSON.stringify(body).includes(second))
+  assert.ok(body.input[0].content[0].text.startsWith(preserved))
+  assert.equal(JSON.parse(body.input[1].content.split('\n')[1]).agent_id,'child')
+  assert.equal(typeof JSON.parse(body.input[2].arguments).path,'string')
+  assert.ok(body.input[2].arguments.includes('1234567890123456789,"price":1.20'))
+  assert.deepEqual(body.input.slice(2,6).map(i => i.call_id),['a','a','b','b'])
+  assert.equal(body.input[6].encrypted_content,own)
+  assert.equal(onProvider(body,ctx),undefined)
+})
+
+test('Magpie protection recognizes only the actual working directory, including serialized Windows paths', () => {
+  const ctx = {...context,options:{...context.options,protectMagpie:true}}
+  const root = '{{' + 'LOCAL_ROOT_abcd2345' + '}}'
+  for (const cwd of [root, 'D:\\work (1)\\' + first]) {
+    const item = {type:'function_call', arguments:JSON.stringify({cwd, file:cwd+'\\src\\app.js', other:cwd+'-old'})}
+    const body = {input:[{role:'user',content:[{type:'input_text',text:
+      '<environment_context>\n<cwd>' + cwd + '</cwd>\n</environment_context>'}]},item]}
+    assert.ok(onProvider(body,ctx))
+    const result = JSON.parse(item.arguments)
+    assert.equal(result.cwd,'.')
+    assert.equal(result.file,'.\\src\\app.js')
+    assert.notEqual(result.other,'.-old')
+    assert.ok(!JSON.stringify(body).includes(root) && !JSON.stringify(body).includes(first))
+  }
+})
+
+test('Magpie protection leaves media, signatures, call references and ordinary text untouched', () => {
+  const ctx = {...context,options:{...context.options,protectMagpie:true}}
+  const body = {input:[
+    {type:'message',role:'user',content:[{type:'input_image',image_url:'data:image/png;base64,AAA='}]},
+    {type:'reasoning',encrypted_content:first,signature:second},
+    {type:'function_call_output',call_id:first,output:'normal {{template}}'}
+  ]}
+  const copy = structuredClone(body)
+  assert.equal(onProvider(copy,ctx),undefined)
+  assert.deepEqual(copy,body)
+})
+
+test('Magpie IP aliases are removed at host boundaries only', () => {
+  const host = 'public-ip-' + 'abcdefgh'
+  const ordinary = ['my-' + host, host + '.example', 'service.' + host, host + '_test', 'abcdefgh'].join(' ')
+  const body = {input:[{role:'user',content:ordinary + '\n' + host + ':443 ' + host.toUpperCase() + '.'}]}
+  const original = structuredClone(body)
+  assert.equal(onProvider(body, context),undefined)
+  assert.deepEqual(body,original)
+  const ctx = {...context,options:{...context.options,protectMagpie:true}}
+  assert.ok(onProvider(body,ctx))
+  const [kept, masked] = body.input[0].content.split('\n')
+  assert.equal(kept,ordinary)
+  assert.ok(!masked.toLowerCase().includes(host) && masked.includes(':443'))
+  assert.equal(onProvider(body,ctx),undefined)
+})
+
 function checkPlaceholders(source, expected) {
   const item = {type:'function_call_output', output:source}
   const body = {input:[item]}
@@ -263,4 +362,91 @@ test('Text parts preserve the exact identifiers needed for a local reply round t
   const reply = output.map(part => part.text).join('\n')
   assert.equal(reply.replace(/\{\{[^{}]+\}\}/g, key => lookup.get(key)), 'local-two\nlocal-one\ncookie=local-two')
   assert.equal(onProvider(body, context), undefined)
+})
+
+test('New sessions return model output as received and clean local tool output every time', () => {
+  // protectReplies was stored by older settings pages and does not apply here.
+  const current = {...context, session: '01b00000-0000-7000-8000-000000000001', options: {...context.options, protectReplies: true}}
+  const secret = 'api_key=' + ['offline', 'value'].join('-')
+  const body = () => ({input: [
+    {type: 'function_call', arguments: JSON.stringify({cmd: secret})},
+    {type: 'custom_tool_call', input: secret},
+    {role: 'assistant', content: [{type: 'output_text', text: secret}]},
+    {type: 'function_call_output', output: secret}
+  ]})
+  const first = body()
+  assert.ok(onProvider(first, current))
+  assert.deepEqual(first.input.slice(0, 3), body().input.slice(0, 3))
+  assert.equal(first.input[3].output.includes('offline-value'), false)
+  const again = body()
+  onProvider(again, current)
+  assert.deepEqual(again, first)
+  // prompt_cache_key carries the thread id when the session id is absent.
+  const keyed = {...body(), prompt_cache_key: '01b00000-0000-7000-8000-000000000001'}
+  onProvider(keyed, {...current, session: undefined})
+  assert.deepEqual(keyed.input, first.input)
+  const asked = body()
+  assert.ok(onProvider(asked, {...current, options: {...context.options, rewriteToolCalls: true, rewriteReplies: true}}))
+  assert.equal(JSON.stringify(asked).includes('offline-value'), false)
+})
+
+test('Requests from the plugin app-server client are cleaned like Codex requests', () => {
+  const body = {input: [{type: 'function_call_output', output: 'api_key=' + ['offline', 'value'].join('-')}]}
+  assert.ok(onProvider(body, {...context, agent: 'pirten_guard'}))
+  assert.equal(body.input[0].output.includes('offline-value'), false)
+})
+
+test('New sessions mask structured results, continuations and every notification block', () => {
+  const current = {...context, session: '01b00000-0000-7000-8000-000000000001'}
+  const secret = ['offline', 'value'].join('-')
+  const run = (items, ctx = current) => {
+    const body = {input: structuredClone(items)}
+    onProvider(body, ctx)
+    const again = structuredClone(body)
+    assert.equal(onProvider(again, ctx), undefined, 'masking is stable')
+    return body.input
+  }
+  const output = text => ({type: 'function_call_output', output: text})
+  const field = name => '{"' + name + '":"' + secret + '"}'
+  const header = 'Author' + 'ization'
+  const cases = [
+    field('api_key'), field('token'), '[' + field('secret') + ']', 'result ' + field('api_key') + '\n' + field('database_url'),
+    '{"api_key": 123456, "name": "kept"}', '"api_key": "' + secret + '"},', '"token": "' + secret + '"]',
+    header + ': "Bear' + 'er " +\n    + "' + secret + '"', '[\n  "data": [\n  {\n    "token": "' + secret + '"\n  }\n'
+  ]
+  for (const text of cases) {
+    const [item] = run([output(text)])
+    assert.equal(item.output.includes(secret) || item.output.includes('123456'), false, text)
+  }
+  assert.equal(run([output('"api_key": "' + secret + '"},')])[0].output.endsWith('},'), true)
+  assert.deepEqual(JSON.parse(run([output('{"api_key": 123456, "name": "kept"}')])[0].output).name, 'kept')
+  const prose = '## ' + header + ':\n\n正文保持原样'
+  assert.ok(run([output(prose)])[0].output.endsWith('\n\n正文保持原样'))
+  const notice = value => '<subagent_notification>' + JSON.stringify({status: {completed: field(value)}}) + '</subagent_notification>'
+  const [note] = run([{type: 'message', role: 'user', content: [{type: 'input_text', text: 'a ' + notice('api_key') + notice('token') + ' b'}]}])
+  assert.equal(note.content[0].text.includes(secret), false)
+  assert.ok(note.content[0].text.startsWith('a <subagent_notification>') && note.content[0].text.endsWith('</subagent_notification> b'))
+})
+
+test('New sessions mask values nested under credential keys and stay fast on deep structures', () => {
+  const current = {...context, session: '01b00000-0000-7000-8000-000000000001'}
+  const secret = ['offline', 'value'].join('-')
+  const output = text => {
+    const body = {input: [{type: 'function_call_output', output: text}]}
+    onProvider(body, current)
+    return body.input[0].output
+  }
+  for (const text of [JSON.stringify({api_key: {value: secret}}, null, 2), JSON.stringify({token: [secret]}, null, 2),
+    '{"token": {"value": "' + secret + '"}}', '"token": "' + secret + '"}, // keep']) {
+    const out = output(text)
+    assert.equal(out.includes(secret), false, text)
+    if (text.startsWith('{')) JSON.parse(out)
+    if (text.endsWith('keep')) assert.ok(out.endsWith('}, // keep'))
+  }
+  const schema = JSON.stringify({properties: {password: {type: 'string', description: 'the login secret'}}}, null, 2)
+  assert.equal(output(schema), schema)
+  const started = Date.now()
+  output('token\n' + '[\n'.repeat(4000) + ']\n'.repeat(4000))
+  onProvider({input: [{type: 'message', role: 'user', content: '<subagent_notification> token=x\n'.repeat(20000)}]}, current)
+  assert.ok(Date.now() - started < 5000, 'slow: ' + (Date.now() - started))
 })

@@ -10,7 +10,8 @@ export const sessionId = /^[a-f0-9]{8}-[a-f0-9]{4}-7[a-f0-9]{3}-[a-f0-9]{4}-[a-f
 const callLimitError = /(?:本会话累计调用已达\s*100\s*次|当前会话已达\s*100\s*轮)上限[，,]\s*(?:跨日不清零[，,]\s*重发也可能计次[。.]\s*)?请新开会话继续/
 const contextLimitError = /当前会话上下文已接近\s*250\s*K\s*上限[，,]\s*请直接新开一个会话继续/i
 const compactRefusal = /本站不支持上下文压缩[，,]\s*请直接新开一个会话继续/
-const handoffTag = /^【Pirten 自动接续 ([0-9a-f-]+)】/
+export const isLimitError = text => callLimitError.test(text) || contextLimitError.test(text)
+export const handoffTag = /^【Pirten 自动接续 ([0-9a-f-]+)】/
 // Also recognize this optional opening question in older handoff chains.
 export const branchPrompt = '查询当前git分支'
 const seconds = 1000
@@ -26,8 +27,32 @@ export function isCli(meta, id) {
     meta.model_provider === 'magpie' && (!meta.thread_source || meta.thread_source === 'user')
 }
 
+// The window a thread belongs to. 'successor' marks a thread this plugin
+// prepared; its recorded surface says which window opens it.
+export function sessionSurface(meta, id) {
+  if (meta?.id !== id || meta.model_provider !== 'magpie' ||
+      (meta.thread_source && meta.thread_source !== 'user')) return
+  if (meta.source === 'cli' && meta.originator === 'codex-tui') return 'cli'
+  if (meta.source !== 'vscode') return
+  if (meta.originator === 'Codex Desktop' || meta.originator === 'codex_work_desktop') return 'desktop'
+  if (meta.originator === 'pirten_guard') return 'successor'
+}
+
+export const surfaceFile = (home, thread) => path.join(home, 'pirten-handoff', 'successors', thread + '.json')
+
+async function threadSurface(home, meta, id) {
+  const surface = sessionSurface(meta, id)
+  if (surface !== 'successor') return surface
+  try {
+    const saved = JSON.parse(await readFile(surfaceFile(home, id), 'utf8'))
+    if (saved.surface === 'cli' || saved.surface === 'desktop') return saved.surface
+  } catch (error) {
+    if (error.code !== 'ENOENT' && !(error instanceof SyntaxError)) throw error
+  }
+}
+
 function matchesSession(meta, id, target) {
-  if (target !== 'codexhost' && target !== 'belay') return isCli(meta, id)
+  if (target !== 'codexhost' && target !== 'belay') return !!sessionSurface(meta, id)
   const originator = target === 'belay' ? 'belay' : 'codexhost_identity_reader'
   return meta?.id === id && meta.source === 'vscode' && meta.originator === originator &&
     ['openai', 'magpie'].includes(meta.model_provider) && (!meta.thread_source || meta.thread_source === 'user')
@@ -44,7 +69,7 @@ export function isModelRoute(model) {
 
 export function handoffError(message, kind) {
   return typeof message === 'string' && (kind === 'compact' ? compactRefusal.test(message) :
-    callLimitError.test(message) || contextLimitError.test(message))
+    isLimitError(message))
 }
 
 // Match the supplier that served the request and keep the model Codex asked for.
@@ -58,7 +83,8 @@ export function candidate(row, now, provider, target) {
   const compact = mac && row.kind === 'compact' &&
     typeof row.err === 'string' && compactRefusal.test(row.err)
   if (row.kind && !compact) return
-  if (row.ep !== '/v1/responses' && !(mac && row.ep === '/backend-api/codex/responses')) return
+  const endpoint = typeof row.ep === 'string' ? row.ep.split(' → ')[0] : ''
+  if (endpoint !== '/v1/responses' && !(mac && endpoint === '/backend-api/codex/responses')) return
   const model = row.req || (row.model && provider + '/' + row.model)
   if (!isModelRoute(model)) return
   const ended = Date.parse(row.t) + Number(row.ms)
@@ -74,7 +100,11 @@ export async function findRollout(home, id, target) {
   const date = [created.getFullYear(), created.getMonth() + 1, created.getDate()]
     .map(n => String(n).padStart(2, '0'))
   const folder = path.join(home, 'sessions', ...date)
-  const names = await readdir(folder)
+  let names
+  try { names = await readdir(folder) } catch (error) {
+    if (error.code === 'ENOENT') return
+    throw error
+  }
   // Belay 重启 Codex 后以原线程编号加新的会话编号另写一份记录。
   // 只按前一个编号匹配，最新一段不符合条件时也不能退回到旧的失败轮次。
   if (target === 'belay') {
@@ -97,15 +127,28 @@ function messageText(item) {
 
 // Codex supplies fresh project instructions and environment for the new thread.
 // Filter individual parts so a real request in the same record survives.
-const context = /^(?:# AGENTS\.md instructions(?: for |\s*<INSTRUCTIONS>)|<environment_context>|<turn_aborted>|<subagent_notification>|<codex_internal_context\b)/
-function userText(item) {
+const context = /^(?:# AGENTS\.md instructions(?: for |\s*<INSTRUCTIONS>)|<environment_context>|<turn_aborted>|<subagent_notification>|<external_browser_tabs|<codex_internal_context\b)/
+export function userText(item) {
   return messageText({ content: item.content.filter(part => !context.test(part.text?.trimStart() || '')) })
 }
 
 function clip(text, max) {
   if (text.length <= max) return text
-  return text.slice(0, max / 2) + '\n…中间内容已省略…\n' + text.slice(-max / 2)
+  // Never cut a surrogate pair in half.
+  let head = max / 2, tail = text.length - max / 2
+  if (/[\uD800-\uDBFF]/.test(text[head - 1])) head--
+  if (/[\uDC00-\uDFFF]/.test(text[tail])) tail++
+  return text.slice(0, head) + '\n…中间内容已省略…\n' + text.slice(tail)
 }
+
+// Codex can write settings bookkeeping right after the failed turn. It is not activity.
+const bookkeeping = new Set(['thread_settings_applied', 'token_count', 'thread_name_updated'])
+// The idle review this plugin sends is not a requirement of the user's.
+const idleReviewPrompt = /^review [0-9a-f]{40}(?:[0-9a-f]{24})?，仓库「/
+// Windows paths compare without case.
+const samePath = (a, b) => process.platform === 'win32'
+  ? path.resolve(a || '').toLowerCase() === path.resolve(b || '').toLowerCase()
+  : a === b
 
 // A complete copy in the receiving session's existing tool result can be used
 // for the next handoff. Keep only its digest in the duplicate-launch guard.
@@ -167,14 +210,19 @@ async function previousBrief(home, id, cwd, reader, recorded) {
   try {
     body = await readFile(path.join(folder, 'brief.json'), 'utf8')
   } catch (error) {
-    if (error.code !== 'ENOENT' || !recorded.size) throw error
-    const receipt = JSON.parse(await readFile(path.join(folder, 'launch.lock'), 'utf8'))
+    if (error.code !== 'ENOENT') throw error
+    if (!recorded.size) return
+    let receipt
+    try { receipt = JSON.parse(await readFile(path.join(folder, 'launch.lock'), 'utf8')) } catch (failure) {
+      if (failure.code === 'ENOENT' || failure instanceof SyntaxError) return
+      throw failure
+    }
     if (receipt.reader !== reader) return
     body = [...recorded].find(copy => digest(copy) === receipt.digest)
     if (!body) return
   }
   const prior = JSON.parse(body)
-  if (prior.source === id && prior.cwd === cwd) return prior
+  if (prior.source === id && samePath(prior.cwd, cwd)) return prior
 }
 
 // Never remove the brief just because a tab opened or the prompt was submitted.
@@ -210,7 +258,7 @@ export async function cleanupReadBrief(home, reader, target, onReceipt) {
           continue
         }
         brief = JSON.parse(body)
-        if (brief.cwd !== meta.cwd) return 'unrelated'
+        if (!samePath(brief.cwd, meta.cwd)) return 'unrelated'
         fingerprint = digest(body)
         await writeFile(lock, JSON.stringify({reader, digest: fingerprint}))
         await unlink(saved)
@@ -400,7 +448,7 @@ export async function readHandoff(home, file, request) {
   const mac = request.target === 'codexhost' || request.target === 'belay'
   const hash = mac ? createHash('sha256') : null
   if (hash) input.on('data', chunk => hash.update(chunk))
-  let meta, turn, started, end, parent, line = 0
+  let meta, surface, turn, started, end, parent, line = 0
   const recorded = new Set()
   const user = [], progress = [], proposed = new Set()
   let changedFiles
@@ -417,12 +465,14 @@ export async function readHandoff(home, file, request) {
   for await (const raw of lines) {
     line++
     if (!raw.trim()) continue
-    const record = JSON.parse(raw)
+    let record
+    try { record = JSON.parse(raw) } catch { if (mac) return; continue }
     const p = record.payload
     if (end && belayLimitNotice(record,belayAgents)) continue
     if (record.type === 'session_meta') {
       meta = p
-      if (!matchesSession(meta, request.id, request.target)) return
+      surface = mac ? request.target : await threadSurface(home,meta,request.id)
+      if (!surface || (mac && !matchesSession(meta,request.id,request.target))) return
     }
     if (record.type === 'turn_context') turn = p
     if (record.type === 'event_msg') {
@@ -483,6 +533,7 @@ export async function readHandoff(home, file, request) {
     }
     if (record.type === 'token_usage_record' && p.turn_id === started &&
         (goal.triggered || goal.updated)) goalResponse = true
+    if (!mac && record.type === 'event_msg' && bookkeeping.has(p.type)) continue
     end = record.type === 'event_msg' && p.type === 'task_complete' ? record : undefined
     if (record.type !== 'response_item') continue
     if (mac && p.type === 'message' && p.role === 'developer') {
@@ -518,7 +569,7 @@ export async function readHandoff(home, file, request) {
       }
       const images = p.content.some(part => part.type === 'input_image')
       if (text && text !== branchPrompt && !match) userInTurn = true
-      if (text || images) user.push({ line, text: clip(text, 16000), images })
+      if ((text && !idleReviewPrompt.test(text)) || images) user.push({ line, text: clip(text, 16000), images })
     }
     if (p.type === 'message' && p.role === 'assistant' && ['commentary', 'final_answer'].includes(p.phase)) {
       progress.push({ line, text: clip(messageText(p), 2000) })
@@ -583,7 +634,7 @@ export async function readHandoff(home, file, request) {
   }
   if (mac && prior?.pendingQuestions?.length) brief.pendingQuestions = prior.pendingQuestions
   const earlier = [...commandOwners].filter(([,owner])=>owner!==started)
-  return { brief, turn, version, goal, runningCommands: [...runningCommands], sourceDigest: hash?.digest('hex'),
+  return { brief, turn, version, surface, goal, runningCommands: [...runningCommands], sourceDigest: hash?.digest('hex'),
     ...(earlier.length ? {commandTurns:Object.fromEntries(earlier)} : {}),
     ...(belayAgents.length ? {belayAgents} : {}),
     questionTurns: userInTurn && !goal.triggered && !goal.updated ? questionTurns : null }

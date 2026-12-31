@@ -11,23 +11,34 @@
 <body>
   <main>
     <h1>Pirten百轮守护</h1>
-    <p class="mac">达到百轮或 250K 上限，或供应商拒绝压缩并要求新开会话时，在原客户端和原目录继续任务。</p>
-    <p class="windows">Codex CLI 触发百次调用或 250K 上下文上限后，在原工作目录自动接续任务。</p>
+    <p class="mac">达到百轮、250K 上限或压缩被拒时，在原客户端和原目录接续。</p>
+    <p class="windows">管理 Codex 主会话和子代理的空闲审查、脱敏与上限接续。</p>
+    <nav class="settings-tabs" role="tablist" aria-label="功能设置">
+      <button id="handoff-tab" type="button" role="tab" aria-selected="true" aria-controls="handoff-panel">自动接续</button>
+      <button class="windows" id="review-tab" type="button" role="tab" aria-selected="false" aria-controls="review-panel" tabindex="-1">空闲审查</button>
+      <button id="privacy-tab" type="button" role="tab" aria-selected="false" aria-controls="privacy-panel" tabindex="-1">脱敏</button>
+    </nav>
     <fieldset disabled>
       <section class="provider-settings" aria-labelledby="provider-title">
         <h2 id="provider-title">监控供应商 <small>可多选</small></h2>
         <div id="providers" class="provider-list" role="group" aria-labelledby="provider-title"></div>
+        <p id="selected-empty" hidden>尚未选择供应商</p>
+        <details id="provider-choices" class="provider-choices" hidden>
+          <summary>添加供应商</summary>
+          <div id="available-providers" class="provider-list" role="group" aria-label="未选中的供应商"></div>
+        </details>
         <p id="provider-status" role="status">正在读取供应商…</p>
         <button id="retry-providers" type="button" hidden>重新读取</button>
       </section>
-      <label>
-        <span>加强所选供应商的工具调用、结果和模型回复脱敏</span>
-        <input id="protect-tools" type="checkbox" role="switch" checked>
-      </label>
-      <label>
-        <span>自动接续 Codex 会话</span>
-        <input id="enabled" type="checkbox" role="switch">
-      </label>
+      <section id="handoff-panel" class="settings-panel" role="tabpanel" aria-labelledby="handoff-tab">
+        <label>
+          <span>百轮或 250K 上限后自动接续主会话</span>
+          <input id="enabled" type="checkbox" role="switch">
+        </label>
+        <label>
+          <span>接续前多发一句「查询当前git分支」</span>
+          <input id="askBranch" type="checkbox" role="switch">
+        </label>
       <label class="mac">
         <span>同时支持本机 Belay 的 Codex 会话</span>
         <input id="belay" type="checkbox" role="switch">
@@ -53,10 +64,6 @@
         <input id="archiveClosedBelay" type="checkbox" role="switch" aria-describedby="belay-sync-note">
       </label>
       <p class="mac" id="belay-sync-note">适用于本机观察到的手动关闭和自动删除。可在 Codex 的已归档列表中恢复。跳过已置顶、已分组或仍有任务的会话。</p>
-      <label>
-        <span>接续前多发一句「查询当前git分支」</span>
-        <input id="askBranch" type="checkbox" role="switch">
-      </label>
       <label class="mac">
         <span>自动接续目标模式（/goal）</span>
         <input id="continueGoal" type="checkbox" role="switch">
@@ -65,48 +72,99 @@
         <span>接续成功后自动归档原对话</span>
         <input id="archiveOriginal" type="checkbox" role="switch">
       </label>
-      <label class="windows">
-        <span>新会话打开位置</span>
-        <select id="tabMode">
-          <option value="same">优先当前，后台另开标签页</option>
-          <option value="new">新标签页</option>
-        </select>
-      </label>
-      <label>
-        <span>报错后等待</span>
-        <select id="delay">
-          <option value="3">3 秒</option>
-          <option value="5">5 秒</option>
-          <option value="10">10 秒</option>
-          <option value="30">30 秒</option>
-        </select>
-      </label>
+        <label class="windows">
+          <span>排队交接，终端里只敲一条 /resume</span>
+          <input id="queueHandoff" type="checkbox" role="switch" checked>
+        </label>
+        <label class="windows">
+          <span>接续会话被供应商拒绝后，停止自动接续</span>
+          <input id="stopOnRejection" type="checkbox" role="switch" checked>
+        </label>
+        <label class="windows">
+          <span>停止后，恢复自动接续</span>
+          <button id="resumeStopped" type="button">恢复</button>
+        </label>
+        <label>
+          <span>报错后等待</span>
+          <select id="delay">
+            <option value="1">1 秒</option>
+            <option value="3">3 秒</option>
+            <option value="5">5 秒</option>
+            <option value="10">10 秒</option>
+            <option value="30">30 秒</option>
+          </select>
+        </label>
+        <details>
+          <summary>停止保护什么时候触发？</summary>
+          <p>接续会话在你发出自己的消息之前就被所选供应商拒绝，例如脱敏占位符、历史引用无效，或成功回复不到 3 次就撞上限。触发后所有自动接续暂停，点「恢复」继续。插件自己没能送达不算。</p>
+        </details>
+        <details>
+          <summary>什么时候会自动接续？</summary>
+          <p>所选供应商返回 HTTP 400，且同一条 Codex 会话因百次调用上限或接近 250K 上下文上限被要求新开会话时，插件会自动接续。普通限流和网络错误会跳过。</p>
+        </details>
+        <details>
+          <summary>新会话会接到哪些内容？</summary>
+          <p class="windows">插件先建好新会话，把交接提示放进它的消息队列，再在原标签页敲 <code>/resume</code> 切过去，切过去后才开始执行。关闭排队交接，或开启分支提问时，改用 <code>/new</code> 加粘贴。Codex 桌面端会直接打开新会话。</p>
+          <p class="windows">确认输入框为空但暂时失焦时，插件会等焦点恢复。有草稿时最多等 5 分钟。原会话有新消息或已关闭时停止。插件不会在看不见的后台替你运行任务。</p>
+          <p class="mac">Mac 上由 CodexHost 和 Belay 在原目录接续。目标接续和归档开关用于 CodexHost，Belay 的删除和同步归档可单独设置。</p>
+          <p>Codex 自动加载项目指令和环境信息。插件在本机读取 Git 分支，默认只发一条交接提示。开启额外提问后，先发「查询当前git分支」，等回答结束再发交接提示。</p>
+          <p>交接文件暂存在 Codex 数据目录下的 <code>pirten-handoff</code> 文件夹。新会话完整读取并继续工作后，插件会自动删除这份文件。</p>
+        </details>
+      </section>
+      <section id="review-panel" class="settings-panel idle-settings" role="tabpanel" aria-labelledby="review-tab" hidden>
+        <label>
+          <span>空闲 30 分钟后自动审查提交</span>
+          <input id="idleReview" type="checkbox" role="switch">
+        </label>
+        <small>主会话和每个子代理独立计数。所有子代理都记录，只有勾选的供应商才会自动补审。</small>
+        <label for="reviewRepo">审查仓库</label>
+        <input id="reviewRepo" type="text" placeholder="留空使用各会话的工作目录" spellcheck="false" autocomplete="off">
+        <details>
+          <summary>空闲审查什么时候停止？</summary>
+          <p>每个子代理单独检查 2 次有效提问和 15 次助手回复，还会检查工具定义和实际工具调用与返回。全部满足或已达 100 次回复时停止。</p>
+          <p>每条提交只派一次。每次审查正常完成后重新计时。审查使用真实额度。</p>
+        </details>
+      </section>
+      <section id="privacy-panel" class="settings-panel" role="tabpanel" aria-labelledby="privacy-tab" hidden>
+        <label>
+          <span>加强工具结果脱敏</span>
+          <input id="protect-tools" type="checkbox" role="switch" checked>
+        </label>
+        <label>
+          <span>改写历史里的工具调用参数</span>
+          <input id="rewrite-tool-calls" type="checkbox" role="switch">
+        </label>
+        <label>
+          <span>改写历史里的模型回复</span>
+          <input id="rewrite-replies" type="checkbox" role="switch">
+        </label>
+        <label>
+          <span>加强子代理消息脱敏</span>
+          <input id="protect-subagents" type="checkbox" role="switch" checked>
+        </label>
+        <label>
+          <span>加强 Magpie 脱敏</span>
+          <input id="protect-magpie" type="checkbox" role="switch">
+        </label>
+        <details class="privacy-help">
+          <summary>这五项分别处理什么？</summary>
+          <p>这五项只处理发给所选供应商的内容，本地文件和聊天记录保持原样。模型生成的内容默认原样回传，避免供应商的历史校验认为它被改过。会话进行中切换开关也会改变已发出的历史，建议在新会话里改。</p>
+          <dl>
+            <dt>加强工具结果脱敏</dt>
+            <dd>工具返回结果第一次发出前就隐藏识别出的密码、密钥等信息，之后每次重发保持一致。</dd>
+            <dt>改写历史里的工具调用参数</dt>
+            <dd>默认关闭。开启后检查模型此前生成的调用参数，命令中含有认证头时可能隐藏整段命令，不影响本机执行。</dd>
+            <dt>改写历史里的模型回复</dt>
+            <dd>默认关闭。开启后再次发送历史时隐藏模型先前回复中识别出的敏感信息，例如配置片段里的数据库密码。</dd>
+            <dt>加强子代理消息脱敏</dt>
+            <dd>检查分派给子代理的任务和它回传的结果，隐藏其中的敏感信息，保留子代理编号。你在主会话中发送的普通消息不受这一项影响。</dd>
+            <dt>加强 Magpie 脱敏</dt>
+            <dd>隐藏消息和工具数据中的 Magpie 占位符和公网 IP 别名，回复中将无法自动还原这些内容。插件还会把识别出的当前工作目录改写成相对路径。</dd>
+          </dl>
+        </details>
+      </section>
     </fieldset>
     <output role="status"></output>
-    <details class="mac">
-      <summary>目标模式如何接续？</summary>
-      <p>新对话会先读取摘要，再接管原目标并继续使用供应商额度。插件不复制 Token 预算。已暂停、已完成的目标会留在原对话。</p>
-      <p>目标接续和归档可分开设置。开启自动归档后，要等新目标收到首个模型响应，插件才会归档原对话。</p>
-    </details>
-    <details class="mac" open>
-      <summary>如何找到接续对话？</summary>
-      <p>在 CodexHost 原项目或 Belay 原工作区内找「Pirten 接续 · 项目名 · 编号」。新对话沿用原模型和推理强度。若原对话有新消息，插件会停止交接。</p>
-      <p>普通对话中，如果你在旧的异步提问后又发了新一轮要求，接续时会带上未答问题，先继续其他已确认的工作。此时原对话会保留，不会自动归档。</p>
-      <p>Belay 仅支持已配对的本机独立会话。自动删除只对开启后的新接续生效，不清理历史对话。默认等待后台命令退出，重载后可继续等待。关闭 Belay 接续也会关闭自动删除。</p>
-      <p>目标接续和自动归档仅适用于 CodexHost。新对话读完摘要并收到后续模型响应，插件才会归档原对话。普通对话还有构建或模拟器在运行时，插件每 5 秒检查一次，等命令全部退出后再自动归档。</p>
-      <p>原对话有新消息或排队消息时会跳过。插件看不到未发送的草稿，请先保存重要内容。CodexHost 已归档的对话可恢复。</p>
-    </details>
-    <details>
-      <summary>什么时候会自动接续？</summary>
-      <p>所选供应商返回 HTTP 400，且同一条 Codex 会话因百次调用上限或接近 250K 上下文上限被要求新开会话时，插件会自动接续。普通限流和网络错误会跳过。</p>
-      <p class="mac">如果供应商明确提示“本站不支持上下文压缩，请直接新开一个会话继续”，插件也会接续。受限权限、需要审批、无会话编号的模型测试和脱敏拦截会跳过。</p>
-    </details>
-    <details>
-      <summary>新会话会接到哪些内容？</summary>
-      <p class="windows">优先在当前标签页用 <code>/new</code> 接续。后台会话达到上限时，插件会核对原会话记录，另开标签页继续。输入框有草稿时会等待，原会话已有新消息或已关闭时会停止。</p>
-      <p>Codex 自动加载项目指令和环境信息。插件在本机读取 Git 分支，默认只发一条交接提示。开启额外提问后，先发「查询当前git分支」，等回答结束再发交接提示。</p>
-      <p>交接文件暂存在 Codex 数据目录下的 <code>pirten-handoff</code> 文件夹。新会话完整读取并继续工作后，插件会自动删除这份文件。</p>
-    </details>
   </main>
 </body>
 </html>

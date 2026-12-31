@@ -1,0 +1,756 @@
+"""Local, read-only Codex history checks for the opt-in idle review scheduler."""
+import gzip
+import json
+import os
+import queue
+import re
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import zlib
+from contextlib import closing
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import same_tab
+
+IDLE = 30 * 60 * 1000
+MIN_QUESTIONS = 2
+MIN_REPLIES = 15
+# A review takes several replies of its own; near the 100-call limit it would only hit it.
+REVIEW_HEADROOM = 10
+RETRY = 10 * 60 * 1000
+PER_PASS = 3  # after a long sleep many threads fall due at once
+UUID = re.compile(r"[a-f0-9]{8}-[a-f0-9]{4}-7[a-f0-9]{3}-[a-f0-9]{4}-[a-f0-9]{12}")
+SHA = re.compile(r"(?:[a-f0-9]{40}|[a-f0-9]{64})")
+CONTEXT = re.compile(r"^(?:# AGENTS\.md instructions|Sent by Codex from task |"
+                     r"<(?:environment_context|turn_aborted|subagent_notification|external_browser_tabs|codex_delegation|"
+                     r"permissions instructions|collaboration_mode|system_reminder|send_user_message))")
+HIDDEN = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+
+@dataclass(frozen=True)
+class Target:
+    thread: str
+    session: str
+    parent: str
+    turn: str
+    model: str
+    provider: str
+    replies: int
+    questions: int
+    tools: bool
+    pair: bool
+    finished: int
+    cwd: str
+    cli: bool
+
+    @property
+    def needs_review(self):
+        return self.replies <= 100 - REVIEW_HEADROOM and (
+            self.replies < MIN_REPLIES or self.questions < MIN_QUESTIONS or not self.tools or not self.pair)
+
+
+def records(file):
+    def parse(stream):
+        for line in stream:
+            if not line.endswith(b"\n"):
+                raise ValueError("incomplete-record")
+            if line.strip():
+                yield json.loads(line)
+
+    if file.suffix == ".zst":
+        from compression import zstd
+        try:
+            with zstd.open(file, "rb") as stream:
+                yield from parse(stream)
+        except zstd.ZstdError as exc:
+            raise ValueError("bad-compressed-record") from exc
+    else:
+        with file.open("rb") as stream:
+            yield from parse(stream)
+
+
+def usage_index(rows, providers=None):
+    """A gateway session can serve several parallel threads. Only join by response ID."""
+    index = {}
+    for row in rows:
+        if (row.get("agent") != "codex" or not row.get("provider")
+                or (providers is not None and row.get("provider") not in providers)
+                or row.get("kind") not in (None, "", "collab_spawn")
+                or row.get("status") != 200 or (row.get("ep") or "").split(" → ")[0] != "/v1/responses"
+                or row.get("client_ip") not in (None, "", "127.0.0.1", "::1", "::ffff:127.0.0.1")
+                or (row.get("native_session") and row.get("native_session") != row.get("session"))):
+            continue
+        response = row.get("response_id")
+        if not response:
+            continue
+        item = (row.get("session"), row["provider"], row.get("req") or
+                row["provider"] + "/" + row.get("model", ""), bool((row.get("up_parts") or {}).get("tools")))
+        index[response] = item if index.get(response, item) == item else None
+    return index
+
+
+def question(content):
+    if isinstance(content, str):
+        content = [{"text": content}]
+    return any(text and not CONTEXT.match(text) for part in content
+               if (text := (part.get("text") or "").strip()))
+
+
+def summarize(events, thread, index, observation=None):
+    """Keep counters, never the text of messages, commands or tool output."""
+    meta = turn = started = complete = latest = None
+    calls, counts, seen = {}, {}, set()
+    pending, returned = set(), set()
+    asked = False
+    state = "waiting"
+    local_questions = missing_ids = 0
+    trusted = True
+    for event in events:
+        typ, p = event["type"], event["payload"]
+        kind = p.get("type")
+        if typ == "session_meta":
+            if p.get("id") != thread or p.get("model_provider") != "magpie":
+                return
+            src = p.get("source")
+            # Some old child histories lack a client name. Their counts are
+            # useful, but a partial identity must never authorize a review.
+            # "pirten_guard" marks a continuation thread this plugin prepared.
+            origin = p.get("originator")
+            trusted &= origin in ("codex-tui", "Codex Desktop", "codex_work_desktop", "pirten_guard")
+            if not trusted and observation is None:
+                return
+            # A continuation opened in the terminal is delivered like any CLI thread;
+            # deliver() still requires that the console process owns it.
+            cli = origin in ("codex-tui", "pirten_guard")
+            if src == ("cli" if origin == "codex-tui" else "vscode") and p.get("thread_source") in (None, "user"):
+                parent = None
+            elif isinstance(src, dict) and p.get("thread_source") in ("subagent", None):
+                trusted &= p.get("thread_source") == "subagent"
+                parent = src.get("subagent", {}).get("thread_spawn", {}).get("parent_thread_id")
+                if (not UUID.fullmatch(parent or "") or parent == thread
+                        or p.get("parent_thread_id", parent) != parent
+                        or (observation is not None and observation.get("parent", parent) != parent)):
+                    return
+            else:
+                return
+            session = p.get("session_id") or thread
+            if not UUID.fullmatch(session) or (not parent and session != thread):
+                return
+            meta = p
+            if observation is not None:
+                if not parent:
+                    return
+                observation.update(parent=parent, session=session)
+        elif typ == "event_msg" and kind == "task_started":
+            state = "running"
+            started = p["turn_id"]
+            turn = complete = latest = None
+            pending.clear()
+            returned.clear()
+            asked = False
+        elif typ == "turn_context":
+            turn = p
+            complete = None
+        elif typ == "event_msg" and kind == "turn_aborted":
+            state = "aborted"
+            started = complete = None
+        elif typ == "event_msg" and kind == "task_complete":
+            if p.get("error") or p.get("turn_id") != started:
+                state = "error"
+                complete = None
+            else:
+                state = "completed"
+                complete = event["timestamp"]
+        elif typ == "response_item":
+            complete = None
+            if kind == "message" and p.get("role") == "user":
+                asked |= question(p.get("content", []))
+            elif p.get("call_id") and kind in ("function_call", "custom_tool_call"):
+                pending.add(p["call_id"])
+            elif p.get("call_id") and kind in ("function_call_output", "custom_tool_call_output"):
+                returned.add(p["call_id"])
+        elif typ == "token_usage_record":
+            complete = latest = None
+            rid = p.get("response_id")
+            row = index.get(rid)
+            own = (meta and started and p.get("thread_id") == thread
+                   and p.get("session_id") in (session, thread) and p.get("turn_id") == started)
+            if own and not rid:
+                missing_ids += 1
+            fresh = own and rid and rid not in seen
+            if fresh:
+                seen.add(rid)
+                local_questions += int(asked)
+            if own and rid and row and row[0] in (session, thread) and row[2] == p.get("model"):
+                latest = row
+                provider = row[1]
+                if fresh:
+                    stats = counts.setdefault(provider, [0, 0, False, False])
+                    stats[0] += 1
+                    stats[1] += int(asked)
+                    stats[2] |= row[3]
+                    stats[3] |= any(calls.get(cid) == provider for cid in returned)
+                    calls.update(dict.fromkeys(pending, provider))
+            pending.clear()
+            returned.clear()
+            asked = False
+    if observation is not None and meta:
+        observation.update(state=state if trusted else "unverified",
+                           localQuestions=local_questions, localReplies=len(seen),
+                           provider=latest[1] if latest else None,
+                           byProvider={key: progress(*values) for key, values in counts.items()})
+        if missing_ids:
+            observation["missingResponseIds"] = missing_ids
+    if (not meta or not trusted or not turn or not latest or not complete or not UUID.fullmatch(started or "")
+            or turn.get("turn_id") != started or latest[2] != turn.get("model")
+            or not re.fullmatch(r"[\w.-]+(?:/[\w.-]+)+", latest[2])):
+        return
+    if parent and (missing_ids or len(seen) != sum(v[0] for v in counts.values())):
+        return
+    finished = int(datetime.fromisoformat(complete.replace("Z", "+00:00")).timestamp() * 1000)
+    return Target(thread, session, parent, started, latest[2], latest[1], *counts[latest[1]], finished,
+                  turn.get("cwd") or meta["cwd"], cli)
+
+
+def progress(replies, questions, tools, pair):
+    return dict(questions=questions, replies=replies,
+                missingQuestions=max(0, MIN_QUESTIONS - questions),
+                missingReplies=max(0, MIN_REPLIES - replies), tools=tools, pair=pair)
+
+
+def version(file):
+    info = file.stat()
+    return info.st_size, info.st_mtime_ns
+
+
+def rollout_path(home, tid, name, archived=False):
+    if not UUID.fullmatch(tid) or not name:
+        return
+    file = Path(name).resolve()
+    # SQLite can contain extended Windows paths alongside ordinary ones.
+    if os.name == "nt" and re.match(r"^\\\\\?\\[a-zA-Z]:\\", str(file)):
+        file = Path(str(file)[4:])
+    root = (home / ("archived_sessions" if archived else "sessions")).resolve()
+    if root not in file.parents or not file.name.endswith(("-" + tid + ".jsonl", "-" + tid + ".jsonl.zst")):
+        return
+    if not file.is_file() and file.suffix == ".jsonl":
+        file = file.with_suffix(".jsonl.zst").resolve()
+    if root in file.parents and file.is_file():
+        return file
+
+
+def candidates(home, since):
+    # Only use the Codex index to locate live, unarchived threads. Recheck
+    # identity, completion, provider and timestamps against the actual files.
+    db = home / "state_5.sqlite"
+    with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True, timeout=2)) as conn:
+        rows = conn.execute("""SELECT id, rollout_path FROM threads
+            WHERE archived=0 AND updated_at_ms>=? AND originator IN ('codex-tui','Codex Desktop','codex_work_desktop','pirten_guard')
+            AND model_provider='magpie' AND (source IN ('cli','vscode') OR thread_source='subagent')
+            ORDER BY updated_at_ms""", (since,)).fetchall()
+    for tid, name in rows:
+        file = rollout_path(home, tid, name)
+        if file:
+            yield tid, file
+
+
+def child_rows(home):
+    db = home / "state_5.sqlite"
+    with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True, timeout=2)) as conn:
+        return conn.execute("""SELECT id, rollout_path, archived, updated_at_ms, source FROM threads
+            WHERE model_provider='magpie' AND (thread_source='subagent' OR source LIKE '%"thread_spawn"%')
+            ORDER BY updated_at_ms DESC""").fetchall()
+
+
+def indexed_parent(tid, source):
+    # Old and archived histories can omit the spawn metadata. The index
+    # retains the relationship but cannot establish a writable target.
+    try:
+        parent = json.loads(source)["subagent"]["thread_spawn"]["parent_thread_id"]
+        if parent != tid and UUID.fullmatch(parent):
+            return parent
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def gateway_rows(file):
+    # A partial write at EOF or an old damaged line must not hide other agents.
+    with (gzip.open if file.suffix == ".gz" else open)(file, "rb") as stream:
+        for line in stream:
+            if b'response_id' not in line:
+                continue
+            try:
+                row = json.loads(line.lstrip(b"\0"))
+            except (UnicodeError, ValueError):
+                continue
+            if isinstance(row, dict):
+                yield row
+
+
+def usage_version(folder):
+    file = folder / "usage.jsonl"
+    archives = sorted((folder / "usage-archive").glob("*.jsonl*"))
+    return (version(file) if file.exists() else None,
+            tuple((p, version(p)) for p in archives if p.is_file()))
+
+
+def child_usage(folder, cache, stamp):
+    if stamp == cache.get("usageStamp"):
+        return cache["index"]
+    current_stamp, archives = stamp
+    if archives != cache.get("archives"):
+        def retired():
+            for file, _ in archives:
+                try:
+                    yield from gateway_rows(file)
+                except (OSError, EOFError, zlib.error):
+                    # Missing responses stay unverified. Other archives and
+                    # the live file remain useful for independent children.
+                    continue
+        cache["past"] = usage_index(row for row in retired() if row.get("kind") in (None, "", "collab_spawn"))
+        cache["archives"] = archives
+    file = folder / "usage.jsonl"
+    current = usage_index(gateway_rows(file)) if current_stamp else {}
+    for rid, row in cache["past"].items():
+        current[rid] = row if current.get(rid, row) == row else None
+    cache.update(usageStamp=stamp, index=current)
+    return current
+
+
+def review_status(target, record, settings, now):
+    since, providers, _ = settings
+    if record.get("archived"):
+        return "archived"
+    if not target or record.get("unmatchedReplies"):
+        return "unverified" if record["state"] == "completed" else record["state"]
+    if target.finished < since:
+        return "before-enabled"
+    if target.provider not in providers:
+        return "unselected"
+    if target.replies >= 100:
+        return "limit"
+    if not target.needs_review:
+        return "complete"
+    return "waiting" if now - target.finished < IDLE else "due"
+
+
+def save_children(file, data):
+    file.parent.mkdir(parents=True, exist_ok=True)
+    tmp = None
+    try:
+        with tempfile.NamedTemporaryFile("w", encoding="utf-8", delete=False, dir=file.parent) as out:
+            tmp = Path(out.name)
+            json.dump(data, out, ensure_ascii=False, indent=2)
+        os.replace(tmp, file)
+    finally:
+        if tmp:
+            tmp.unlink(missing_ok=True)
+
+
+def write_tracking(home, settings, cache, now):
+    since, providers, _ = settings
+    cache["dirty"] = True
+    save_children(home / "pirten-handoff" / "subagents.json",
+                  dict(version=1, updatedAt=now, reviewSince=since,
+                       selectedProviders=sorted(providers), threads=cache["children"]))
+    cache["dirty"] = False
+
+
+def track_children(home, folder, settings, cache, now):
+    """Observe every child, including busy and unselected threads. Never dispatch from saved data."""
+    since, _, _ = settings
+    if settings != cache.get("settings"):
+        cache.clear()
+        cache.update(settings=settings, dirty=True)
+    file = home / "pirten-handoff" / "subagents.json"
+    if "children" not in cache:
+        try:
+            saved = json.loads(file.read_text(encoding="utf-8"))
+            prior = saved["threads"] if saved.get("version") == 1 else {}
+            cache["children"] = {k: v for k, v in prior.items() if UUID.fullmatch(k) and isinstance(v, dict)}
+        except (OSError, ValueError, KeyError, AttributeError):
+            cache["children"] = {}
+    children = cache["children"]
+    usage_stamp = usage_version(folder)
+    index = None
+    dirty = cache["dirty"]
+    for tid, name, archived, updated, source in child_rows(home):
+        if not UUID.fullmatch(tid):
+            continue
+        old = children.get(tid, {})
+        parent = indexed_parent(tid, source)
+        # Historical entries cannot be dispatched. Don't decompress them on every tick.
+        if ((archived or (updated or 0) < since) and old.get("updatedAt") == updated
+                and (not parent or old.get("parent") == parent)
+                and old.get("archived") == bool(archived) and old.get("state") not in ("unreadable", "missing")):
+            if not archived and old.get("finished") and old.get("review") != "before-enabled":
+                old["review"] = "before-enabled"
+                dirty = True
+            continue
+        item = dict(archived=bool(archived), updatedAt=updated, state="missing")
+        if parent:
+            item["parent"] = parent
+        try:
+            path = rollout_path(home, tid, name, archived)
+            if path:
+                stamp = version(path)
+                prior = cache.get(("child", tid))
+                if (prior and prior[0] == stamp and prior[1] == archived and prior[2] == updated
+                        and (not parent or old.get("parent") == parent)
+                        and (not prior[3] or prior[4] == usage_stamp)):
+                    if old.get("review") == "waiting" and now - old["finished"] >= IDLE:
+                        old["review"] = "due"
+                        dirty = True
+                    continue
+                if index is None:
+                    index = child_usage(folder, cache, usage_stamp)
+                item["state"] = "unverified"
+                t = summarize(records(path), tid, index, item)
+                if version(path) != stamp:
+                    raise ValueError("changed")
+                if t:
+                    item.update(turn=t.turn, finished=t.finished)
+                unmatched = item.get("missingResponseIds", 0) + item.get("localReplies", 0) - sum(
+                    v["replies"] for v in item.get("byProvider", {}).values())
+                if unmatched:
+                    item["unmatchedReplies"] = unmatched
+                item["review"] = review_status(t, item, settings, now)
+                cache["child", tid] = (stamp, archived, updated, unmatched, usage_stamp if unmatched else None)
+        except (OSError, ImportError, ValueError, KeyError, TypeError, AttributeError, EOFError):
+            item["state"] = "unreadable"
+        if item["state"] in ("missing", "unreadable"):
+            item = {**old, **item, "review": item["state"]}
+            cache.pop(("child", tid), None)
+        if item != old:
+            children[tid] = item
+            dirty = True
+    if dirty:
+        write_tracking(home, settings, cache, now)
+    return index
+
+
+def next_commit(repo, ledger):
+    used = {file.stem for file in ledger.glob("*.commit")}
+    result = subprocess.run(["git", "--no-optional-locks", "-C", str(repo), "rev-list",
+                             "--date-order", "--max-count=" + str(len(used) + 1), "HEAD"],
+                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                            env={**os.environ, "GIT_NO_LAZY_FETCH": "1", "GIT_TERMINAL_PROMPT": "0"},
+                            timeout=10, check=True, creationflags=HIDDEN)
+    return next((sha for sha in result.stdout.decode("ascii").splitlines()
+                 if SHA.fullmatch(sha) and sha not in used), None)
+
+
+def review_prompt(repo, sha):
+    return (f"review {sha}，仓库「{repo}」。只读本地 Git 提交及相关源码，遵守该仓库 AGENTS.md。"
+            "只报告真实可触发的问题，给出文件、行号、触发条件和影响。没有发现就直说。"
+            "不改文件，不联网，不探测，不提交或推送，不部署，不派子代理。")
+
+
+def assign(target, repo, ledger, current, deliver):
+    # Two independent, persistent claims: one review per completed turn and
+    # one assignment of each commit, even across different worktrees/hosts.
+    receipt = ledger / (target.thread + "-" + target.turn + ".turn")
+    if receipt.exists():
+        return "already-sent"
+    sha = next_commit(repo, ledger)
+    if not sha:
+        return "no-commit"
+    mark = ledger / (sha + ".commit")
+    claimed = False
+
+    def claim():
+        nonlocal claimed
+        if claimed or not current():
+            return False
+        try:
+            with receipt.open("x", encoding="ascii") as out:
+                out.write(sha)
+        except FileExistsError:
+            return False
+        try:
+            with mark.open("x", encoding="ascii") as out:
+                out.write(receipt.stem)
+        except FileExistsError:
+            receipt.unlink()
+            return False
+        if not current():
+            mark.unlink()
+            receipt.unlink()
+            return False
+        # Do not automatically resend after an ambiguous write or a crash.
+        claimed = True
+        return True
+
+    return deliver(target, review_prompt(repo, sha), claim)
+
+
+def direct_review(rpc, target, prompt, claim, shared=False):
+    """Never steer a running turn or fall back to the parent or a new thread."""
+    tid = target.thread
+    rpc.call("initialize", {"clientInfo": {"name": "pirten_guard", "version": "1"},
+                            "capabilities": {"experimentalApi": True, "requestAttestation": False}})
+    rpc.notify("initialized", {})
+    if shared:
+        thread = rpc.call("thread/read", {"threadId": tid})["thread"]
+    else:
+        result = rpc.call("thread/resume", {"threadId": tid, "excludeTurns": True,
+                                            "model": target.model, "modelProvider": "magpie"})
+        thread = result["thread"]
+    if (thread.get("id") != tid or thread.get("sessionId") != target.session
+            or thread.get("parentThreadId") != target.parent or thread.get("modelProvider") != "magpie"
+            or thread.get("model") != target.model or thread.get("status", {}).get("type") != "idle"
+            or thread.get("canAcceptDirectInput") is not True):
+        return "not-writable"
+    turns = rpc.call("thread/turns/list", {"threadId": tid, "limit": 1, "sortDirection": "desc"})["data"]
+    if (not turns or turns[0]["id"] != target.turn or turns[0]["status"] != "completed"
+            or turns[0].get("error") or not claim()):
+        return "changed"
+    result = rpc.call("turn/start", {
+        "threadId": tid, "input": [{"type": "text", "text": prompt, "text_elements": []}],
+        "approvalPolicy": "never", "sandboxPolicy": {"type": "readOnly", "networkAccess": False},
+        "model": target.model,
+    })
+    rpc.finish(tid, result["turn"]["id"])
+    return "submitted"
+
+
+class AppServer:
+    """Local Codex stdio only. No HTTP client, no direct model calls."""
+    def __init__(self, codex, shared):
+        args = [*codex, "app-server"] + (["proxy"] if shared else ["--stdio"])
+        self.process = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                        stderr=subprocess.DEVNULL, creationflags=HIDDEN)
+        self.messages = queue.Queue()
+        self.sequence = 0
+        self.owned = True
+        threading.Thread(target=self.read, daemon=True).start()
+
+    def read(self):
+        try:
+            for line in self.process.stdout:
+                try:
+                    msg = json.loads(line)
+                except ValueError:
+                    continue  # a stray warning line does not end the session
+                if "id" in msg or msg.get("method") == "turn/completed":
+                    self.messages.put(msg)
+        except (OSError, ValueError):
+            pass
+        finally:
+            self.messages.put(None)
+
+    def notify(self, method, params, **extra):
+        data = json.dumps(dict(method=method, params=params, **extra)) + "\n"
+        self.process.stdin.write(data.encode())
+        self.process.stdin.flush()
+
+    def call(self, method, params):
+        self.sequence += 1
+        self.notify(method, params, id=self.sequence)
+        deadline = time.monotonic() + 20
+        while True:
+            msg = self.messages.get(timeout=max(0, deadline - time.monotonic()))
+            if msg is None or "error" in msg or "method" in msg and "id" in msg:
+                raise ValueError("codex-unavailable")
+            if msg.get("id") == self.sequence:
+                return msg["result"]
+
+    def finish(self, tid, turn):
+        # Keep the stdio server alive until the real turn finishes, without
+        # blocking the scheduler or retaining any assistant text.
+        def wait():
+            try:
+                while (msg := self.messages.get()) is not None:
+                    p = msg.get("params", {})
+                    if p.get("threadId") == tid and p.get("turn", {}).get("id") == turn:
+                        break
+                    if "id" in msg and "method" in msg:
+                        break
+            finally:
+                self.close()
+        threading.Thread(target=wait).start()
+        limit = threading.Timer(30 * 60, self.close)
+        limit.daemon = True
+        limit.start()
+        self.owned = False
+
+    def close(self):
+        try:
+            self.process.stdin.close()
+        except OSError:
+            pass
+        try:
+            self.process.wait(5)
+        except subprocess.TimeoutExpired:
+            self.process.terminate()
+            self.process.wait(5)
+
+
+def surface(home, thread):
+    """The window recorded for a continuation this plugin prepared."""
+    try:
+        return json.loads((home / "pirten-handoff" / "successors" / (thread + ".json")).read_text(encoding="utf-8"))["surface"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def deliver(home, codex, file, target, prompt, claim, current):
+    locks = home / "thread-writer-locks"
+    lock = locks / (target.thread + ".lock")
+    pid = same_tab.codex_owner(lock)
+    # The visible CLI can only be used for an exclusively owned main thread.
+    if pid and target.cli and not target.parent and surface(home, target.thread) != "desktop" \
+            and same_tab.codex_owner(file) == pid:
+        same_tab.kernel.FreeConsole()
+        if not same_tab.kernel.AttachConsole(pid):
+            return "busy"
+        try:
+            def ready():
+                return current() and same_tab.codex_owner(file) == pid
+            if same_tab.input_status(pid, locks, lock, target.model, ready) or not claim():
+                return "busy"
+            sent = same_tab.submit(pid, locks, lock, target.model, prompt, ready)
+            return "submitted" if sent else "unconfirmed"
+        finally:
+            same_tab.kernel.FreeConsole()
+    rpc = AppServer(codex, bool(pid))
+    try:
+        return direct_review(rpc, target, prompt, claim, bool(pid))
+    finally:
+        if rpc.owned:
+            rpc.close()
+
+
+def config(folder):
+    plugins = json.loads((folder / "plugins.json").read_text(encoding="utf-8-sig"))
+    for plugin in plugins["plugins"]:
+        spec = plugin.get("spec", "")
+        if (Path(spec) != Path(__file__).resolve().parent and
+                not spec.lower().startswith("github:jliushi/magpie-pirten-turn-guard")):
+            continue
+        opts = plugin.get("options") or {}
+        providers = opts.get("providers", [opts["provider"]] if opts.get("provider") else [])
+        since = opts.get("reviewSince")
+        if (plugin.get("off") or plugin.get("disabled") or opts.get("idleReview") is not True or not isinstance(since, int)
+                or since <= 0 or not isinstance(providers, list)
+                or not all(isinstance(x, str) and x for x in providers)):
+            return
+        return since, set(providers), (opts.get("reviewRepo") or "").strip()
+
+
+def log(tid, status):
+    print(tid[-8:], status, flush=True)
+
+
+def scan(home, folder, settings, cache, now, send, active):
+    since, providers, override = settings
+    index = track_children(home, folder, settings, cache, now)
+    if not providers:
+        return
+    ledger = home / "pirten-handoff" / "reviews"
+    ledger.mkdir(parents=True, exist_ok=True)
+    children = cache["children"]
+    updates = {}
+    sent = 0
+    for tid, file in candidates(home, since):
+        try:
+            stamp = version(file)
+            if stamp == cache.get(tid) or now - stamp[1] // 1000000 < IDLE or now < cache.get(("retry", tid), 0):
+                continue
+            # A saved observation can never authorize a send. Verify the live
+            # history with the latest successful provider, including reroutes.
+            if index is None:
+                index = child_usage(folder, cache, usage_version(folder))
+            target = summarize(records(file), tid, index)
+            if version(file) != stamp:
+                continue
+            if not target:
+                # Magpie can append usage after the rollout has stopped changing.
+                continue
+            if target.provider not in providers or target.finished < since or not target.needs_review:
+                cache[tid] = stamp
+                continue
+            if now - target.finished < IDLE:
+                continue
+            if target.parent or tid in children:
+                child = children.get(tid, {})
+                if (not target.parent or child.get("parent") != target.parent
+                        or child.get("turn") != target.turn or child.get("state") != "completed"
+                        or child.get("unmatchedReplies") or child.get("provider") != target.provider):
+                    continue
+                updates[tid] = "changed"
+            repo = Path(override or target.cwd)
+            if (not repo.is_absolute() or str(repo).startswith("\\\\") or not repo.is_dir()
+                    or any(c in str(repo) for c in "\r\n\t\0")):
+                log(tid, "invalid-repo")
+                if target.parent:
+                    updates[tid] = "invalid-repo"
+                continue
+
+            def current():
+                return (active() and file.is_file() and version(file) == stamp
+                        and (tid, file) in candidates(home, since))
+
+            def submit(t, prompt, claim):
+                return send(file, t, prompt, claim, current)
+
+            if not current():
+                continue
+            status = assign(target, repo, ledger, current, submit)
+            if target.parent:
+                updates[tid] = status
+            if status in ("submitted", "already-sent", "unconfirmed"):
+                cache[tid] = stamp
+            elif status == "no-commit":
+                cache["retry", tid] = now + RETRY
+            log(tid, status)
+            sent += status in ("submitted", "unconfirmed")
+            if sent >= PER_PASS:
+                break
+        except (OSError, ImportError, EOFError, ValueError, KeyError, TypeError, AttributeError, queue.Empty,
+                sqlite3.Error, subprocess.SubprocessError) as exc:
+            log(tid, type(exc).__name__)
+            if tid in updates:
+                updates[tid] = "unavailable"
+    if any(children[k]["review"] != status for k, status in updates.items()):
+        for tid, status in updates.items():
+            children[tid]["review"] = status
+        write_tracking(home, settings, cache, now)
+
+
+def main():
+    home = Path(os.getenv("CODEX_HOME") or Path.home() / ".codex").resolve()
+    folder = Path.home() / ".config" / "magpie"
+    codex = sys.argv[1:]
+    cache = {}
+
+    def send(*args):
+        return deliver(home, codex, *args)
+
+    # The hook owns the pipe. A stopped/reloaded plugin cannot leave an
+    # independent scheduler behind. Re-read the saved switch before writing.
+    for line in sys.stdin:
+        try:
+            settings = config(folder)
+            if not settings or line.strip() != str(settings[0]):
+                print("stopped", flush=True)
+                return
+            now = int(time.time() * 1000)
+            if codex:
+                scan(home, folder, settings, cache, now, send, lambda: config(folder) == settings)
+            else:
+                track_children(home, folder, settings, cache, now)
+        except (OSError, ValueError, TypeError, KeyError, sqlite3.Error) as exc:
+            log("worker", type(exc).__name__)
+        print("ready", flush=True)
+
+
+if __name__ == "__main__":
+    main()

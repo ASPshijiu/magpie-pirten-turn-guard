@@ -48,7 +48,8 @@ const knownBuilds = new Set([
   '2e575fada63c8ffad25f351e6b88232e8c11dcc3cce0217e9b7960623d8e80df',
   'b65c5e0c0e809a48b23ec23edf71c7a4012251f00d308b7ed56985e89e495e32',
   '545d66adbb72720591c387a6eae84d3cb8fe23c98e591f45116465848eb6d509',
-  '8a3593f8f12bb63dc055b70c888e78719d06655506fd52debfd50eff6e553723'
+  '8a3593f8f12bb63dc055b70c888e78719d06655506fd52debfd50eff6e553723',
+  'd0051747f5dee05996a12578f9912713940a7fd91faa9af17eab8fc901bab914'
 ])
 async function upgradeKnownBuild(pkg) {
   const files = ['package.json', ...pkg.files]
@@ -60,8 +61,8 @@ async function upgradeKnownBuild(pkg) {
     const info = await lstat(file).catch(error => {
       if (error.code !== 'ENOENT') throw error
     })
-    // 旧版清单不含 Belay 入口，校验原有全部文件后才添加新模块。
-    if (!info && ['belay.mjs','belay-sync.mjs'].includes(name) && updates.length) {
+    // 旧版清单不含新增模块，校验原有全部文件后才添加新模块。
+    if (!info && ['belay.mjs','belay-sync.mjs','successor.mjs','stop.mjs','idle_review.py'].includes(name) && updates.length) {
       updates.unshift({file,next:await readFile(path.join(source,name))})
       continue
     }

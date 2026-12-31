@@ -5,8 +5,8 @@ import { appendFile, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'n
 import os from 'node:os'
 import path from 'node:path'
 import { branchPrompt, candidate, cleanupReadBrief, promptFor } from '../handoff.mjs'
-import { followUsage } from '../pirten.hooks.mjs'
-import { helperResult, launchHandoff, launchPending, recoverWaiting, terminalArgs, transfer } from '../launch.mjs'
+import { followUsage, handoffDelay } from '../pirten.hooks.mjs'
+import { helperResult, launchHandoff, launchPending, recoverFocus, recoverWaiting, transfer } from '../launch.mjs'
 
 const time = new Date(2026, 0, 1, 12)
 const stamp = time.getTime().toString(16).padStart(12, '0')
@@ -16,7 +16,9 @@ const row = {
   model: 'gpt-6.3-astra', provider: 'pirten', ep: '/v1/responses',
   status: 400, upstream_status: 400, client_ip: '127.0.0.1'
 }
-const request = candidate(row, +time, row.provider)
+const event = candidate(row, +time, row.provider)
+// These tests cover typing /new; successor.test.mjs covers the queued handoff.
+const request = {...event, queue: false}
 const limit = 'pirten: 本会话累计调用已达 100 次上限，请新开会话继续（前面已合格记录不受影响）'
 const record = (type, payload) => JSON.stringify({timestamp: time, type, payload}) + '\n'
 const user = text => record('response_item', {type: 'message', role: 'user', content: [{type: 'input_text', text}]})
@@ -59,6 +61,16 @@ test('Only recent local Codex rejections from the selected supplier qualify', ()
   assert.equal(candidate(row, +time + 61000, row.provider), undefined)
 })
 
+test('The elapsed usage poll counts toward the wait, including saved delay preferences', () => {
+  const ended = request.ended
+  for (const seconds of [undefined, 1, 3, 5, 10, 30]) {
+    const delay = (seconds || 1) * 1000
+    assert.equal(handoffDelay(ended, seconds, ended + 870), delay - 870)
+    assert.equal(handoffDelay(ended, seconds, ended + delay + 100), 0)
+    assert.equal(handoffDelay(ended, seconds, ended - 200), delay)
+  }
+})
+
 test('Start at EOF, handle split writes, ignore success and malformed records', async t => {
   const {home} = await fixture(t)
   const file = path.join(home, 'usage.jsonl')
@@ -72,7 +84,7 @@ test('Start at EOF, handle split writes, ignore success and malformed records', 
   await appendFile(file, line.slice(30))
   await read(+time, row.provider)
   await read(+time, row.provider)
-  assert.deepEqual(found, [request])
+  assert.deepEqual(found, [event])
 })
 
 test('Selected supplier can hand off its own model or the original routing group', async t => {
@@ -87,15 +99,14 @@ test('Selected supplier can hand off its own model or the original routing group
     const read = followUsage(usage, event => found.push(event))
     await appendFile(usage, [row, rejected].map(value => JSON.stringify(value) + '\n').join(''))
     await read(+time, 'alternate')
-    assert.deepEqual(found, [{...request, provider: 'alternate', model}])
+    assert.deepEqual(found, [{...event, provider: 'alternate', model}])
 
     const alternateLimit = limit.replace('pirten: ', '')
     await writeFile(file, log + ended('HTTP 400: invalid request'))
-    assert.equal(await transfer(home, found[0], () => assert.fail('unexpected launch')), 'skipped')
+    assert.equal(await transfer(home, {...found[0], queue: false}, () => assert.fail('unexpected launch')), 'skipped')
     await writeFile(file, log + ended(alternateLimit))
-    assert.equal(await transfer(home, found[0], (turn, brief, saved) => {
-      const args = terminalArgs(turn, brief, saved, ['codex.exe'])
-      assert.equal(args[args.indexOf('-m') + 1], model)
+    assert.equal(await transfer(home, {...found[0], queue: false}, turn => {
+      assert.equal(turn.model, model)
     }), 'launched')
   }
 })
@@ -104,7 +115,7 @@ test('p2 can require a new session at the 250K context limit before 100 calls', 
   const model = 'p2/gpt-6.2-sol'
   const {home, file, log} = await fixture(t, model)
   const message = 'p2: 当前会话上下文已接近 250K 上限，请直接新开一个会话继续（此前已完成的轮次会自动保留计入通过率） (HTTP 400, invalid_request_error)'
-  const rejected = candidate({...row, provider:'p2', req:model}, +time, 'p2')
+  const rejected = {...candidate({...row, provider:'p2', req:model}, +time, 'p2'), queue: false}
   await writeFile(file, log + ended('p2: 当前会话上下文已接近 250K 上限'))
   assert.equal(await transfer(home, rejected, () => assert.fail('unexpected launch')), 'skipped')
   await writeFile(file, log + ended(message))
@@ -126,13 +137,8 @@ test('Concurrent and repeated events produce one launch, with a local brief only
     assert.equal(brief.user[0].text, '继续检查，不要推送')
     assert.deepEqual(brief.files, ['main.ts'])
     assert.equal(brief.lastTool.resultLine, 9)
-    const args = terminalArgs(turn, brief, file, ['codex.exe'])
-    assert.equal(args[args.indexOf('-C') + 1], home)
-    assert.equal(args.at(-1), promptFor(id, file))
-    assert.equal(args.includes(branchPrompt), false)
-    assert.equal(args.join(' ').includes('不要推送'), false)
-    assert.ok(args.includes('workspace-write') && args.includes('on-request') && args.includes(request.model))
-    assert.throws(() => terminalArgs(turn, {...brief, cwd:home+';x'}, file, ['codex.exe']))
+    assert.equal(turn.model, request.model)
+    assert.equal(promptFor(id, file).includes('不要推送'), false)
   }
   const results = await Promise.all([transfer(home, request, launch), transfer(home, request, launch)])
   assert.deepEqual(results.sort(), ['duplicate','launched'])
@@ -174,15 +180,16 @@ test('Only a delayed command completion from the failed turn may follow the limi
 
 test('A command finishing during the console wait refreshes the pending brief once', async t => {
   const {home, file} = await fixture(t)
-  let attempts = 0
+  let attempts = 0, clock = 0
   const run = (turn, brief, saved, options) => launchPending(turn, brief, saved, options, async () => {
     if (++attempts === 1) {
+      clock += 1800 // command completion arrives after the short terminal retry window
       await appendFile(file, lateCommand('task', -1))
       return 'session-changed'
     }
     assert.equal(JSON.parse(await readFile(saved, 'utf8')).lastCommand.exitCode, -1)
     return 'same-tab'
-  }, async () => {})
+  }, async () => {}, () => clock)
   assert.equal(await transfer(home, request, run), 'same-tab')
   assert.equal(attempts, 2)
 })
@@ -299,9 +306,8 @@ test('a branch question without an automatic handoff remains a user requirement'
 
 test('Use current tab by default. Never duplicate an in-progress switch or overwrite a draft', async t => {
   const {home} = await fixture(t)
-  const separate = () => assert.fail('unexpected new tab')
   const current = code => (turn, brief, saved, options) => {
-    return launchHandoff(turn, brief, saved, options, async () => code, separate)
+    return launchHandoff(turn, brief, saved, options, async () => code)
   }
   assert.equal(await transfer(home, request, current(11)), 'busy')
   assert.equal(await transfer(home, request, current(25)), 'composer-not-focused')
@@ -312,75 +318,196 @@ test('Use current tab by default. Never duplicate an in-progress switch or overw
   assert.equal(await transfer(home, request, current(helperResult(35, 'pirten-win32=5'))), 'terminal-io-write-5')
   assert.equal(await transfer(home, request, current(helperResult(37, 'pirten-win32=5\r\n'))), 'terminal-io-cursor-5')
   assert.equal(helperResult(37, 'unexpected diagnostic'), 'terminal-io-cursor')
+  assert.equal(helperResult(17, 'pirten-focus=42'), 17)
+  assert.equal(helperResult(17, 'pirten-check=paste-19\npirten-focus=42'), 17)
+  assert.equal(helperResult(17, 'pirten-focus=0'), 17)
   assert.equal(await transfer(home, request, current(1)), 'helper-exit-1')
   await assert.rejects(transfer(home, request, current(12)), /same-tab-incomplete/)
   assert.equal(await transfer(home, request, current(0)), 'same-tab')
   assert.equal(await transfer(home, request, current(0)), 'duplicate')
 })
 
-test('Only explicit new-tab mode can start another terminal after the original closes', async t => {
-  const {home, turn} = await fixture(t)
-  const brief = {source: id, cwd: home}
-  let count = 0
-  const separate = () => { count++ }
-  const unexpected = () => assert.fail('unexpected switch')
-  assert.equal(await launchHandoff(turn, brief, 'brief.json', {tabMode:'new'}, unexpected, separate), 'new-tab')
-  assert.equal(await launchHandoff(turn, brief, 'brief.json', {tabMode:'same'}, () => 10, separate), 'terminal-unavailable')
-  assert.equal(count, 1)
-})
-
-test('A verified background limit opens just one tab with the same source, model and cwd', async t => {
-  const {home} = await fixture(t)
-  const opened = []
-  const writer = path.join(home, 'thread-writer-locks', id + '.lock')
-  await mkdir(path.dirname(writer))
-  await writeFile(writer, '')
-  const fallback = (turn, brief, file, options) =>
-    launchHandoff(turn, brief, file, options, () => 28, (turn, brief, file, ask) => {
-      opened.push(terminalArgs(turn, brief, file, ['codex.exe'], ask))
+test('The original tab waits for focus, including on helper code 28', async () => {
+  for (const code of [20, 21, 22, 23, 25, 28, 29, 'terminal-io-before-read-6']) {
+    let clock = 0, attempts = 0, sent = 0
+    const options = {current: () => true}
+    const run = (...args) => launchHandoff(...args, () => {
+      attempts++
+      if (clock >= 2000) {
+        sent++
+        return 0
+      }
+      clock += 1200
+      return code
     })
-  const [a, b] = await Promise.all([transfer(home, request, fallback), transfer(home, request, fallback)])
-  assert.deepEqual([a,b].sort(), ['background-tab', 'duplicate'])
-  assert.equal(opened.length, 1)
-  const args = opened[0]
-  assert.equal(args[args.indexOf('-C') + 1], home)
-  assert.equal(args[args.indexOf('-m') + 1], request.model)
-  assert.equal(args.at(-1), promptFor(id, path.join(home, 'pirten-handoff', id, 'brief.json')))
-  assert.equal(await transfer(home, request, fallback), 'duplicate')
-})
-
-test('A helper that already claimed the first key also blocks a separate tab', async t => {
-  for (const tabMode of ['same', 'new']) {
-    const {home} = await fixture(t)
-    const writer = path.join(home, 'thread-writer-locks', id + '.lock')
-    await mkdir(path.dirname(writer))
-    await writeFile(writer, '')
-    let opened = 0
-    const result = await transfer(home, {...request, tabMode}, async (turn, brief, file, options) => {
-      const marker = path.join(path.dirname(file), 'launch.unsent')
-      await rm(marker) // Simulate a surviving helper taking the marker first.
-      return launchHandoff(turn, brief, file, options, () => 28, () => { opened++ })
-    })
-    assert.equal(result, 'duplicate')
-    assert.equal(opened, 0)
-    assert.equal(await transfer(home, request, () => assert.fail('claimed')), 'duplicate')
+    const result = await launchPending({}, {}, '', options, run, ms => { clock += ms }, () => clock)
+    assert.equal(result, 'same-tab')
+    assert.ok(attempts > 1)
+    assert.equal(sent, 1)
   }
 })
 
-test('Cancel the background launch when the source closes, changes or a new request arrives', async t => {
-  const {home, file} = await fixture(t)
-  const writer = path.join(home, 'thread-writer-locks', id + '.lock')
-  const run = async (act, active) => transfer(home, {...request, active}, (turn, brief, saved, options) =>
-    launchHandoff(turn, brief, saved, options, async () => {
-      await act()
-      return 28
-    }, () => assert.fail('must not open a new tab')))
-  assert.equal(await run(() => {}), 'session-changed')
-  await mkdir(path.dirname(writer))
-  await writeFile(writer, '')
-  let active = true
-  assert.equal(await run(() => { active = false }, () => active), 'session-changed')
-  assert.equal(await run(() => appendFile(file, started)), 'session-changed')
+test('After /new, six more writers at paste never cause duplicate or a second launch',
+    {skip: process.platform !== 'win32'}, async t => {
+  // Dec 30 18:26/18:28. Exercise claim_typing and claimed against the SAME
+  // temporary file. TerminalReplay intercepts the console, clock and every key.
+  const {home} = await fixture(t)
+  await writeFile(path.join(home, 'config.toml'), 'model_provider="magpie"\nmodel=' + JSON.stringify(request.model))
+  const locks = path.join(home, 'thread-writer-locks')
+  await mkdir(locks)
+  await writeFile(path.join(locks, id + '.lock'), '')
+  const script = String.raw`
+import io, json, sys
+from pathlib import Path
+from unittest.mock import Mock, patch
+sys.path.insert(0, sys.argv[1])
+import test_same_tab as replay
+tab = replay.tab
+saved, replay.MODEL, prompt = Path(sys.argv[2]), sys.argv[3], sys.argv[4]
+home = saved.parents[2]
+locks = home / "thread-writer-locks"
+unsent = saved.with_name("launch.unsent")
+env = {"PIRTEN_GUARD_PROVIDER": "pirten", "PIRTEN_GUARD_UNSENT": str(unsent)}
+case = replay.TerminalReplay()
+case.setUp()
+try:
+    case.picker = None
+    def send(pid, text):
+        assert not unsent.exists()
+        case.send(pid, text)
+        if len(case.sent) == 2:
+            (locks / case.new.name).touch()
+            case.frame = case.welcome(str(home))
+        if text == prompt:
+            case.frame = case.welcome(str(home), "› " + prompt)
+    def screen(expected=None):
+        if len(case.sent) == 2:
+            # The first replacement check already enumerated the outgoing writer.
+            for i in range(3, 9):
+                (locks / ("01234567-89aa-7000-8000-00000000000%d.lock" % i)).touch()
+        return case.frame
+    diagnostic = io.StringIO()
+    with patch.object(tab, "kernel", Mock()), patch.dict(tab.os.environ, env, clear=True), \
+         patch.object(tab.time, "time", create=True, return_value=1000), \
+         patch.object(tab, "send", send), patch.object(tab, "screen", screen), \
+         patch.object(tab.sys, "stderr", diagnostic):
+        code = tab.main(saved, replay.MODEL, prompt)
+    print(json.dumps([code, diagnostic.getvalue(), case.sent]))
+finally:
+    case.doCleanups()
+`
+  const forbidden = () => assert.fail('unexpected launch')
+  const keys = []
+  const run = (turn, brief, saved, options) => launchHandoff(turn, brief, saved, options, () => {
+    assert.equal(keys.length, 0, 'restarted the helper after /new')
+    const child = spawnSync('py', ['-3', '-I', '-B', '-c', script, import.meta.dirname, saved, turn.model, promptFor(id, saved)],
+      {encoding:'utf8', windowsHide:true, timeout:10000})
+    assert.equal(child.status, 0, child.stderr)
+    const [code, diagnostic, sent] = JSON.parse(child.stdout)
+    keys.push(...sent)
+    assert.equal(options.claimed(), true)
+    return helperResult(code, diagnostic)
+  })
+  const launch = (...args) => launchPending(...args, run, async () => {}, () => 0)
+  const result = await transfer(home, request, launch)
+  assert.equal(result, 'same-tab')
+  const root = path.join(home, 'pirten-handoff')
+  assert.deepEqual(keys, ['/new', '\r', promptFor(id, path.join(root, id, 'brief.json')), '\r'])
+  for (const file of [path.join(id, 'launch.unsent'), id + '.focus.json', id + '.waiting.json']) {
+    await assert.rejects(readFile(path.join(root, file)), {code:'ENOENT'})
+  }
+  assert.equal(await transfer(home, request, forbidden), 'duplicate')
+})
+
+test('A post-key diagnostic cannot re-enter the pre-key focus wait', async t => {
+  for (const [code, check, expected] of [[17, 'paste-19', 'handoff-text-unconfirmed'],
+    [17, 'enter-19', 'handoff-text-unconfirmed'], [14, '', 'new-command-changed']]) {
+    const {home} = await fixture(t)
+    const forbidden = () => assert.fail('retried after a key')
+    const run = (turn, brief, saved, options) => launchHandoff(turn, brief, saved, options, async () => {
+      await rm(path.join(path.dirname(saved), 'launch.unsent'))
+      return helperResult(code, (check ? 'pirten-check=' + check + '\r\n' : '') + 'pirten-focus=42\r\n')
+    })
+    const result = await transfer(home, request, (...args) =>
+      launchPending(...args, run, forbidden, () => 0))
+    assert.equal(result, expected)
+  }
+})
+
+test('A blocked original tab stops on takeover or timeout and leaves its brief for recovery', async t => {
+  for (const takeover of [true, false]) {
+    const {home, file} = await fixture(t)
+    const writer = path.join(home, 'thread-writer-locks', id + '.lock')
+    await mkdir(path.dirname(writer))
+    await writeFile(writer, '')
+    let attempts = 0, clock = 0
+    const run = (...args) => launchHandoff(...args, () => { attempts++; return 28 })
+    const wait = async ms => {
+      clock += ms
+      if (takeover) await appendFile(file, started)
+    }
+    const result = await transfer(home, request, (...args) =>
+      launchPending(...args, run, wait, () => clock))
+    assert.equal(result, takeover ? 'session-changed' : 'same-tab-not-ready')
+    if (takeover) assert.equal(attempts, 1)
+    else assert.ok(clock > 280000 && clock <= 300000)
+    const dir = path.join(home, 'pirten-handoff', id)
+    assert.equal(JSON.parse(await readFile(path.join(dir, 'brief.json'), 'utf8')).source, id)
+    for (const name of ['launch.lock', 'launch.unsent']) {
+      await assert.rejects(readFile(path.join(dir, name)), {code:'ENOENT'})
+    }
+  }
+})
+
+test('A changed route waits in the original tab without typing', {skip: process.platform !== 'win32'}, async t => {
+  // The welcome page can show the same model name on two different routes.
+  // Use the real helper's decision with an isolated home and a fake console.
+  const script = [
+    'import json, sys',
+    'from pathlib import Path',
+    'from unittest.mock import Mock, patch',
+    'sys.path.insert(0, sys.argv[1])',
+    'from test_same_tab import TerminalReplay, tab',
+    'case = TerminalReplay()',
+    'case.setUp()',
+    'try:',
+    '    case.picker = None',
+    '    with patch.object(tab, "kernel", Mock()), patch.dict(tab.os.environ, {}, clear=True):',
+    '        code = tab.main(Path(sys.argv[2]), sys.argv[3], sys.argv[4])',
+    '    print(json.dumps([code, len(case.sent)]))',
+    'finally:',
+    '    case.doCleanups()'
+  ].join('\n')
+  for (const model of ['original/gpt-6.3-astra', 'group/coding']) {
+    const {home} = await fixture(t, model)
+    await writeFile(path.join(home, 'config.toml'), 'model_provider="magpie"\nmodel="default/gpt-6.3-astra"')
+    await mkdir(path.join(home, 'thread-writer-locks'))
+    await writeFile(path.join(home, 'thread-writer-locks', id + '.lock'), '')
+    const original = candidate({...row, req: model}, +time, row.provider)
+    const run = (turn, brief, file, options) => launchHandoff(turn, brief, file, options, () => {
+      const child = spawnSync('py', ['-3', '-I', '-B', '-c', script, import.meta.dirname, file, turn.model, promptFor(id, file)],
+        {encoding:'utf8', windowsHide:true, timeout:10000})
+      assert.equal(child.status, 0, child.stderr)
+      const [code, keys] = JSON.parse(child.stdout)
+      assert.equal(keys, 0)
+      return code
+    })
+    assert.equal(await transfer(home, {...original, queue: false}, run), 'same-tab-not-ready')
+  }
+})
+
+test('A helper that already claimed the first key blocks every later attempt', async t => {
+  const {home} = await fixture(t)
+  let attempts = 0
+  const result = await transfer(home, request, (turn, brief, file, options) => launchPending(turn, brief, file, options,
+    async () => {
+      attempts++
+      await rm(path.join(path.dirname(file), 'launch.unsent')) // A surviving helper takes the marker first.
+      return 'composer-not-focused'
+    }, async () => {}))
+  assert.equal(result, 'duplicate')
+  assert.equal(attempts, 1)
+  assert.equal(await transfer(home, request, () => assert.fail('claimed')), 'duplicate')
 })
 
 test('Draft and layout waits keep the lock, cancel on activity and never retry after key input', async t => {
@@ -418,26 +545,18 @@ test('A completed handoff receipt survives a waiting job and prevents another la
     launchHandoff(turn, brief, saved, options, async () => {
       await writeFile(lock, receipt)
       return 28
-    }, () => assert.fail('already received')))
-  assert.equal(result, 'session-changed')
+    }))
+  assert.equal(result, 'same-tab-not-ready')
   assert.equal(await readFile(lock, 'utf8'), receipt)
   assert.equal(await transfer(home, request, () => assert.fail('already completed')), 'duplicate')
 })
 
-test('only an explicit boolean enables the branch question in either launch mode', async t => {
-  const {home, turn} = await fixture(t)
-  const brief = {source: id, cwd: home}
+test('only an explicit boolean enables the branch question', async t => {
+  const {turn} = await fixture(t)
   for (const askBranch of [undefined, false, 'true', true]) {
-    for (const tabMode of ['same', 'new']) {
-      const seen = []
-      const capture = (turn, brief, file, value) => { seen.push(value); return 0 }
-      await launchHandoff(turn, brief, 'brief.json', {tabMode, askBranch}, capture, capture)
-      assert.deepEqual(seen, [askBranch === true])
-    }
-    const args = terminalArgs(turn, brief, 'brief.json', ['codex.exe'], askBranch)
-    assert.equal(args.filter(value => value === promptFor(id, 'brief.json')).length, 1)
-    assert.equal(args.includes(branchPrompt), askBranch === true)
-    assert.equal(args.some(value => value.endsWith('same_tab.py')), askBranch === true)
+    const seen = []
+    await launchHandoff(turn, {source: id}, 'brief.json', {askBranch}, (turn, brief, file, value) => { seen.push(value); return 0 })
+    assert.deepEqual(seen, [askBranch === true])
   }
 })
 
@@ -568,26 +687,112 @@ test('A lock left by a restarted host is reclaimed only when no key was ever sen
   }
 })
 
-test('A screen that stays unconfirmed ends in one separate tab, whatever the reason', async t => {
-  for (const [status, closed, expected] of [
-    ['layout-unrecognized', false, 'background-tab'],
-    ['composer-not-focused', false, 'background-tab'],
-    ['limit-not-visible', false, 'background-tab'],
-    ['terminal-io-before-read-6', false, 'background-tab'],
-    ['composer-not-empty', false, 'composer-not-empty'], // the user is writing
-    ['layout-unrecognized', true, 'layout-unrecognized'] // the source was closed
-  ]) {
-    const {home} = await fixture(t)
-    if (!closed) {
-      const writer = path.join(home, 'thread-writer-locks', id + '.lock')
-      await mkdir(path.dirname(writer))
-      await writeFile(writer, '')
+test('Replaying a draft followed by an unreadable screen never assumes the draft was cleared', async () => {
+  let clock = 0
+  const result = await launchPending({}, {}, '', {current: () => true},
+    () => clock ? 'layout-unrecognized' : 'composer-not-empty',
+    ms => { clock += ms }, () => clock)
+  assert.equal(result, 'layout-unrecognized')
+})
+
+test('A verified idle limit stays pending past five minutes, then continues exactly once in place', async () => {
+  let clock = 0, keys = 0, checks = 0, hiccups = 0
+  const options = {current: () => true}
+  const run = (...args) => launchHandoff(...args, () => {
+    checks++
+    if (clock >= 345000 && !hiccups) {
+      hiccups++
+      return 29 // transient attach failure after five minutes
     }
-    let clock = 0, opened = 0
-    const run = (turn, brief, saved, options) => launchPending(turn, brief, saved, options, () => status,
-      async delay => { clock += delay }, () => clock, () => { opened++ })
-    assert.equal(await transfer(home, request, run), expected, status)
-    assert.equal(opened, expected === 'background-tab' ? 1 : 0, status)
-    if (opened) assert.equal(await transfer(home, request, () => assert.fail('duplicate')), 'duplicate')
+    if (clock < 8 * 60000 + 19000) return helperResult(25, 'pirten-frame=-1,36,3 footer 42\n')
+    assert.equal(options.focusPid, 42)
+    keys++
+    return 0
+  })
+  const status = await launchPending({}, {}, '', options, run, ms => {
+    assert.ok(clock < 550000)
+    clock += ms
+  }, () => clock)
+  assert.equal(status, 'same-tab')
+  assert.equal(keys, 1)
+  assert.equal(hiccups, 1)
+  assert.ok(checks < 45)
+})
+
+test('A draft, changed writer or takeover stops a prolonged focus wait without key input', async () => {
+  for (const end of ['draft','pid','takeover']) {
+    let clock = 0
+    const options = {current: () => clock < 330000 || end !== 'takeover'}
+    const run = (...args) => launchHandoff(...args, () => {
+      if (clock >= 330000 && end === 'draft') return 22
+      const pid = clock >= 330000 ? 43 : 42
+      return helperResult(25, 'pirten-frame=-1,36,3 footer ' + pid + '\n')
+    })
+    const result = await launchPending({}, {}, '', options, run, ms => {
+      assert.ok(clock < 400000)
+      clock += ms
+    }, () => clock)
+    assert.equal(result, end === 'draft' ? 'composer-not-empty' : 'session-changed')
+    assert.ok(clock >= 330000)
+  }
+  for (const text of ['pirten-frame=-1,36,3 footer 0', 'arbitrary 42', 'pirten-frame=-1,36,3 footer 42\nsecret']) {
+    assert.equal(helperResult(25, text), 25)
+  }
+})
+
+test('Reload can resume only the original unsent focus wait, never a draft, changed turn or completed /new', async t => {
+  const dead = String(spawnSync(process.execPath, ['-e', ''], {windowsHide:true}).pid)
+  const providers = new Set([row.provider])
+  for (const end of ['ready', 'started', 'claimed', 'closed', 'user', 'wrong-turn']) {
+    const {home, file} = await fixture(t)
+    const writer = path.join(home, 'thread-writer-locks', id + '.lock')
+    await mkdir(path.dirname(writer))
+    await writeFile(writer, '')
+    const root = path.join(home, 'pirten-handoff')
+    const marker = path.join(root, id + '.focus.json')
+    const lock = path.join(root, id, 'launch.lock')
+    const unsent = path.join(root, id, 'launch.unsent')
+    const original = request
+    let focus
+    // Capture the real pre-key files at the first sleep, then simulate host exit.
+    await transfer(home, original, async (turn, brief, saved, options) => {
+      await options.saveFocus(42)
+      focus = JSON.parse(await readFile(marker, 'utf8'))
+      assert.deepEqual(await recoverFocus(home, providers), [], 'owner alive')
+      assert.equal(focus.pid, 42)
+      assert.equal(focus.turn, 'task')
+      assert.equal(focus.owner, String(process.pid))
+      return 'composer-not-focused'
+    })
+    await assert.rejects(readFile(marker), {code:'ENOENT'})
+    await writeFile(lock, dead)
+    focus.owner = dead
+    if (end === 'wrong-turn') focus.turn = 'other'
+    await writeFile(marker, JSON.stringify(focus))
+    if (end !== 'claimed') await writeFile(unsent, '')
+    if (end === 'closed') await rm(writer)
+    if (end === 'user') await appendFile(file, started)
+    assert.deepEqual(await recoverFocus(home, new Set(['other'])), [])
+    const pending = await recoverFocus(home, providers)
+    if (end === 'claimed' || end === 'closed') {
+      assert.deepEqual(pending, [])
+      continue
+    }
+    assert.equal(pending.length, 1)
+    if (end === 'started') await rm(unsent)
+    let launches = 0
+    const run = async (turn, brief, saved, options) => {
+      assert.equal(options.focusPid, 42)
+      assert.equal(await readFile(unsent, 'utf8'), '')
+      launches++
+      await rm(unsent)
+      return 'same-tab'
+    }
+    const resume = {...pending[0], queue: false}
+    const result = await transfer(home, resume, run)
+    assert.equal(result, {ready:'same-tab', started:'duplicate', user:'skipped', 'wrong-turn':'session-changed'}[end])
+    assert.equal(launches, end === 'ready' ? 1 : 0)
+    if (end === 'ready') assert.deepEqual(await recoverFocus(home, providers), [])
+    if (end === 'started') await assert.rejects(readFile(unsent), {code:'ENOENT'})
   }
 })

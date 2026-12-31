@@ -1,11 +1,13 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { candidate, findRollout, readHandoff } from '../handoff.mjs'
 import { onProvider } from '../privacy.middleware.mjs'
-import { transfer } from '../launch.mjs'
+import { helperResult, launchHandoff, launchPending, transfer } from '../launch.mjs'
+import { followUsage, handoffDelay } from '../pirten.hooks.mjs'
 
 const codexHome = process.env.CODEX_HOME || path.join(os.homedir(), '.codex')
 const usageFile = path.join(os.homedir(), '.config', 'magpie', 'usage.jsonl')
@@ -63,7 +65,7 @@ function serialize(records) {
   return records.map(record => JSON.stringify(record)).join('\n') + '\n'
 }
 
-async function replay(row, expected, checkDuplicate) {
+async function replay(row, expected, checkDuplicate, checkLaunch) {
   const label = row.session.slice(0, 8) + ' ' + row.t
   const ended = Date.parse(row.t) + Number(row.ms)
   const request = candidate(row, ended, row.provider)
@@ -82,6 +84,11 @@ async function replay(row, expected, checkDuplicate) {
     const result = await readHandoff(codexHome, file, request)
     assert.equal(Boolean(result), expected, label)
     if (expected) {
+      // Ensure the faster default still waits for the actual Codex stop
+      // record, including when usage.jsonl was read late in a poll cycle.
+      const stop = Date.parse(result.brief.stoppedAt)
+      const poll = ended + 900
+      assert.ok(poll + handoffDelay(ended, undefined, poll) >= stop, label + ' 接续早于错误落盘')
       assert.equal(result.brief.parent, parent, label)
       const edits = records.filter(r => r.type === 'event_msg' && r.payload.type === 'item_completed' &&
         r.payload.item?.type === 'FileChange' && r.payload.item.status === 'completed')
@@ -92,11 +99,15 @@ async function replay(row, expected, checkDuplicate) {
     }
     // A receipt is bound to the original cwd. Only standalone launches can
     // be moved to an empty directory without changing their chain of trust.
-    if (parent && expected) return false
+    if (parent && expected) {
+      assert.ok(!checkLaunch, 'expected a standalone source for the full console replay')
+      return false
+    }
     for (const record of records) {
       if (record.type === 'session_meta' || record.type === 'turn_context') record.payload.cwd = root
     }
     await writeFile(file, serialize(records))
+    if (checkLaunch) return await checkLaunch(root, request, result)
     let launches = 0
     const launch = async (turn, brief, saved) => {
       launches++
@@ -107,14 +118,94 @@ async function replay(row, expected, checkDuplicate) {
       assert.equal(Object.hasOwn(stored, 'sourceLog'), false)
       return 'launched'
     }
-    assert.equal(await transfer(root, request, launch), expected ? 'launched' : 'skipped', label)
-    if (checkDuplicate) assert.equal(await transfer(root, request, launch), 'duplicate', label)
+    assert.equal(await transfer(root, {...request, queue: false}, launch), expected ? 'launched' : 'skipped', label)
+    if (checkDuplicate) assert.equal(await transfer(root, {...request, queue: false}, launch), 'duplicate', label)
     assert.equal(launches, expected ? 1 : 0, label)
     return true
   } finally {
     await rm(root, {recursive:true, force:true})
   }
 }
+
+async function replayFocus(t, sample, label, recoverAt) {
+  const row = failures.find(r => r.session.startsWith(sample) && /100\s*轮上限/.test(r.err))
+  assert.ok(row, 'missing ' + label + ' original-tab sample')
+  // Both logs recorded -1,36,3. Use the real gateway/turn and simulate the
+  // unrecorded footer until focus returns (17:17:17 screenshot for 17:08:58).
+  const script = `
+import io, json, sys
+from pathlib import Path
+from unittest.mock import Mock, patch
+sys.path.insert(0, sys.argv[1])
+import test_same_tab as replay
+tab = replay.tab
+saved = Path(sys.argv[2])
+brief = json.loads(saved.read_text(encoding="utf-8"))
+replay.MODEL = sys.argv[3]
+case = replay.TerminalReplay()
+case.setUp()
+try:
+    case.picker = None
+    case.time = int(sys.argv[4]) / 1000
+    prompt = "【Pirten 自动接续 " + saved.parent.name + "】离线回放"
+    rows = [""] * 33 + [sys.argv[5], "", replay.EMPTY]
+    footer = ["", "  GPT-6.3 Astra · pirten xhigh fast · D:/demo 排查Pirten插件未生效及未接续原因",
+              "  ← for agents · ? for shortcuts            ⚠ 1 warning · f2 to view"]
+    def frame(expected=None):
+        if case.sent:
+            return case.frame
+        status = footer if case.time * 1000 >= int(sys.argv[6]) else [*footer[:2], "unknown"]
+        return tab.composer_frame(2, rows, status, False)
+    def send(pid, text):
+        case.send(pid, text)
+        if case.sent == ["/new", chr(13)]:
+            locks = saved.parents[2] / "thread-writer-locks"
+            (locks / (saved.parent.name + ".lock")).unlink()
+            (locks / case.new.name).touch()
+            case.frame = case.welcome(brief["cwd"])
+    env = {"PIRTEN_GUARD_UNSENT": str(saved.with_name("launch.unsent")), "PIRTEN_GUARD_PID": sys.argv[7]}
+    diagnostic = io.StringIO()
+    with patch.object(tab, "kernel", Mock()), patch.object(tab, "screen", side_effect=frame), \\
+         patch.object(tab.sys, "stderr", diagnostic), patch.object(tab, "send", side_effect=send), \\
+         patch.dict(tab.os.environ, env, clear=True):
+        code = tab.main(saved, replay.MODEL, prompt)
+    assert case.sent == ([] if code else ["/new", chr(13), prompt, chr(13)]), (code, len(case.sent))
+    print(json.dumps([code, round(case.time * 1000), len(case.sent), diagnostic.getvalue()]))
+finally:
+    case.doCleanups()
+`
+  await replay(row, true, false, async (root, request) => {
+    await writeFile(path.join(root, 'config.toml'), 'model_provider="magpie"\nmodel=' + JSON.stringify(request.model))
+    await mkdir(path.join(root, 'thread-writer-locks'))
+    await writeFile(path.join(root, 'thread-writer-locks', request.id + '.lock'), '')
+    let clock = 0
+    const checks = []
+    const consoleReplay = (turn, brief, saved, options) => launchHandoff(turn, brief, saved, options, () => {
+      const [code, ms, keys, diagnostic] = JSON.parse(execFileSync('py',
+        ['-3', '-I', '-B', '-c', script, import.meta.dirname, saved, turn.model, String(clock), row.err, String(recoverAt), String(options.focusPid || '')],
+        {windowsHide: true, encoding: 'utf8', timeout: 15000}))
+      checks.push([code, keys])
+      clock = ms
+      assert.ok(clock < recoverAt + 35000)
+      if (code === 25) assert.match(diagnostic, /^pirten-frame=-1,36,3 footer 42/)
+      return helperResult(code, diagnostic)
+    })
+    const launch = (...args) => launchPending(...args, consoleReplay, ms => { clock += ms }, () => clock)
+    // Replays the /new path; the queued handoff needs a Codex app server.
+    const typed = {...request, queue: false}
+    const results = await Promise.all([transfer(root, typed, launch), transfer(root, typed, launch)])
+    assert.deepEqual(results.sort(), ['duplicate', 'same-tab'])
+    assert.ok(clock >= recoverAt)
+    assert.deepEqual(checks.at(-1), [0, 4])
+    assert.ok(checks.length > 1 && checks.slice(0, -1).every(([code, keys]) => code === 25 && keys === 0))
+    await assert.rejects(readFile(path.join(root, 'pirten-handoff', request.id + '.focus.json')), {code:'ENOENT'})
+    t.diagnostic(label + ' wait=' + clock + 'ms, checks=' + checks.length + ', /new=1, prompts=1, new tabs=0')
+  })
+}
+
+test('Dec 30 10:47 limit waits in the original tab for verified focus', t => replayFocus(t, '01a2c4b2-', '10:47', 2000))
+test('Dec 30 17:08 limit waits in the original tab for verified focus', t => replayFocus(t, '01a2c607-', '17:08', 499000))
+
 
 for (const [title, pattern, expected] of [
   ['100-call', /100\s*(?:次|轮)上限/, true],
@@ -161,7 +252,7 @@ test('replays sensitive-content stops without a handoff and checks repeated comm
     for (const input of [command.input, command.input.replace(sample, marker)]) {
       const item = {type:command.type, input, call_id:command.call_id}
       const body = {input:[item]}
-      const ctx = {agent:'codex',protocol:'responses',provider:{id:row.provider},
+      const ctx = {agent:'codex',protocol:'responses',provider:{id:row.provider},session:row.session,
         options:{providers:[row.provider],protectTools:true}}
       assert.ok(onProvider(body,ctx), '工具调用未经过脱敏')
       assert.ok(!item.input.includes(sample) && !item.input.includes(scheme), '命令中仍有重复样例或认证方案')
@@ -193,7 +284,7 @@ test('replays real tool outputs and removes only copied supplier references', as
         {type: 'custom_tool_call_output', call_id: item.call_id, output: structuredClone(item.output)}
       ]}
       const result = onProvider(body, {
-        agent: 'codex', protocol: 'responses', provider: {id: 'p2'},
+        agent: 'codex', protocol: 'responses', provider: {id: 'p2'}, session: row.session,
         options: {enabled: true, providers: ['p2'], protectTools: true}
       })
       assert.equal(referenceCount(JSON.stringify(result?.input?.[1]?.output ?? body.input[1].output)), 0,
@@ -230,7 +321,7 @@ test('replays inline header redaction on the original tool outputs', async () =>
       const text = () => Array.isArray(item.output) ? item.output.map(p => p.text).join('\n') : item.output
       if (!header.test(text())) continue
       hits++
-      const context = {agent:'codex', protocol:'responses', provider:{id:row.provider},
+      const context = {agent:'codex', protocol:'responses', provider:{id:row.provider}, session:row.session,
         options:{providers:[row.provider], protectTools:true}}
       // The local rollout precedes Magpie's native masking. Exercise both stages of the same sample.
       const marker = '{{' + 'SAMPLE_abcd2345' + '}}'
@@ -283,7 +374,7 @@ test('replays the whole request behind each content rejection and leaves no head
     const dirty = items => items.filter(item => visibleText(item).some(text => header.test(text)))
     for (const item of dirty(input)) carried.add(kind(item))
     const calls = input.filter(item => item.type === 'function_call' && parses(item.arguments))
-    onProvider({input}, {agent:'codex', protocol:'responses', provider:{id:row.provider},
+    onProvider({input}, {agent:'codex', protocol:'responses', provider:{id:row.provider}, session:row.session,
       options:{providers:[row.provider], protectTools:true}})
     for (const item of calls) assert.ok(parses(item.arguments), '调用参数不再是合法 JSON')
     for (const item of dirty(input)) leaks.push(row.session.slice(-8) + ' ' + row.t.slice(5, 16) + ' ' + kind(item))
