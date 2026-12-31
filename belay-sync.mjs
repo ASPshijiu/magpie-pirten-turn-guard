@@ -12,7 +12,7 @@ const execute=promisify(execFile)
 const deleted=/\bINFO request\{method=DELETE path="\/api\/workspaces\/\{workspace\}\/sessions\/([0-9a-f-]{36})"\}: daemon::sessions: session deleted session=\1\s*$/
 
 // 只读索引核对来源和置顶状态。归档、移动记录和刷新列表由本机 CodexHost 完成。
-async function lookupThread(home,id) {
+export async function lookupThread(home,id) {
   if (!sessionId.test(id)) return
   const file=path.join(home,'state_5.sqlite')
   if (!(await lstat(file)).isFile()) return

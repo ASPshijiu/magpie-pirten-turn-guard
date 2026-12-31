@@ -16,8 +16,9 @@ export const handoffTag = /^【Pirten 自动接续 ([0-9a-f-]+)】/
 export const branchPrompt = '查询当前git分支'
 const seconds = 1000
 
-export function isLocalCodexUsage(row, target) {
-  return row?.agent === (target === 'belay' ? 'belay' : 'codex') && sessionId.test(row.session) &&
+export function isLocalCodexUsage(row, target, desktop = false) {
+  const prepared = desktop && target==='codexhost' && row?.agent==='pirten_guard'
+  return (prepared || row?.agent === (target === 'belay' ? 'belay' : 'codex')) && sessionId.test(row.session) &&
     (!row.client_ip || ['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(row.client_ip)) &&
     (!row.native_session || row.native_session === row.session)
 }
@@ -29,8 +30,8 @@ export function isCli(meta, id) {
 
 // The window a thread belongs to. 'successor' marks a thread this plugin
 // prepared; its recorded surface says which window opens it.
-export function sessionSurface(meta, id) {
-  if (meta?.id !== id || meta.model_provider !== 'magpie' ||
+export function sessionSurface(meta, id, mac = false) {
+  if (meta?.id !== id || (meta.model_provider !== 'magpie' && !(mac && meta.model_provider === 'openai' && meta.source === 'vscode')) ||
       (meta.thread_source && meta.thread_source !== 'user')) return
   if (meta.source === 'cli' && meta.originator === 'codex-tui') return 'cli'
   if (meta.source !== 'vscode') return
@@ -40,11 +41,12 @@ export function sessionSurface(meta, id) {
 
 export const surfaceFile = (home, thread) => path.join(home, 'pirten-handoff', 'successors', thread + '.json')
 
-async function threadSurface(home, meta, id) {
-  const surface = sessionSurface(meta, id)
+async function threadSurface(home, meta, id, mac = false) {
+  const surface = sessionSurface(meta, id, mac)
   if (surface !== 'successor') return surface
   try {
     const saved = JSON.parse(await readFile(surfaceFile(home, id), 'utf8'))
+    if (mac && (!sessionId.test(saved.source) || saved.source===id)) return
     if (saved.surface === 'cli' || saved.surface === 'desktop') return saved.surface
   } catch (error) {
     if (error.code !== 'ENOENT' && !(error instanceof SyntaxError)) throw error
@@ -73,8 +75,8 @@ export function handoffError(message, kind) {
 }
 
 // Match the supplier that served the request and keep the model Codex asked for.
-export function candidate(row, now, provider, target) {
-  if (!provider || !isLocalCodexUsage(row,target) || row.provider !== provider ||
+export function candidate(row, now, provider, target, desktop = false) {
+  if (!provider || !isLocalCodexUsage(row,target,desktop) || row.provider !== provider ||
       row.status !== 400 || row.upstream_status !== 400) return
   const mac = target === 'codexhost' || target === 'belay'
   if (target === 'belay' && !handoffError(row.err,row.kind)) return
@@ -86,10 +88,12 @@ export function candidate(row, now, provider, target) {
   const endpoint = typeof row.ep === 'string' ? row.ep.split(' → ')[0] : ''
   if (endpoint !== '/v1/responses' && !(mac && endpoint === '/backend-api/codex/responses')) return
   const model = row.req || (row.model && provider + '/' + row.model)
-  if (!isModelRoute(model)) return
+  const bare = desktop && target==='codexhost' && typeof row.req==='string' && /^[\w.-]+$/.test(row.req)
+  if (!isModelRoute(model) && !bare) return
   const ended = Date.parse(row.t) + Number(row.ms)
   if (!Number.isFinite(ended) || Math.abs(now - ended) > 60 * seconds) return
   return { id: row.session, provider, model, ended, ...(mac ? { target } : {}),
+    ...(bare || row.agent==='pirten_guard' ? {desktopOnly:true} : {}),
     ...(compact ? { kind: 'compact' } : {}) }
 }
 
@@ -107,7 +111,7 @@ export async function findRollout(home, id, target) {
   }
   // Belay 重启 Codex 后以原线程编号加新的会话编号另写一份记录。
   // 只按前一个编号匹配，最新一段不符合条件时也不能退回到旧的失败轮次。
-  if (target === 'belay') {
+  if (target === 'belay' || target === 'desktop') {
     const matches = names.filter(name => {
       if (!name.startsWith('rollout-') || !name.endsWith('.jsonl')) return false
       const [base, suffix, ...rest] = name.slice(0,-6).split('_')
@@ -241,7 +245,9 @@ export async function cleanupReadBrief(home, reader, target, onReceipt) {
     const p = record.payload
     if (record.type === 'session_meta') {
       meta = p
-      if (!matchesSession(meta, reader, target)) return 'unrelated'
+      if (target === 'desktop') {
+        if (meta.originator !== 'pirten_guard' || await threadSurface(home,meta,reader,true) !== 'desktop') return 'unrelated'
+      } else if (!matchesSession(meta, reader, target)) return 'unrelated'
     }
     if (record.type === 'turn_context') turn = p.turn_id
     if (recorded.size && record.type === 'token_usage_record') {
@@ -269,10 +275,11 @@ export async function cleanupReadBrief(home, reader, target, onReceipt) {
       // Old logs still qualify for cleanup, but only a response in the exact
       // turn that received our prompt is evidence for automatic archival.
       const belay = target === 'belay' && !brief.goalHandoff && !brief.pendingQuestions?.length
-      if ((target === 'codexhost' || belay) && prompt === promptFor(parent, saved, brief.goalHandoff, brief.pendingQuestions) &&
+      const desktop = target === 'desktop' && !brief.goalHandoff && !brief.pendingQuestions?.length
+      if ((target === 'codexhost' || belay || desktop) && prompt === promptFor(parent, saved, brief.goalHandoff, brief.pendingQuestions) &&
           turn && turn === promptTurn && p?.turn_id === turn && p.thread_id === reader) {
         await onReceipt?.({ source: parent, reader, readerTurn: turn, cwd: meta.cwd, sourceBytes: brief.sourceBytes,
-          ...(belay ? {belayDigest:fingerprint} : {}) })
+          ...(belay ? {belayDigest:fingerprint} : desktop ? {desktopDigest:fingerprint} : {}) })
       }
       return 'removed'
     }
@@ -411,8 +418,9 @@ async function readExits(file,sourceBytes,size,remaining,sourceTurn,commandTurns
 
 export async function sourceSnapshot(home, ticket, active, archiving = false, idleCheck) {
   const {source,sourceBytes,sourceMtime} = ticket
-  const file = await findRollout(home, source, ticket.belay ? 'belay' : undefined)
-  if (!file || (ticket.belay && file !== ticket.belay.sourceFile)) return false
+  const file = await findRollout(home, source, ticket.belay ? 'belay' : ticket.desktop ? 'desktop' : undefined)
+  const proof = ticket.belay || ticket.desktop
+  if (!file || (proof && file !== proof.sourceFile)) return false
   let info = await lstat(file)
   if (!info.isFile()) return false
   const lateNotice=ticket.belay && ticket.belayAgents?.length && info.size>sourceBytes
@@ -449,6 +457,7 @@ export async function readHandoff(home, file, request) {
   const hash = mac ? createHash('sha256') : null
   if (hash) input.on('data', chunk => hash.update(chunk))
   let meta, surface, turn, started, end, parent, line = 0
+  const desktopQuestions = new Set()
   const recorded = new Set()
   const user = [], progress = [], proposed = new Set()
   let changedFiles
@@ -472,7 +481,11 @@ export async function readHandoff(home, file, request) {
     if (record.type === 'session_meta') {
       meta = p
       surface = mac ? request.target : await threadSurface(home,meta,request.id)
-      if (!surface || (mac && !matchesSession(meta,request.id,request.target))) return
+      if (mac && !matchesSession(meta,request.id,request.target)) {
+        if (request.target!=='codexhost' || !request.desktop || await threadSurface(home,meta,request.id,true)!=='desktop') return
+        surface='desktop'
+      }
+      if (!surface || (request.desktopOnly && surface!=='desktop')) return
     }
     if (record.type === 'turn_context') turn = p
     if (record.type === 'event_msg') {
@@ -533,14 +546,14 @@ export async function readHandoff(home, file, request) {
     }
     if (record.type === 'token_usage_record' && p.turn_id === started &&
         (goal.triggered || goal.updated)) goalResponse = true
-    if (!mac && record.type === 'event_msg' && bookkeeping.has(p.type)) continue
+    if ((!mac || surface==='desktop') && record.type === 'event_msg' && bookkeeping.has(p.type)) continue
     end = record.type === 'event_msg' && p.type === 'task_complete' ? record : undefined
     if (record.type !== 'response_item') continue
     if (mac && p.type === 'message' && p.role === 'developer') {
       for (const part of p.content || []) {
         if (!part.text?.startsWith('<command_sessions>')) continue
         runningCommands = commandSessions(part.text)
-        if (request.target === 'belay') {
+        if (request.target === 'belay' || surface === 'desktop') {
           for (const id of commandOwners.keys()) if (!runningCommands.has(id)) commandOwners.delete(id)
           for (const id of runningCommands) {
             if (started && /^\d+$/.test(id) && !commandOwners.has(id)) commandOwners.set(id,started)
@@ -551,6 +564,15 @@ export async function readHandoff(home, file, request) {
     if (parent) collectBriefs(p, parent, recorded)
     if (p.type === 'message' && p.role === 'user') {
       const text = userText(p)
+      if (surface==='desktop' && text.startsWith('<send_user_message_question_reply>')) {
+        try {
+          const replies=JSON.parse(text.slice(text.indexOf('>')+1,text.lastIndexOf('</')))
+          for (const answer of replies) {
+            const [name,id]=JSON.parse(answer.questionItemId)
+            if(name==='request_user_input_async' && answer.answer) desktopQuestions.delete(id)
+          }
+        } catch { /* 无法核对的问题继续保留。 */ }
+      }
       const match = text.match(handoffTag)
       // Only discard the branch check when the following message proves
       // this is one of our handoffs. A standalone branch question is real work.
@@ -576,6 +598,7 @@ export async function readHandoff(home, file, request) {
     }
     if (['custom_tool_call', 'function_call'].includes(p.type)) {
       if (request.target === 'codexhost' && p.name === 'request_user_input_async') {
+        if (surface==='desktop') desktopQuestions.add(p.call_id)
         if (typeof p.call_id === 'string' && p.call_id) questionCalls.push(p.call_id)
         continue
       }
@@ -591,7 +614,7 @@ export async function readHandoff(home, file, request) {
   const error = end?.payload.error?.message || ''
   const expectedError = (mac || request.kind !== 'compact') && handoffError(error,request.kind)
   // Belay 使用本机默认模型时，Magpie 可能只在请求日志里补上供应商前缀。
-  const bareModel = request.target === 'belay' && /^[\w.-]+$/.test(turn?.model || '') &&
+  const bareModel = (request.target === 'belay' || surface==='desktop') && /^[\w.-]+$/.test(turn?.model || '') &&
     request.model === request.provider + '/' + turn.model
   if (!meta || !turn || !started || !end || started !== end.payload.turn_id ||
       turn.turn_id !== started || (turn.model !== request.model && !bareModel) ||
@@ -633,8 +656,10 @@ export async function readHandoff(home, file, request) {
     progress: progress.slice(-12), files: [...files].slice(0, 80), lastTool, lastCommand
   }
   if (mac && prior?.pendingQuestions?.length) brief.pendingQuestions = prior.pendingQuestions
+  if (mac && surface==='desktop' && (desktopQuestions.size || brief.pendingQuestions?.length)) return
   const earlier = [...commandOwners].filter(([,owner])=>owner!==started)
   return { brief, turn, version, surface, goal, runningCommands: [...runningCommands], sourceDigest: hash?.digest('hex'),
+    ...(mac && surface==='desktop' ? {modelProvider:meta.model_provider,originator:meta.originator} : {}),
     ...(earlier.length ? {commandTurns:Object.fromEntries(earlier)} : {}),
     ...(belayAgents.length ? {belayAgents} : {}),
     questionTurns: userInTurn && !goal.triggered && !goal.updated ? questionTurns : null }

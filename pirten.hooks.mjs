@@ -11,6 +11,7 @@ import { findCodex, recoverFocus, recoverWaiting, transfer } from './launch.mjs'
 import { finishHandoff } from './codexhost.mjs'
 import { finishBelayDeletion } from './belay.mjs'
 import { createBelaySync } from './belay-sync.mjs'
+import { createMacDesktop } from './desktop.mjs'
 
 import { isStopped, recordStop, rejectedContinuation } from './stop.mjs'
 
@@ -26,7 +27,7 @@ function logError(error) {
 
 // Start at EOF on the first live request. The usage file is appended at response time.
 // No request or response is modified. The watcher stops when traffic goes idle.
-export function followUsage(file, consume, onSuccess, target, belay = false, onFailure) {
+export function followUsage(file, consume, onSuccess, target, belay = false, onFailure, desktop = false) {
   if (typeof target === 'function') {
     onFailure = target
     target = undefined
@@ -62,10 +63,10 @@ export function followUsage(file, consume, onSuccess, target, belay = false, onF
         const selected = provider instanceof Set ? (provider.has(row?.provider) && row.provider) : provider
         const client = belay && row?.agent === 'belay' ? 'belay' : target
         if (row?.status >= 400) await onFailure?.(row)
-        const request = candidate(row, now, selected, client)
+        const request = candidate(row, now, selected, client, desktop)
         if (request) consume(request)
         // A routed handoff can finish reading its brief on a different provider.
-        if (row?.status === 200 && !row.kind && isLocalCodexUsage(row,client)) {
+        if (row?.status === 200 && !row.kind && isLocalCodexUsage(row,client,desktop)) {
           onSuccess?.(row.session,client)
         }
       }
@@ -185,11 +186,13 @@ export function archiveQueue(home, config = path.join(os.homedir(), '.config', '
       [r.sourceTurn,r.readerTurn,r.provider].every(value=>typeof value === 'string' && value.length) &&
       typeof r.cwd === 'string' && path.isAbsolute(r.cwd) && Number.isSafeInteger(r.sourceBytes) &&
       r.sourceBytes > 0 && Number.isFinite(r.sourceMtime) && /^[0-9a-f]{64}$/.test(r.sourceDigest) &&
-      Array.isArray(r.runningCommands) && r.runningCommands.length > 0 &&
+      Array.isArray(r.runningCommands) && (r.runningCommands.length > 0 || !!r.desktop) &&
+      (!r.desktop || (!r.belay && /^[0-9a-f]{64}$/.test(r.desktop.briefDigest) &&
+        typeof r.desktop.sourceFile==='string' && path.isAbsolute(r.desktop.sourceFile))) &&
       (r.idleMinutes===undefined || (r.belay && [5,15,30,60].includes(r.idleMinutes))) &&
       (r.belayAgents===undefined || (r.belay && Array.isArray(r.belayAgents) &&
         r.belayAgents.every(id=>typeof id==='string' && sessionId.test(id) && id!==r.source))) &&
-      (r.commandTurns===undefined || (r.belay && r.commandTurns && typeof r.commandTurns==='object' &&
+      (r.commandTurns===undefined || ((r.belay || r.desktop) && r.commandTurns && typeof r.commandTurns==='object' &&
         !Array.isArray(r.commandTurns) && Object.entries(r.commandTurns).every(([id,turn])=>
           r.runningCommands.includes(id) && typeof turn==='string' && /^[\w-]{1,100}$/.test(turn)))) &&
       r.runningCommands.every(id=>typeof id === 'string' && /^\d+$/.test(id))
@@ -216,6 +219,11 @@ export function archiveQueue(home, config = path.join(os.homedir(), '.config', '
     const digest = await proof(source,reader)
     const record = {source,sourceTurn,reader,readerTurn,provider,cwd,sourceBytes,sourceMtime,sourceDigest,runningCommands,version,digest}
     if (ticket.belay) record.belay = await belayProof(ticket,digest)
+    if (ticket.desktop) {
+      const {sourceFile,originator,modelProvider,model,kind,briefDigest}=ticket.desktop
+      if (briefDigest!==digest) throw new Error('desktop-receipt')
+      record.desktop={sourceFile,originator,modelProvider,model,kind,briefDigest}
+    }
     if (ticket.idleMinutes) record.idleMinutes=ticket.idleMinutes
     if (ticket.commandTurns) record.commandTurns = ticket.commandTurns
     if (ticket.belayAgents) record.belayAgents = ticket.belayAgents
@@ -225,6 +233,7 @@ export function archiveQueue(home, config = path.join(os.homedir(), '.config', '
   async function valid(record) {
     return record.version && record.version === revision() && validFields(record) &&
       (!record.belay || !!await belayProof(record,record.digest)) &&
+      (!record.desktop || record.desktop.briefDigest===record.digest) &&
       record.digest === await proof(record.source,record.reader)
   }
   async function pending() {
@@ -281,7 +290,7 @@ function belayDeleteEnabled(provider) {
   return options?.deleteBelayOriginal===true && selectedProviders(options).has(provider)
 }
 
-export function createGuard({ home, usage, platform, launch, finish = finishHandoff, connect, queue, belayConnect,
+export function createGuard({ home, usage, platform, launch, finish = finishHandoff, connect, queue, belayConnect, macDesktop,
   verifyDelete = belayDeleteEnabled, startSync = createBelaySync,
   verifyIdle = minutes => liveBelayOptions()?.belayIdleMinutes===minutes }) {
   const target = platform === 'darwin' ? 'codexhost' : platform === 'win32' ? 'cli' : undefined
@@ -305,10 +314,13 @@ export function createGuard({ home, usage, platform, launch, finish = finishHand
       ticket.readerTurn = receipt.readerTurn
       if (ticket.idleMinutes) ticket.allowIdleClose=()=>active() &&
         settings.idleMinutes===ticket.idleMinutes && verifyIdle(ticket.idleMinutes)
-    } else if (receipt.belayDigest || ticket.readerTurn !== receipt.readerTurn) return
+    } else if (ticket.desktop) {
+      if (!receipt.readerTurn || !receipt.desktopDigest || receipt.desktopDigest!==ticket.desktop.briefDigest) return
+      ticket.readerTurn=receipt.readerTurn
+    } else if (receipt.belayDigest || receipt.desktopDigest || ticket.readerTurn !== receipt.readerTurn) return
     ticket.checking = true
     const active = () => handoffs.get(ticket.source) === ticket && Date.now() < ticket.expires &&
-      settings.enabled && settings.providers.has(ticket.provider) && (!pendingRecord || queue.current(pendingRecord)) &&
+      settings.enabled && (!ticket.desktop || settings.desktop) && settings.providers.has(ticket.provider) && (!pendingRecord || queue.current(pendingRecord)) &&
       (ticket.belay ? settings.deleteBelayOriginal && verifyDelete(ticket.provider) :
         ticket.goal ? settings.continueGoal : ticket.archive && settings.archiveOriginal)
     if (!ticket.goal && (ticket.archive || ticket.belay)) {
@@ -321,7 +333,8 @@ export function createGuard({ home, usage, platform, launch, finish = finishHand
             logError(error)
             throw error
           })
-          console.info('[pirten-handoff]',ticket.source.slice(0,8),ticket.belay ? 'belay-delete-waiting' : 'archive-waiting-commands')
+          console.info('[pirten-handoff]',ticket.source.slice(0,8),ticket.belay ? 'belay-delete-waiting' :
+            stage==='desktop' ? 'desktop-waiting-writer' : 'archive-waiting-commands')
         }
         if (stage==='host' && !waitingHost) {
           waitingHost=true
@@ -340,6 +353,7 @@ export function createGuard({ home, usage, platform, launch, finish = finishHand
     }
     try {
       const status = ticket.belay ? await finishBelayDeletion(home,ticket,active,belayConnect) :
+        ticket.desktop ? await (macDesktop || createMacDesktop(home)).archive(ticket,active) :
         active() ? await finish(home, ticket, active, undefined, connect) : 'handoff-stopped'
       if (status==='belay-deleted') sync?.removed(ticket)
       console.info('[pirten-handoff]', ticket.source.slice(0, 8), status)
@@ -360,7 +374,8 @@ export function createGuard({ home, usage, platform, launch, finish = finishHand
       if (handoffs.has(record.source) || running.has(record.source) || pending.has(record.source)) continue
       handoffs.set(record.source,{...record,verifiedReader:true,archive:!record.belay,expires:Date.now()+1200000})
       console.info('[pirten-handoff]',record.source.slice(0,8),record.belay ? 'belay-delete-resumed' : 'archive-resumed')
-      void received(record.belay ? {...record,belayDigest:record.digest} : record,record).catch(logError)
+      void received(record.belay ? {...record,belayDigest:record.digest} :
+        record.desktop ? {...record,desktopDigest:record.digest} : record,record).catch(logError)
     }
   }
 
@@ -370,6 +385,7 @@ export function createGuard({ home, usage, platform, launch, finish = finishHand
     const task = setTimeout(async () => {
       try {
         // 不让长时间运行的构建或模拟器占住接手对话的文件流。
+        if (client==='codexhost' && settings.desktop && statSync(path.join(home,'pirten-handoff','successors',reader+'.json'),{throwIfNoEntry:false})?.isFile()) client='desktop'
         const result = await cleanupReadBrief(home, reader, client, receipt => {
           void received(receipt).catch(logError)
         })
@@ -412,7 +428,7 @@ export function createGuard({ home, usage, platform, launch, finish = finishHand
           console.info('[pirten-handoff]', request.id.slice(0, 8), 'stopped-after-rejection')
           return
         }
-        job.done = transfer(home, { ...request, belayConnect, queue:settings.queue, askBranch: settings.askBranch,
+        job.done = transfer(home, { ...request, belayConnect, desktop:settings.desktop,macDesktop,queue:settings.queue, askBranch: settings.askBranch,
           continueGoal: job.goal, deleteBelayOriginal: job.deleteBelayOriginal,
           onHandoff: ticket => {
             const archive = job.archive && settings.archiveOriginal
@@ -471,7 +487,8 @@ export function createGuard({ home, usage, platform, launch, finish = finishHand
   function onRequest(_body, ctx) {
     const belay = target === 'codexhost' && ctx.options?.belay === true
     if (!target || ctx.protocol !== 'responses') return
-    if (ctx.agent && ctx.agent !== 'codex' && !(ctx.agent === 'belay' && target === 'codexhost' && (belay || timer))) return
+    const prepared = target==='codexhost' && ctx.options?.desktop===true && ctx.agent==='pirten_guard'
+    if (ctx.agent && ctx.agent !== 'codex' && !prepared && !(ctx.agent === 'belay' && target === 'codexhost' && (belay || timer))) return
     if (target === 'cli') review(ctx.options)
     if (!belay) seenBelay=false
     if (belay && !seenBelay && ctx.agent === 'belay' && sessionId.test(ctx.session) && ctx.options?.enabled !== false) {
@@ -499,6 +516,7 @@ export function createGuard({ home, usage, platform, launch, finish = finishHand
     settings = {
       providers,
       enabled: ctx.options?.enabled !== false,
+      desktop: target==='codexhost' && ctx.options?.desktop===true,
       delaySeconds: ctx.options?.delaySeconds,
       queue: ctx.options?.queueHandoff !== false,
       stopOnRejection: target === 'cli' && ctx.options?.stopOnRejection !== false,
@@ -528,7 +546,7 @@ export function createGuard({ home, usage, platform, launch, finish = finishHand
     }
     until = Date.now() + 1200000
     const archiveClosed=belay && ctx.options.archiveClosedBelay===true
-    const key = target === 'cli' ? target : JSON.stringify([belay,archiveClosed,...providers])
+    const key = target === 'cli' ? target : JSON.stringify([belay,archiveClosed,settings.desktop,...providers])
     if (timer && current === key) return
     stop()
     current = key
@@ -540,7 +558,7 @@ export function createGuard({ home, usage, platform, launch, finish = finishHand
         console.info('[pirten-handoff]','belay-codex-sync-on')
       }
       const deliver = fn => (...args) => { if (key === current) fn(...args) }
-      const tail = followUsage(usage, deliver(schedule), deliver(scheduleCleanup), target, belay, judge)
+      const tail = followUsage(usage, deliver(schedule), deliver(scheduleCleanup), target, belay, judge, settings.desktop)
       read = () => tail(Date.now(), settings.providers)
       if (target === 'cli') {
         const active = new Set(ctx.kind ? [] : [ctx.session])
@@ -565,7 +583,7 @@ export function createGuard({ home, usage, platform, launch, finish = finishHand
           })
         }
         console.info('[pirten-handoff]', 'codexhost-ready', 'external-client', 'compact-guard', 'async-questions', 'deferred-archive',
-          belay ? 'belay-on' : 'belay-off',
+          belay ? 'belay-on' : 'belay-off', settings.desktop ? 'desktop-on' : 'desktop-off',
           settings.deleteBelayOriginal ? 'belay-delete-on' : 'belay-delete-off',
           settings.continueGoal ? 'goal-on' : 'goal-off',
           settings.archiveOriginal ? 'archive-on' : 'archive-off')

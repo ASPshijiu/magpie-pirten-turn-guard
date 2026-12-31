@@ -1,6 +1,7 @@
 const onMac = typeof navigator !== 'undefined' && /Mac/i.test(navigator.platform || navigator.userAgent)
 document.querySelectorAll?.(onMac ? '.windows' : '.mac').forEach(item => { item.hidden = true })
-if (onMac) document.querySelector('h1').textContent = 'Pirten百轮守护 · CodexHost / Belay'
+if (onMac) document.querySelector('h1').textContent = 'Pirten百轮守护 · Mac'
+const desktop = document.querySelector('#desktop')
 const belay = document.querySelector('#belay')
 const deleteBelayOriginal = document.querySelector('#deleteBelayOriginal')
 const archiveClosedBelay = document.querySelector('#archiveClosedBelay')
@@ -72,6 +73,10 @@ function selected() {
 
 function render() {
   enabled.checked = options.enabled !== false
+  if (desktop) {
+    desktop.checked = options.desktop === true
+    desktop.disabled = !enabled.checked
+  }
   if (belay) belay.checked = options.belay === true
   if (deleteBelayOriginal) {
     deleteBelayOriginal.checked = options.deleteBelayOriginal === true && belay.checked
@@ -199,12 +204,12 @@ async function save(next) {
 fields.addEventListener('change', () => {
   const next = { ...options, enabled: enabled.checked, askBranch: askBranch.checked,
     protectTools: protectTools ? protectTools.checked : options.protectTools !== false,
-    ...(onMac ? {archiveOriginal: archiveOriginal.checked, continueGoal: continueGoal.checked,
+    ...(onMac ? {desktop: desktop.checked, archiveOriginal: archiveOriginal.checked, continueGoal: continueGoal.checked,
       belay: belay.checked, deleteBelayOriginal: belay.checked && deleteBelayOriginal.checked,
       archiveClosedBelay: belay.checked && archiveClosedBelay.checked,
       belayIdleMinutes: belay.checked && deleteBelayOriginal.checked ? Number(belayIdleMinutes.value) : 0} : {}),
     delaySeconds: Number(delay.value), queueHandoff: queueHandoff.checked, stopOnRejection: stopOnRejection.checked }
-  delete next.tabMode
+  if (!onMac) delete next.tabMode
   if (rewriteToolCalls) next.rewriteToolCalls = rewriteToolCalls.checked
   if (rewriteReplies) next.rewriteReplies = rewriteReplies.checked
   if (protectSubagents) next.protectSubagents = protectSubagents.checked

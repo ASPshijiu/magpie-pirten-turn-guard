@@ -40,6 +40,11 @@
           <input id="askBranch" type="checkbox" role="switch">
         </label>
       <label class="mac">
+        <span>同时支持 Mac 上的 Codex 桌面端</span>
+        <input id="desktop" type="checkbox" role="switch" aria-describedby="desktop-note">
+      </label>
+      <p class="mac" id="desktop-note">在原项目创建新对话，自动打开并执行排队的交接消息。只接续经 Magpie 转发、无需审批且完全访问的本机普通对话。接续会使用所选供应商的额度。</p>
+      <label class="mac">
         <span>同时支持本机 Belay 的 Codex 会话</span>
         <input id="belay" type="checkbox" role="switch">
       </label>
@@ -58,7 +63,7 @@
           <option value="60">新会话空闲 60 分钟后关闭</option>
         </select>
       </label>
-      <p class="mac" id="idle-note">默认等待任务退出。选择时限后，接手会话成功完成且持续空闲才计时。<strong>到时关闭旧会话会中断其中的构建或模拟器。</strong>仅对之后的接续生效。</p>
+      <p class="mac" id="idle-note">旧命令全部退出后立即核对删除。若仍有命令，所选时限从新会话成功完成且没有后台任务时开始计算，新活动会重新计时。<strong>关闭旧会话会中断其中的构建或模拟器。</strong></p>
       <label class="mac">
         <span>Belay 关闭会话后，在 Codex 中同步归档</span>
         <input id="archiveClosedBelay" type="checkbox" role="switch" aria-describedby="belay-sync-note">
@@ -94,7 +99,7 @@
             <option value="30">30 秒</option>
           </select>
         </label>
-        <details>
+        <details class="windows">
           <summary>停止保护什么时候触发？</summary>
           <p>接续会话在你发出自己的消息之前就被所选供应商拒绝，例如脱敏占位符、历史引用无效，或成功回复不到 3 次就撞上限。触发后所有自动接续暂停，点「恢复」继续。插件自己没能送达不算。</p>
         </details>
@@ -106,7 +111,7 @@
           <summary>新会话会接到哪些内容？</summary>
           <p class="windows">插件先建好新会话，把交接提示放进它的消息队列，再在原标签页敲 <code>/resume</code> 切过去，切过去后才开始执行。关闭排队交接，或开启分支提问时，改用 <code>/new</code> 加粘贴。Codex 桌面端会直接打开新会话。</p>
           <p class="windows">确认输入框为空但暂时失焦时，插件会等焦点恢复。有草稿时最多等 5 分钟。原会话有新消息或已关闭时停止。插件不会在看不见的后台替你运行任务。</p>
-          <p class="mac">Mac 上由 CodexHost 和 Belay 在原目录接续。目标接续和归档开关用于 CodexHost，Belay 的删除和同步归档可单独设置。</p>
+          <p class="mac">自动归档适用于 Codex 桌面端和 CodexHost。确认读完摘要并收到模型响应后，等旧会话释放写入锁和后台命令再归档。目标接续仅用于 CodexHost。Belay 单独设置删除和同步归档。</p>
           <p>Codex 自动加载项目指令和环境信息。插件在本机读取 Git 分支，默认只发一条交接提示。开启额外提问后，先发「查询当前git分支」，等回答结束再发交接提示。</p>
           <p>交接文件暂存在 Codex 数据目录下的 <code>pirten-handoff</code> 文件夹。新会话完整读取并继续工作后，插件会自动删除这份文件。</p>
         </details>

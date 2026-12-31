@@ -7,7 +7,7 @@ import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { createInterface } from 'node:readline'
 import path from 'node:path'
 import { promisify } from 'node:util'
-import { findRollout, handoffTag, surfaceFile, userText } from './handoff.mjs'
+import { branchPrompt, findRollout, handoffTag, surfaceFile, userText } from './handoff.mjs'
 
 const run = promisify(execFile)
 const threadId = /^[a-f0-9]{8}-[a-f0-9]{4}-7[a-f0-9]{3}-[a-f0-9]{4}-[a-f0-9]{12}$/
@@ -69,7 +69,7 @@ export function appServer(codex, env, timeout = 60_000) {
   }
 }
 
-async function withServer(codex, env, work) {
+export async function withServer(codex, env, work) {
   const server = appServer(codex, env)
   try {
     // The name stays our own: it is recorded as the thread's originator.
@@ -83,17 +83,21 @@ async function withServer(codex, env, work) {
 }
 
 // Copy the stopped turn's settings, never wider ones.
-export async function prepareSuccessor(codex, home, {turn, cwd, prompt, source}, open = withServer) {
+export async function prepareSuccessor(codex, home, {turn, cwd, prompt, source, desktop}, open = withServer) {
   const sandbox = turn.sandbox_policy?.type
   if (!codex || !sandboxTypes[sandbox]) throw new Error('app-server-profile')
+  const modelProvider = desktop?.modelProvider ?? 'magpie'
   // The recorded originator must be ours, not one inherited from another client.
   const env = {...process.env, CODEX_HOME: home}
   delete env.CODEX_INTERNAL_ORIGINATOR_OVERRIDE
   const thread = await open(codex, env, async server => {
-    const started = await server.call('thread/start', {cwd, model: turn.model, modelProvider: 'magpie',
+    const started = await server.call('thread/start', {cwd, model: turn.model, modelProvider,
+      ...(desktop ? {allowProviderModelFallback:false,projectId:desktop.projectId} : {}),
       approvalPolicy: turn.approval_policy, sandbox, threadSource: 'user',
       ...(turn.effort ? {config: {model_reasoning_effort: turn.effort}} : {})})
-    if (!threadId.test(started?.thread?.id) || started.model !== turn.model || started.modelProvider !== 'magpie' ||
+    if (!threadId.test(started?.thread?.id) || started.thread.id===source || started.model !== turn.model || started.modelProvider !== modelProvider ||
+        (desktop && (started.cwd!==cwd || started.thread.cwd!==cwd || started.thread.threadSource!=='user' ||
+          (started.thread.projectId??null)!==(desktop.projectId??null) || (turn.effort && started.reasoningEffort!==turn.effort))) ||
         started.sandbox?.type !== sandboxTypes[sandbox] || started.thread.source !== 'vscode' ||
         started.thread.originator !== 'pirten_guard' ||
         (typeof turn.approval_policy === 'string' && started.approvalPolicy !== turn.approval_policy)) {
@@ -108,19 +112,26 @@ export async function prepareSuccessor(codex, home, {turn, cwd, prompt, source},
     await server.call('thread/settings/update', {threadId: started.thread.id,
       permissions: permissionProfiles[sandbox], approvalPolicy: turn.approval_policy, model: turn.model,
       ...(turn.effort ? {effort: turn.effort} : {})})
+    if (desktop) await server.call('thread/name/set', {threadId:started.thread.id,
+      name:'Pirten 接续 · '+(path.basename(cwd)||'Codex').slice(0,70)+' · '+source.slice(-6)})
     return started.thread.id
   })
   // A second process adds the handoff. A server that has the thread loaded
   // would run it at once, before any window shows it.
-  await open(codex, env, server => server.call('thread/queue/add', {threadId: thread,
-    clientUserMessageId: 'pirten-' + source, input: [{type: 'text', text: prompt, text_elements: []}]}))
+  await open(codex, env, async server => {
+    const add = (id,text) => server.call('thread/queue/add', {threadId:thread,clientUserMessageId:id,
+      input:[{type:'text',text,text_elements:[]}]})
+    if (desktop && !await desktop.current()) throw new Error('session-changed')
+    if (desktop?.askBranch) await add('pirten-branch-'+source,branchPrompt)
+    await add('pirten-'+source,prompt)
+  })
   return thread
 }
 
 // True once the queued handoff has reached the thread's history.
 export async function handoffStarted(home, thread, source) {
   let file
-  try { file = await findRollout(home, thread) } catch (error) {
+  try { file = await findRollout(home, thread, 'desktop') } catch (error) {
     if (error.code === 'ENOENT') return false
     throw error
   }

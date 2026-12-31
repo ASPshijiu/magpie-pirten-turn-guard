@@ -6,6 +6,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { homedir } from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { macCodex } from './desktop.mjs'
 
 const magpie = '/Applications/magpie.app/Contents/MacOS/magpie'
 const original = 'github:jliushi/magpie-pirten-turn-guard'
@@ -62,7 +63,7 @@ async function upgradeKnownBuild(pkg) {
       if (error.code !== 'ENOENT') throw error
     })
     // 旧版清单不含新增模块，校验原有全部文件后才添加新模块。
-    if (!info && ['belay.mjs','belay-sync.mjs','successor.mjs','stop.mjs','idle_review.py'].includes(name) && updates.length) {
+    if (!info && ['belay.mjs','belay-sync.mjs','successor.mjs','stop.mjs','idle_review.py','desktop.mjs'].includes(name) && updates.length) {
       updates.unshift({file,next:await readFile(path.join(source,name))})
       continue
     }
@@ -120,9 +121,9 @@ async function install() {
   const [active, inactive] = restoring ? [original, local] : [local, original]
   if (restoring && (!old || !previous)) throw new Error('未找到可恢复的原版或本地版')
   if (!restoring) {
-    const clients = ['/Applications/codexhost.app/Contents/MacOS/codexhost','/Applications/Belay.app/Contents/MacOS/desktop']
+    const clients = ['/Applications/codexhost.app/Contents/MacOS/codexhost','/Applications/Belay.app/Contents/MacOS/desktop',...(macCodex()||[])]
     await Promise.any(clients.map(file=>access(file,constants.X_OK))).catch(()=>{
-      throw new Error('未找到 CodexHost 或 Belay，请先在本机安装客户端。')
+      throw new Error('未找到 Codex 桌面端、CodexHost 或 Belay，请先在本机安装客户端。')
     })
     await stage()
   }

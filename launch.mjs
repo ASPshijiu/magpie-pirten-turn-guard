@@ -10,6 +10,7 @@ import { findDesktopCodex, handoffStarted, openDesktopThread, successorFor } fro
 
 import { archiveChannel, launchCodexHost, sourceGoal } from './codexhost.mjs'
 import { launchBelay } from './belay.mjs'
+import { createMacDesktop } from './desktop.mjs'
 
 const helper = fileURLToPath(new URL('./same_tab.py', import.meta.url))
 const python = path.join(process.env.SystemRoot || 'C:\\Windows', 'py.exe')
@@ -208,7 +209,8 @@ export async function launchDesktop(home, brief, thread, options, open = openDes
   if (!await options.current()) return 'session-changed'
   if (!options.claim()) return 'duplicate'
   for (let attempt = 0; attempt < 3; attempt++) {
-    await open(thread)
+    // 桌面端已占用写入锁时，分支查询可能仍在进行。只观察同一线程。
+    if (!attempt || !options.opened?.()) await open(thread)
     for (let poll = 0; poll < 20; poll++) {
       await pause(1000)
       if (await handoffStarted(home, thread, brief.source)) return 'desktop'
@@ -223,21 +225,23 @@ export async function transfer(home, request, launch, adapter, desktop = launchD
   const prepare = adapter ?? successorFor
   const belay = request.target === 'belay'
   launch ??= belay ? launchBelay : request.target === 'codexhost' ? launchCodexHost : launchPending
-  const file = await findRollout(home, request.id, request.target)
+  const desktopEnabled = request.target==='codexhost' && request.desktop===true
+  const file = await findRollout(home, request.id, desktopEnabled?'desktop':request.target)
   if (!file) return 'missing'
   const result = await readHandoff(home, file, request)
   if (!result) return 'skipped'
   const active = () => !request.active || request.active(result.belayAgents)
   if (!active()) return 'continued'
   const { turn, brief, surface } = result
+  const macDesktop = desktopEnabled && surface==='desktop'
   const recovery = request.focus
   if (recovery && (recovery.turn !== turn.turn_id || recovery.stoppedAt !== brief.stoppedAt)) return 'session-changed'
-  if (belay && (result.goal.triggered || result.goal.updated || result.goal.status && result.goal.status !== 'complete')) {
-    return 'belay-goal-stopped'
+  if ((belay || macDesktop) && (result.goal.triggered || result.goal.updated || result.goal.status && result.goal.status !== 'complete')) {
+    return belay ? 'belay-goal-stopped' : 'desktop-goal-stopped'
   }
   let { version, sourceDigest, runningCommands, commandTurns } = result
   if (!(await stat(brief.cwd)).isDirectory()) return 'missing-directory'
-  const goal = request.target === 'codexhost'
+  const goal = request.target === 'codexhost' && !macDesktop
     ? await sourceGoal(home, request.id, result.goal, request.continueGoal === true, connect)
     : null
   if (goal === false) return 'codexhost-goal-stopped'
@@ -293,7 +297,7 @@ export async function transfer(home, request, launch, adapter, desktop = launchD
         brief.backgroundNote = '原会话交接时仍有 ' + runningCommands.length + ' 项后台命令。完成任务后请在原授权范围内核实并正常释放本任务独占且已用完的临时资源。保留仍在使用、归属不明或其他会话依赖的进程。'
       } else delete brief.backgroundNote
       const body = JSON.stringify(brief, null, 2)
-      if (belay) briefDigest = digest(body)
+      if (belay || macDesktop) briefDigest = digest(body)
       await writeFile(saved, body, { mode: 0o600 })
     }
     await saveBrief()
@@ -306,7 +310,7 @@ export async function transfer(home, request, launch, adapter, desktop = launchD
     async function refresh() {
       if (!active()) return false
       const latest = await readHandoff(home, file, request)
-      if (!latest || latest.version.size <= version.size || latest.turn.turn_id !== turn.turn_id ||
+      if (!latest || latest.surface!==surface || latest.version.size <= version.size || latest.turn.turn_id !== turn.turn_id ||
           latest.brief.stoppedAt !== brief.stoppedAt || await readFile(lock, 'utf8') !== owner) return false
       version = latest.version
       sourceDigest = latest.sourceDigest
@@ -320,6 +324,7 @@ export async function transfer(home, request, launch, adapter, desktop = launchD
     }
     async function current() {
       if (belay && await findRollout(home, request.id, 'belay') !== file) return false
+      if (macDesktop && await findRollout(home,request.id,'desktop')!==file) return false
       const info = await stat(file)
       if (info.size > version.size) return refresh()
       return info.size === version.size && info.mtimeMs === version.mtimeMs &&
@@ -339,6 +344,14 @@ export async function transfer(home, request, launch, adapter, desktop = launchD
     if (!await current()) {
       await release()
       return 'continued'
+    }
+    if (macDesktop) {
+      const client = request.macDesktop || createMacDesktop(home)
+      const resultCode = await client.start(result,file,promptFor(brief.source,saved),{
+        current,active,claimTab,onHandoff,askBranch:request.askBranch===true,kind:request.kind
+      },desktop)
+      await release()
+      return resultCode
     }
     // Prepare the new thread before anything is sent. The handoff waits in its
     // queue, so only /resume has to be typed. The branch question needs /new.
@@ -370,6 +383,7 @@ export async function transfer(home, request, launch, adapter, desktop = launchD
       request.onHandoff?.({ source: brief.source, sourceTurn: turn.turn_id, cwd: brief.cwd,
         provider: request.provider, sourceBytes: version.size, sourceMtime: version.mtimeMs, sourceDigest, runningCommands,
         ...(belay ? {belay:{...proof,sourceFile:file,briefDigest,kind:request.kind},commandTurns,belayAgents:result.belayAgents} : {}),
+        ...(macDesktop ? {desktop:{...proof,briefDigest},commandTurns} : {}),
         reader, readerTurn, ...(goal ? { goal } : {}) })
     }
     const status = await launch(turn, brief, saved, { provider: request.provider, tabMode: request.tabMode, askBranch: request.askBranch === true,
