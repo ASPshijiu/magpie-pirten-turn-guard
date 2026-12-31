@@ -773,7 +773,7 @@ test('A lock left by a restarted host is reclaimed only when no key was ever sen
   for (const [owner, unsent, expected] of [
     [dead, true, 'launched'],
     [dead, false, 'duplicate'], // keys may already have been typed
-    [process.ppid, true, 'duplicate'] // the owner is still running
+    [process.ppid, true, 'claimed'] // the owner is still running: try again later
   ]) {
     const {home} = await fixture(t)
     const folder = path.join(home, 'pirten-handoff', id)

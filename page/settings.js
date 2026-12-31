@@ -20,6 +20,7 @@ const tabs = [...document.querySelector('.settings-tabs').querySelectorAll('[rol
 const state = document.querySelector('#runtime-state')
 const pause = document.querySelector('#pause')
 const reason = document.querySelector('#pause-reason')
+const notices = document.querySelector('#notices')
 let options = {}
 let runtime, providerIds, loadingStatus = false
 
@@ -44,7 +45,75 @@ const deliveryIssues = {
   'desktop-not-opened': '桌面端未确认打开新会话。',
   'resume-unconfirmed': '等待确认交接消息，正在重试打开同一会话。',
   'same-tab-not-ready': '正在后台接续。',
+  'resumed-background': '上次接续在后台运行，界面没有自动切换。本轮跑完后从会话列表打开（终端里用 /resume）。',
   'early-limit': '新会话很快再次报错，已停止这条接续。'
+}
+
+// Outcomes kept per conversation, each with what the user can do about it.
+const outcomes = {
+  'resumed-background': item => item.done === 'failed' ? '后台接续因报错停下了。打开接续会话查看。'
+    : item.done ? '后台接续已跑完。打开接续会话查看结果。' : '接续在后台运行，界面没有自动切换。跑完后打开接续会话查看。',
+  'needs-open': () => '接续消息在排队。打开这个会话即开始，需要审批时在那里确认；没有自动开始就发一句“继续”。',
+  forwarded: () => '原会话再次中断，新要求已转给接续会话。打开它查看进展。',
+  'forward-refused': () => '原会话的权限等设置和接续会话不同，新要求没有转发。请打开接续会话补充。',
+  'resume-unconfirmed': () => '接续消息还没确认送达。打开这个会话即可开始。',
+  'app-server-profile': () => '原会话的权限等设置无法原样复原，没有交接。请回原会话处理，或新开会话。',
+  'app-server-failed': () => '多次未能准备接续会话，插件仍在重试。请确认 Codex 能正常启动。',
+  'codex-missing': () => '找不到可用的 Codex 程序。安装或更新 Codex 后，在原会话发一条消息。',
+  'missing-directory': () => '原工作目录已不存在。恢复目录后，在原会话发一条消息即可重新接续。',
+  'history-unreadable': () => '读不全原会话记录，没有发送残缺的交接。请新开会话交代任务。',
+  'early-limit': () => '新会话很快再次报错，已停止这条接续。请检查供应商后手动继续。',
+  'subagent-queued': () => '子代理接续消息还在排队。打开这个会话即可执行。',
+  'subagent-interrupted': () => '子代理接续停在这个会话里。打开它发一条消息即可继续。',
+  'subagent-early-limit': () => '接替的子代理很快又失败，已停止补派。请在主会话确认后继续。',
+  'subagent-loop-guard': () => '子代理反复失败，已停止补派。请在主会话确认后继续。',
+  'run-stopped': () => '后台接续停下了（原会话设置已改，或多次被打断），没有再自动续跑。打开接续会话发一句“继续”。',
+  'draft-cut': () => '搬移输入框草稿时被打断。在原输入框按 Ctrl+Y 找回草稿。'
+}
+// Threads the user is asked to open, so terminals also get the command.
+const openable = new Set(['resumed-background', 'needs-open', 'forwarded', 'forward-refused', 'resume-unconfirmed',
+  'subagent-queued', 'subagent-interrupted', 'run-stopped'])
+const noticeKey = item => item.status + ':' + item.thread + ':' + item.at
+// Dismissals stay in this page: saving an option would restart the plugin.
+const dismissed = new Set(readDismissed())
+let renderedNotices = ''
+
+function readDismissed() {
+  try { return JSON.parse(localStorage.getItem('pirten-dismissed')) || [] } catch { return [] }
+}
+
+function dismiss(item) {
+  dismissed.add(noticeKey(item))
+  try { localStorage.setItem('pirten-dismissed', JSON.stringify([...dismissed].slice(-50))) } catch {}
+  renderNotices()
+}
+
+function renderNotices() {
+  const list = (Array.isArray(runtime?.notices) ? runtime.notices : []).filter(item =>
+    Object.hasOwn(outcomes, item?.status) && Date.now() - item.at < 3 * 86400000 && !dismissed.has(noticeKey(item)))
+  const signature = list.map(item => noticeKey(item) + (item.done ? ':done' : '')).join()
+  notices.hidden = !list.length
+  // Unchanged entries keep their buttons focused across status refreshes.
+  if (signature === renderedNotices) return
+  renderedNotices = signature
+  notices.replaceChildren(...list.map(item => {
+    const row = document.createElement('div')
+    row.dataset.status = item.status
+    const text = document.createElement('p')
+    text.textContent = outcomes[item.status](item)
+    const where = document.createElement('small')
+    const terminal = openable.has(item.status) && (item.surface === 'cli' || item.surface === 'shared')
+    const desktop = openable.has(item.status) && item.surface === 'desktop'
+    where.textContent = new Date(item.at).toLocaleString('zh-CN', {hour12: false}) +
+      (terminal ? ' · 终端：codex resume ' + item.thread : ' · 会话 ' + item.thread) +
+      (desktop ? ' · 列表中以“【Pirten 自动接续”开头' : '')
+    const button = document.createElement('button')
+    button.type = 'button'
+    button.textContent = '知道了'
+    button.addEventListener('click', () => dismiss(item))
+    row.replaceChildren(text, where, button)
+    return row
+  }))
 }
 
 function renderClient(current, paused) {
@@ -78,6 +147,7 @@ function renderStatus() {
   document.querySelector('#pause-time').textContent = paused
     ? new Date(runtime.stop.at).toLocaleString('zh-CN', {hour12: false}) : ''
   renderClient(current && active && ids.size > 0, paused)
+  renderNotices()
   let label = '正在监控'
   if (!active) label = '已关闭'
   else if (paused) label = current ? '已暂停' : '上次记录为暂停'

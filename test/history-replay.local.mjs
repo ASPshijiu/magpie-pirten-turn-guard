@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { appendFile, copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { appendFile, copyFile, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { candidate, findRollout, handoffFolder, readHandoff, surfaceFile } from '../handoff.mjs'
@@ -137,6 +137,17 @@ async function replayTurn(root, row, request, label, checkDuplicate, checkLaunch
   const file = path.join(root, path.relative(codexHome, history.file))
   await mkdir(path.dirname(file), {recursive:true})
   await writeFile(file, serialize(records))
+  // A fork or rewound thread keeps its earlier records in the files it names.
+  for (let base = records[0].payload.history_base; base;) {
+    const sessions = path.join(codexHome, 'sessions')
+    const name = (await readdir(sessions, {recursive: true}))
+      .find(name => name.endsWith('-' + base.thread_id + '.jsonl') || name.endsWith('_' + base.thread_id + '.jsonl'))
+    assert.ok(name, label + ' 找不到分支会话引用的历史')
+    const source = path.join(sessions, name), target = path.join(root, path.relative(codexHome, source))
+    await mkdir(path.dirname(target), {recursive: true})
+    await copyFile(source, target)
+    base = JSON.parse((await readFile(source, 'utf8')).split('\n')[0]).payload.history_base
+  }
   // Validate chains against their original read-only receipts before moving
   // the working directory into the isolated terminal simulation.
   const result = await readHandoff(codexHome, file, request)
@@ -263,7 +274,7 @@ async function replayTurn(root, row, request, label, checkDuplicate, checkLaunch
   }
   const desktop = () => { launches++; return 'desktop-not-opened' }
   const run = () => transfer(root, request, launch, prepare, desktop, async () => {})
-  assert.equal(await run(), 'resumed', label)
+  assert.equal(await run(), 'resumed-background', label)
   if (checkDuplicate) assert.equal(await run(), 'duplicate', label)
   assert.equal(prepared, 1, label)
   assert.equal(launches, 1, label)
@@ -350,7 +361,7 @@ finally:
     }
     const launch = (...args) => launchPending(...args, consoleReplay, ms => { clock += ms }, () => clock)
     const results = await Promise.all([transfer(root, request, launch, prepare), transfer(root, request, launch, prepare)])
-    assert.deepEqual(results.sort(), ['duplicate', 'resumed'])
+    assert.deepEqual(results.sort(), ['duplicate', 'resumed-background'])
     assert.ok(clock < recoverAt)
     assert.equal(activations, 1)
     assert.deepEqual(checks, [[25, 0]])

@@ -1417,8 +1417,430 @@ PICKER_DIRECTORY = [
 ]
 
 
+EXPERIMENTAL = [
+    ERROR, "", "  Experimental features", "  Checked features are configured on. Some take effect only in new",
+    "", "› [ ] Bundled tools in login shells  Keep bundled tools such as ripgrep available when",
+    "                                     login shell startup resets PATH.",
+    "  [ ] Network proxy                  Apply network proxy restrictions to sandboxed",
+    "                                     sessions that already have network access.",
+    "  [ ] System proxy                   Use macOS or Windows system proxy settings for Codex",
+    "                                     requests.",
+    "  [ ] Prevent sleep while running    Keep your computer awake while Codex is running a",
+    "                                     thread.", "", "", "  space toggle · enter save · esc cancel",
+]
+APPROVAL = [
+    "  Would you like to run the following command?", "", "  $ Set-Content -Path approved.txt -Value ran", "",
+    "› 1. Yes, proceed (y)", "  2. Yes, and don't ask again for commands that start with `Set-Content",
+    "     -Path approved.txt", "     -Value ran` (p)", "  3. No, and tell Codex what to do differently (esc)",
+    "  ", "  ", "  ", "  ", "  Press enter to confirm or esc to cancel",
+]
+
+
+class Composer:
+    """Codex 0.180's composer as the helper drives it: logical lines with a caret,
+    a one-slot cut buffer, undo, a height limit, popups and the status row."""
+
+    def __init__(self, draft, *, height=None, width=80, undo=True, lag=0, busy=0):
+        # A busy Codex reads keys only after `busy` looks at the old screen.
+        self.busy, self.waiting, self.queued = busy, 0, []
+        self.text = "\n".join(draft)
+        self.caret = len(self.text)
+        self.cut = ""
+        self.undos, self.redos = [], []
+        self.height, self.width, self.undo_bound, self.lag = height, width, undo, lag
+        self.scroll = self.swallow = 0
+        self.stale = self.overlay = None
+        self.loaded = self.cancelled = False
+        self.fail_switch = self.held_elsewhere = False
+        self.paste_instead = None
+        self.submitted, self.batches, self.hooks = [], [], []
+
+    def bol(self, at=None):
+        return self.text.rfind("\n", 0, self.caret if at is None else at) + 1
+
+    def eol(self, at=None):
+        end = self.text.find("\n", self.caret if at is None else at)
+        return len(self.text) if end < 0 else end
+
+    def edit(self, text, caret, record=True):
+        if record and text != self.text:
+            self.undos.append((self.text, self.caret))
+            self.redos.clear()
+        self.text, self.caret = text, caret
+
+    def type(self, chars, record=True):
+        """The user, or a burst of characters, types at the caret."""
+        self.edit(self.text[:self.caret] + chars + self.text[self.caret:], self.caret + len(chars), record)
+
+    def key(self, code, char, mods, burst):
+        if code == 0x45 and mods == 8:
+            self.caret = self.eol(min(self.caret + 1, len(self.text))) if self.caret == self.eol() else self.eol()
+        elif code == 0x41 and mods == 8:
+            self.caret = self.bol(max(0, self.caret - 1)) if self.caret == self.bol() else self.bol()
+        elif code == 0x24:
+            self.caret = self.bol()
+        elif code == 0x23:
+            self.caret = self.eol()
+        elif code == 0x08:
+            if self.caret:
+                self.edit(self.text[:self.caret - 1] + self.text[self.caret:], self.caret - 1)
+        elif code == 0x2E:
+            # Codex keeps the command name as one element.
+            size = 7 if self.text.startswith("/resume ", self.caret) else 1
+            self.edit(self.text[:self.caret] + self.text[self.caret + size:], self.caret)
+        elif code == 0x55 and mods == 8:
+            start = self.bol()
+            start -= start == self.caret and start > 0
+            if start != self.caret:
+                self.cut = self.text[start:self.caret]
+                self.edit(self.text[:start] + self.text[self.caret:], start)
+        elif code == 0x59 and mods == 8:
+            self.type(self.paste_instead if self.loaded and self.paste_instead is not None else self.cut)
+        elif code == 0x4A and mods == 8:
+            self.type("\n")
+        elif code == 0x76:
+            source, target = (self.redos, self.undos) if mods else (self.undos, self.redos)
+            if self.undo_bound and source:
+                target.append((self.text, self.caret))
+                self.text, self.caret = source.pop()
+        elif code == 13:
+            self.enter()
+        elif code == 0xE7:
+            self.type(char, record=not burst)
+        else:
+            raise AssertionError((code, mods))
+
+    def popup(self):
+        word = self.text[:self.caret].split(" ")[-1]
+        return word.startswith("@")
+
+    def enter(self):
+        if self.text.startswith("/resume "):
+            self.text, self.caret, self.undos, self.redos = "", 0, [], []
+            self.loaded = not self.fail_switch
+        elif self.swallow:
+            self.swallow -= 1
+        elif not self.popup():
+            self.submitted.append(self.text)
+            self.text, self.caret, self.undos = "", 0, []
+
+    def press(self, pid, keys, restoring=False):
+        keys = list(keys)
+        if self.cancelled and not restoring:
+            raise RuntimeError("codex-closed")
+        if self.lag:
+            self.stale = [self.frame(), self.lag]
+        self.batches.append(keys)
+        self.queued.append(keys)
+        self.waiting = self.busy
+        if not self.busy:
+            self.drain()
+
+    def drain(self, *args):
+        while self.queued:
+            self.read(self.queued.pop(0))
+        return True
+
+    def read(self, keys):
+        previous = None
+        for code, char, mods in keys:
+            self.key(code, char, mods, burst=code == previous == 0xE7)
+            previous = code
+        for hook in list(self.hooks):
+            hook(self, keys)
+
+    def rows(self):
+        """Visual rows and the row holding the caret."""
+        rows, at, offset = [], 0, 0
+        for line in self.text.split("\n"):
+            pieces = [line[i:i + self.width] for i in range(0, len(line), self.width)] or [""]
+            for index, piece in enumerate(pieces):
+                start = offset + index * self.width
+                if start <= self.caret <= offset + len(line) and self.caret >= start:
+                    at = len(rows)
+                rows.append(piece)
+            offset += len(line) + 1
+        return rows, at
+
+    def frame(self):
+        if self.overlay:
+            return -1, self.overlay, []
+        above = [ERROR, ""]
+        if self.popup():
+            above += ["› shot.txt  ./      File", "", "  enter/tab insert · esc close · ↑/↓ select · ←/→ filter", ""]
+        if not self.text:
+            return 2, above + [EMPTY], ["", STATUS, WARNING]
+        rows, at = self.rows()
+        tall = bool(self.height) and len(rows) > self.height
+        top = 0
+        if tall:
+            top = self.scroll = max(at - self.height + 1, min(self.scroll, at, len(rows) - self.height))
+        shown = rows[top:top + self.height] if tall else rows
+        shown = [(("› " if i == 0 else "  ") + row).rstrip() for i, row in enumerate(shown)]
+        if tall and top:
+            shown[0] += "    ↑"
+        if tall and top + self.height < len(rows):
+            shown[-1] += "    ↓"
+        caret = at - top
+        x = 2 + self.caret - self.bol() if caret == len(shown) - 1 and not tall else -1
+        return x, above + shown[:caret + 1], shown[caret + 1:] + ([] if tall else ["", STATUS, WARNING])
+
+    def screen(self, expected=None):
+        self.waiting -= 1
+        if self.queued and self.waiting <= 0:
+            self.drain()
+        if self.stale and self.stale[1] > 0:
+            self.stale[1] -= 1
+            return self.stale[0]  # Codex has not redrawn yet
+        return self.frame()
+
+
 class ResumeReplay(unittest.TestCase):
     """The queued handoff path types only /resume and waits for the thread to load."""
+
+    def carried(self, draft, *, typing=0, hooks=(), **options):
+        """Move `draft` from a composer replaying Codex's editing keys."""
+        setup = {key: options.pop(key) for key in ("fail_switch", "held_elsewhere", "swallow", "paste_instead")
+                 if key in options}
+        fake = Composer(draft, **options)
+        for key, value in setup.items():
+            setattr(fake, key, value)
+        fake.hooks = list(hooks)
+        self.time, self.sent = 0, []
+
+        def send(pid, text):
+            self.sent.append(text)
+            fake.press(pid, [(13 if char == "\r" else 0xE7, char, 0) for char in text])
+
+        def screen(expected=None):
+            if typing and self.time < typing and not fake.batches:
+                return 3, [ERROR, "", "› " + draft[-1][:1 + int(self.time)]], ["", STATUS, WARNING]
+            return fake.screen(expected)
+
+        def owner(file):
+            return 99 if fake.held_elsewhere else 42 if fake.loaded else None
+
+        with TemporaryDirectory() as folder, patch.object(tab, "press", side_effect=fake.press), \
+                patch.object(tab, "send", side_effect=send), patch.object(tab, "screen", side_effect=screen), \
+                patch.object(tab, "codex_owner", side_effect=owner), \
+                patch.object(tab, "delivery_cancelled", side_effect=lambda: fake.cancelled), \
+                patch.object(tab, "shared_process", return_value=False), \
+                patch.object(tab, "drain", side_effect=fake.drain), \
+                patch.object(tab.sys, "stderr", new_callable=io.StringIO) as stderr:
+            cut_file = Path(folder) / "draft.cut"
+            fake.marker = cut_file
+            try:
+                status = tab.carry_draft(42, self.locks, MODEL, SUCCESSOR, lambda: True, "source",
+                                         cut_file=cut_file)
+            except RuntimeError:
+                status = tab.HANDOFF_UNCONFIRMED  # as __main__ does
+            fake.kept = cut_file.exists()
+            fake.check = stderr.getvalue().strip()
+        return status, fake
+
+    def test_a_draft_moves_to_the_new_thread_and_is_sent(self):
+        for draft in (["先别推送"], ["1. 修复支付", "", "2. 再跑测试"], ["很长的第%02d行" % i for i in range(9)],
+                      ["结尾有换行", ""], ["", "补充说明：先别推送"]):
+            with self.subTest(draft=draft):
+                marked = []
+                status, fake = self.carried(draft, hooks=[lambda f, keys: marked.append(f.marker.exists())
+                                                          if keys == list(tab.CUT_LINE) else None])
+                self.assertEqual((status, fake.check), (0, ""))
+                self.assertEqual(fake.submitted, [tab.BREAK.join(draft) + " "])
+                self.assertIn("/resume " + SUCCESSOR, self.sent)
+                self.assertGreaterEqual(self.time, tab.DRAFT_IDLE)
+                # The marker exists for every cut and goes once the draft is sent.
+                self.assertTrue(marked and all(marked))
+                self.assertFalse(fake.kept)
+
+    def test_keys_codex_has_not_read_yet_are_waited_for(self):
+        # A busy Codex leaves keys unread; the screen still shows the old state.
+        for draft, options in ((["很长的一段说明文字，" * 60], {"width": 40, "height": 8}),
+                               (["第%02d行 条目说明" % i for i in range(20)], {"height": 8}),
+                               (["先别推送", "再跑测试"], {})):
+            with self.subTest(draft=draft[0][:12]):
+                status, fake = self.carried(draft, busy=80, **options)
+                self.assertEqual((status, fake.kept, fake.queued), (0, False, []))
+                sent = fake.submitted or [fake.text]
+                self.assertEqual(sent[0].rstrip(), tab.BREAK.join(draft))
+
+    def test_tall_drafts_and_late_redraws_add_no_stray_breaks(self):
+        for draft, options in ((["第%02d行" % i for i in range(16)], {"height": 10}),
+                               (["第%02d行" % i for i in range(16)], {"height": 10, "lag": 3}),
+                               (["单行草稿"], {"lag": 4}), (["甲", "乙"], {"lag": 4})):
+            with self.subTest(draft=draft[0], **options):
+                status, fake = self.carried(draft, **options)
+                self.assertEqual((status, fake.check), (0, ""))
+                self.assertEqual(fake.submitted, [tab.BREAK.join(draft) + " "])
+
+    def test_a_draft_is_not_taken_while_it_is_being_typed(self):
+        draft = "这段话还没有打完呢一二三四五六七八九十甲乙丙丁"
+        status, fake = self.carried([draft], typing=20)
+        self.assertEqual(status, 0)
+        self.assertGreaterEqual(self.time, 20 + tab.DRAFT_IDLE)
+        self.assertEqual(fake.submitted, [draft + " "])
+
+    def test_a_wrong_paste_or_a_command_draft_is_never_submitted(self):
+        # A paste holding only part of the draft is as wrong as other text.
+        for draft, options, check in ((["先别推送"], {"paste_instead": "别的内容"}, "04"),
+                                      (["先别推送，等我看过"], {"paste_instead": "等我看过"}, "04"),
+                                      (["先别推送"], {"paste_instead": "先别推送，立即部署"}, "03"),
+                                      (["/model"], {}, ""), (["!rm -r build"], {}, ""),
+                                      (["", "/review 支付"], {}, "")):
+            with self.subTest(draft=draft, **options):
+                status, fake = self.carried(draft, **options)
+                self.assertEqual(status, 0)
+                self.assertEqual(fake.submitted, [])
+                self.assertEqual(self.sent.count("\r"), 1)  # only the /resume command
+                self.assertEqual(fake.check, check and "pirten-check=draft-" + check)
+                self.assertEqual(fake.kept, check == "04")
+
+    def test_a_popup_gets_a_second_enter(self):
+        status, fake = self.carried(["看一下 @src"])
+        self.assertEqual((status, fake.submitted), (0, ["看一下 @src "]))
+        status, fake = self.carried(["先别推送"], swallow=1)
+        self.assertEqual((status, fake.submitted, self.sent.count("\r")), (0, ["先别推送 "], 3))
+
+    def test_enter_needs_the_exact_draft_right_before_it(self):
+        def after_the_space(change):
+            def hook(fake, keys):
+                if keys == [(0xE7, " ", 0)]:
+                    change(fake)
+            return hook
+        for name, change in (("typing", lambda f: f.type("，等等")),
+                             ("approval", lambda f: setattr(f, "overlay", APPROVAL)),
+                             ("cancel", lambda f: setattr(f, "cancelled", True))):
+            with self.subTest(name):
+                status, fake = self.carried(["把 build 目录删掉"], hooks=[after_the_space(change)])
+                self.assertEqual((status, fake.submitted, self.sent.count("\r")), (0, [], 1))
+                self.assertFalse(fake.kept)  # the draft stays visible in the composer
+
+    def test_typing_during_the_move_is_never_submitted_or_reordered(self):
+        draft = ["第一行 删除日志前先备份", "第二行 然后检查磁盘", "第三行 最后告诉我结果"]
+        def once(extra):
+            done = []
+            def hook(fake, keys):
+                if keys == list(tab.CUT_LINE) and not done:
+                    done.append(fake.type(extra))  # lands on the line that was just emptied
+            return hook
+        def slowly():
+            typed = iter("，千万别直接删")
+            def hook(fake, keys):
+                if tab.CUT_LINE[0] in keys:
+                    fake.type(next(typed, ""))
+            return hook
+        for extra, hook in (("先别", once("先别")), ("，", slowly())):
+            with self.subTest(extra):
+                status, fake = self.carried(draft, hooks=[hook])
+                self.assertEqual((status, fake.check), (tab.HANDOFF_UNCONFIRMED, "pirten-check=draft-01"))
+                self.assertEqual(fake.submitted, [])
+                self.assertEqual(self.sent, [])
+                self.assertEqual(fake.text.replace(tab.BREAK, "\n"), "\n".join(draft) + extra)
+                self.assertFalse(fake.kept)
+
+    def test_a_tall_command_is_moved_but_never_run(self):
+        draft = ["/review focus on payment code"] + ["第%02d行" % i for i in range(15)]
+        status, fake = self.carried(draft, height=10)
+        self.assertEqual((status, fake.submitted, fake.check), (0, [], ""))
+        self.assertEqual(fake.text, tab.BREAK.join(draft))
+        # Longer than two views: the middle is read too, then it is sent.
+        for count in (30, 75):
+            draft = ["第%02d行 条目说明" % i for i in range(count)]
+            status, fake = self.carried(draft, height=10)
+            self.assertEqual((status, fake.submitted, fake.check), (0, [tab.BREAK.join(draft) + " "], ""))
+        # A line ending in an arrow is not a scroll mark: it is still sent.
+        status, fake = self.carried(["价格走势 ↓"])
+        self.assertEqual((status, fake.submitted), (0, ["价格走势 ↓ "]))
+        # Repeated lines cannot be pieced together for certain: moved, never sent.
+        draft = ["同样的一行内容，重复很多次"] * 30
+        status, fake = self.carried(draft, height=10)
+        self.assertEqual((status, fake.submitted, fake.check), (0, [], "pirten-check=draft-03"))
+        self.assertEqual(fake.text, tab.BREAK.join(draft))
+        self.assertFalse(fake.kept)
+
+    def test_a_failed_switch_restores_the_draft_with_its_line_breaks(self):
+        draft = ["第一行说明", "  第二行 保留缩进", "第三行"]
+        for name, options in (("held", {"held_elsewhere": True}), ("unconfirmed", {"fail_switch": True})):
+            with self.subTest(name):
+                status, fake = self.carried(draft, **options)
+                self.assertNotEqual(status, 0)
+                self.assertEqual(fake.submitted, [])
+                # Undo brings back the lines; a submitted /resume cleared its history.
+                lines = "\n" if name == "held" else tab.BREAK
+                self.assertEqual(fake.text, lines.join(draft))
+                self.assertFalse(fake.kept)
+        status, fake = self.carried(draft, held_elsewhere=True, undo=False)
+        self.assertEqual((status, fake.text), (tab.NEW_THREAD_ACTIVE, tab.BREAK.join(draft)))
+
+    def test_a_key_typed_into_the_resume_command_is_kept_after_the_draft(self):
+        def hook(fake, keys):
+            if fake.text == "/resume " + SUCCESSOR:
+                fake.type("x")
+        status, fake = self.carried(["别改数据库结构"], hooks=[hook])
+        self.assertEqual(status, tab.HANDOFF_UNCONFIRMED)
+        self.assertEqual((fake.text, fake.submitted), ("别改数据库结构x", []))
+        self.assertNotIn("\r", self.sent)
+        self.assertFalse(fake.kept)
+
+    def test_cancellation_after_the_cut_restores_the_draft_without_enter(self):
+        draft = ["需求说明：支付回调要做幂等", "订单状态机补齐超时分支"]
+        def when(test):
+            def hook(fake, keys):
+                if test(fake, keys):
+                    fake.cancelled = True
+            return hook
+        for name, test in (("after the cut", lambda f, keys: keys == list(tab.CUT_LINE) and not f.text),
+                           ("in the loop", lambda f, keys: keys == list(tab.CUT_LINE)),
+                           ("resume typed", lambda f, keys: f.text.startswith("/resume "))):
+            with self.subTest(name):
+                status, fake = self.carried(draft, hooks=[when(test)])
+                self.assertNotEqual(status, 0)
+                self.assertEqual(fake.submitted, [])
+                self.assertNotIn("\r", self.sent)
+                self.assertEqual(fake.text.replace(tab.BREAK, "\n"), "\n".join(draft))
+                self.assertFalse(fake.kept)
+                last_cut = max(i for i, keys in enumerate(fake.batches) if keys == list(tab.CUT_LINE))
+                self.assertTrue(any(tab.PASTE_CUT[0] in keys or tab.UNDO[0] in keys
+                                    for keys in fake.batches[last_cut + 1:]))
+
+    def test_text_typed_in_the_new_thread_stays_below_the_draft(self):
+        def hook(fake, keys):
+            if fake.loaded and not fake.text and (13, "\r", 0) in keys:
+                fake.type("新消息")
+        status, fake = self.carried(["先别推送"], hooks=[hook])
+        self.assertEqual((status, fake.submitted, fake.check), (0, [], "pirten-check=draft-02"))
+        self.assertEqual(fake.text, "先别推送\n新消息")
+        self.assertFalse(fake.kept)
+
+    def test_the_marker_stays_while_the_draft_is_only_in_the_cut_buffer(self):
+        def hook(fake, keys):
+            if keys == list(tab.CUT_LINE) and not fake.text:
+                fake.overlay = APPROVAL  # the composer is gone before the switch
+        status, fake = self.carried(["先别推送"], hooks=[hook])
+        self.assertNotEqual(status, 0)
+        self.assertEqual((fake.kept, fake.check, fake.cut), (True, "pirten-check=draft-04", "先别推送"))
+        self.assertNotIn("\r", self.sent)
+
+    def test_an_unreadable_composer_is_left_alone_within_seconds(self):
+        custom = (2, [ERROR] + [""] * 20 + ["› 先别推送"], ["", "  mock-model default", WARNING])
+        for name, frame in (("status line", custom), ("picker", (-1, EXPERIMENTAL, [])),
+                            ("approval", (-1, APPROVAL, []))):
+            with self.subTest(name), patch.object(tab, "press", side_effect=AssertionError("typed")):
+                self.time, self.frame = 0, frame
+                status = tab.carry_draft(42, self.locks, MODEL, SUCCESSOR, lambda: True, "source")
+                self.assertEqual(status, tab.NOT_EMPTY)
+                self.assertLess(self.time, 2 * tab.UNREADABLE)
+                self.claim.assert_not_called()
+
+    def test_pickers_are_not_drafts_and_an_empty_first_line_is(self):
+        for rows in (EXPERIMENTAL, APPROVAL):
+            self.assertIsNone(tab.composer_block((-1, rows, [])))
+        empty_first = (20, [ERROR, "", "", "›", "  补充说明：先别推送"], ["", STATUS, WARNING])
+        self.assertEqual(tab.draft_block(empty_first, verified=True), ("›", "  补充说明：先别推送"))
+        # Under an earlier prompt it must not pass for a blank /new page either.
+        header = [">_ OpenAI Codex (v0.180.0)", "C:\\work", "", "› 上一条消息", "", ERROR]
+        self.assertFalse(tab.welcome_page((20, header + ["", "›", "  补充说明"], ["", STATUS]), "C:\\work"))
+        self.assertIsNone(tab.draft_block((2, [ERROR, "", "›", "  "], ["", STATUS, WARNING]), verified=True))
 
     def setUp(self):
         for name in ("kernel", "rm"):
@@ -1602,7 +2024,7 @@ class ResumeReplay(unittest.TestCase):
             self.claim.assert_called_once()
 
     def test_shared_terminal_rejects_ambiguous_changed_and_occupied_tabs(self):
-        for case in [{'duplicate': True}, {'other': True}, {'pinned': 51}, {'draft': True}, {'missing': True},
+        for case in [{'duplicate': True}, {'other': True}, {'pinned': 51}, {'missing': True},
                      {'explicit': True, 'wrong_cwd': True},
                      {'wrong_cwd': True}, {'embedded': True, 'missing': True}, {'embedded': True, 'duplicate': True}]:
             self.assertNotEqual(self.replay_shared(**case), 0, case)

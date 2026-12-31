@@ -1,13 +1,15 @@
 // Continue subagents that a supplier rejected. Codex accepts no input for a
 // subagent thread, so one visible message is queued on the root conversation,
 // or on the thread that continued it, and that agent starts new subagents.
-// Nothing is typed and no model is called here.
+// Nothing is typed and no model is called here: the message runs once a Codex
+// window has that conversation open.
 import { createReadStream } from 'node:fs'
-import { mkdir, readdir, readFile, stat, writeFile } from 'node:fs/promises'
+import { mkdir, readdir, readFile, rename, rm, stat, utimes, writeFile } from 'node:fs/promises'
 import { createInterface } from 'node:readline'
 import path from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
-import { childNotice, findRollout, isLocalCodexUsage, isModelRoute, threadSurface, userText } from './handoff.mjs'
+import { childNotice, findRollout, isLocalCodexUsage, isModelRoute, threadLines, threadSurface,
+  userText } from './handoff.mjs'
 import { appServer, handoffStarted, openDesktopThread } from './successor.mjs'
 
 const threadId = /^[a-f0-9]{8}-[a-f0-9]{4}-7[a-f0-9]{3}-[a-f0-9]{4}-[a-f0-9]{12}$/i
@@ -17,6 +19,11 @@ const recordFile = (home, child) => path.join(folder(home), child + '.json')
 const briefFile = (home, child) => path.join(folder(home), child + '.brief.json')
 // Waiting sends nothing, so a long parent turn or a slow continuation is fine.
 const patience = 30 * 60_000
+// A working job keeps its records fresh. A PID can be reused, so a claim left
+// untouched this long holds nothing.
+const expiry = 10 * 60_000
+// Records in these states still have something to send or to see through.
+const unfinished = new Set(['pending', 'queued'])
 
 export function childCandidate(row, now, provider, maxAge = 60_000, includeGuard = false) {
   if (!provider || row?.kind !== 'collab_spawn' || row.err_type === 'agent_canceled' ||
@@ -39,23 +46,43 @@ function clip(text, max) {
   return text.slice(0, head) + '\n…中间内容已省略…\n' + text.slice(tail)
 }
 
-// One pass over a thread record, keeping only what the decisions need.
-async function scan(file) {
-  const seen = {spawns: [], users: [], progress: [], files: new Set(), replies: 0}
-  const lines = createInterface({input: createReadStream(file), crlfDelay: Infinity})
-  for await (const line of lines) {
+// Who a thread is: the session_meta of its own file.
+async function ownMeta(file) {
+  const input = createReadStream(file)
+  try {
+    for await (const line of createInterface({input, crlfDelay: Infinity})) {
+      try {
+        const record = JSON.parse(line)
+        if (record.type === 'session_meta') return record.payload
+      } catch { /* half written */ }
+    }
+  } finally { input.destroy() }
+}
+
+// One pass over a thread's history, keeping only what the decisions need. A
+// rewound or forked thread keeps its earlier records in other files. Those come
+// first and may be a parent's.
+async function scan(home, file) {
+  const seen = {meta: await ownMeta(file), spawns: [], users: [], progress: [], files: new Set(), replies: 0}
+  for await (const line of threadLines(home, file)) {
     let record
     try { record = JSON.parse(line) } catch { continue }
     const item = record.payload
     const at = Date.parse(record.timestamp)
-    if (record.type === 'session_meta') seen.meta ??= item
-    else if (record.type === 'turn_context') seen.turn = item
+    if (record.type === 'turn_context') seen.turn = item
     else if (record.type === 'token_usage_record') seen.replies++
     else if (record.type === 'event_msg') {
-      if (item.type === 'task_started') seen.running = item.turn_id
-      if (item.type === 'turn_aborted') seen.running = seen.end = undefined
+      if (item.type === 'task_started') {
+        seen.running = item.turn_id
+        seen.aborted = false
+      }
+      if (item.type === 'turn_aborted') {
+        seen.running = seen.end = undefined
+        seen.aborted = true
+      }
       if (item.type === 'task_complete') {
         seen.running = undefined
+        seen.aborted = false
         seen.end = {at, error: Boolean(item.error)}
       }
       const done = item.type === 'item_completed' && item.item
@@ -94,8 +121,22 @@ async function scan(file) {
 async function open(home, id) {
   if (!threadId.test(id)) return
   const file = await findRollout(home, id)
-  if (file) return scan(file)
+  if (file) return scan(home, file)
 }
+
+// Codex keeps this file locked while a process has the thread loaded. A killed
+// process leaves it behind unlocked; a normal exit removes it.
+async function writerLock(home, thread) {
+  try {
+    await readFile(path.join(home, 'thread-writer-locks', thread + '.lock'))
+    return 'left'
+  } catch (error) {
+    return error.code === 'ENOENT' ? 'none' : 'held'
+  }
+}
+
+// The record of a killed turn stays open for good.
+const turning = async (home, seen, owner) => Boolean(seen?.running) && await writerLock(home, owner) !== 'left'
 
 // Every subagent under this root whose last turn failed with the rejected request.
 export async function failedChildren(home, request) {
@@ -108,6 +149,8 @@ export async function failedChildren(home, request) {
     if (!seen) continue
     for (const child of seen.spawns) queue.push({thread: child, depth: depth + 1})
     if (!depth || seen.meta?.thread_source !== 'subagent' || seen.meta.id !== thread) continue
+    // A fork's history also lists the subagents of the thread it came from.
+    if (seen.meta.session_id && seen.meta.session_id !== request.id) continue
     if (!seen.end?.error || seen.running || Math.abs(seen.end.at - request.ended) > 10_000) continue
     if (seen.turn?.model !== request.model) continue
     // A rejected idle review is not an interrupted task.
@@ -124,6 +167,16 @@ export async function failedChildren(home, request) {
   return found
 }
 
+async function load(home, child) {
+  const file = recordFile(home, child)
+  let text, info
+  try { [text, info] = await Promise.all([readFile(file, 'utf8'), stat(file)]) } catch (error) {
+    if (error.code === 'ENOENT') return {}
+    throw error
+  }
+  try { return {record: JSON.parse(text), touched: info.mtimeMs} } catch { return {touched: info.mtimeMs} }
+}
+
 async function records(home) {
   let names
   try { names = await readdir(folder(home)) } catch (error) {
@@ -132,13 +185,59 @@ async function records(home) {
   }
   const found = []
   for (const name of names.filter(name => /^[a-f0-9-]{36}\.json$/i.test(name))) {
-    try { found.push(JSON.parse(await readFile(path.join(folder(home), name), 'utf8'))) } catch { /* half written */ }
+    const {record, touched} = await load(home, name.slice(0, -5))
+    if (record) found.push({...record, touched})
   }
   return found
 }
 
-const save = (home, record, options) =>
-  writeFile(recordFile(home, record.child), JSON.stringify(record), {mode: 0o600, ...options})
+// A reader, or a host that starts after a crash, never sees half a file.
+let writes = 0
+async function replace(file, text) {
+  const tmp = file + '.' + process.pid + '.' + (++writes) + '.tmp'
+  await writeFile(tmp, text, {mode: 0o600})
+  for (let attempt = 0; ; attempt++) {
+    try { return await rename(tmp, file) } catch (error) {
+      // Windows refuses while a scanner still has the old file open.
+      if (attempt < 5 && ['EPERM', 'EACCES', 'EBUSY'].includes(error.code)) await sleep(20)
+      else {
+        await rm(tmp, {force: true})
+        throw error
+      }
+    }
+  }
+}
+
+const save = (home, {touched, ...record}) => replace(recordFile(home, record.child), JSON.stringify(record))
+
+// Jobs of one host share the records, so each read with its write runs alone.
+let writing = Promise.resolve()
+function exclusively(work) {
+  const next = writing.then(work)
+  writing = next.catch(() => {})
+  return next
+}
+
+// Change a record unless it was cancelled or replaced by a newer failure meanwhile.
+const update = (home, record, changes) => exclusively(async () => {
+  const {record: latest} = await load(home, record.child)
+  if (latest && (latest.stoppedAt > record.stoppedAt ||
+      (['cancelled', 'cancelling'].includes(latest.status) && changes.status !== 'cancelled'))) return
+  await save(home, {...(latest || record), ...changes})
+})
+
+async function close(home, list, status, extra) {
+  for (const record of list) await update(home, record, {...extra, status})
+  return status
+}
+
+// Give claims up, so that any later attempt can take these failures.
+const release = (home, children) => exclusively(async () => {
+  for (const child of children) {
+    const {record} = await load(home, child)
+    if (record?.owner === process.pid && unfinished.has(record.status)) await save(home, {...record, owner: 0})
+  }
+})
 
 function alive(owner) {
   if (!owner) return false
@@ -150,35 +249,67 @@ function alive(owner) {
   }
 }
 
+// The records that running jobs of this host have claimed.
+const working = new Set()
+let heartbeat
+function hold(file) {
+  working.add(file)
+  heartbeat ||= setInterval(() => {
+    for (const file of working) utimes(file, new Date(), new Date()).catch(() => {})
+  }, 60_000).unref()
+}
+
+// 'here' or 'elsewhere' while a running job still has this record.
+function holder(home, record) {
+  if (record.owner === process.pid) return working.has(recordFile(home, record.child)) ? 'here' : undefined
+  if (alive(record.owner) && Date.now() - record.touched < expiry) return 'elsewhere'
+}
+
 // One message per failed subagent. A claim left by a failed attempt or a dead
-// host is taken over.
-async function claim(home, child, request) {
+// host is taken over. Returns the claimed record, and whether a host was still
+// working on it a moment ago; 'elsewhere' while another host has it; or nothing
+// when this request need not act.
+async function take(home, child, request) {
   const record = {child: child.child, root: child.root, parent: child.parent, nickname: child.nickname,
     provider: request.provider, model: request.model, startedAt: request.startedAt, ended: request.ended,
     stoppedAt: child.stoppedAt, spawnedAt: child.spawnedAt, replies: child.replies, owner: process.pid,
     status: 'pending'}
+  const file = recordFile(home, child.child)
   try {
-    await save(home, record, {flag: 'wx'})
-    return record
+    await writeFile(file, JSON.stringify(record), {flag: 'wx', mode: 0o600})
+    hold(file)
+    return {record}
   } catch (error) {
     if (error.code !== 'EEXIST') throw error
   }
-  let prior
-  try { prior = JSON.parse(await readFile(recordFile(home, child.child), 'utf8')) } catch { return }
-  const attempts = prior.attempts || 1
-  if (child.stoppedAt > prior.stoppedAt) {
-    // Re-tasked and rejected again: at most one more message for this thread.
-    const waiting = prior.status === 'pending'
-    if (attempts >= 2 || (waiting && prior.owner !== process.pid && alive(prior.owner))) return
-    record.attempts = attempts + (waiting ? 0 : 1)
+  const {record: prior, touched} = await load(home, child.child)
+  if (!prior) {
+    // A host can die halfway through a first write.
+    if (Date.now() - touched < 10_000) return 'elsewhere'
   } else {
-    if (prior.status !== 'pending' || alive(prior.owner)) return
-    record.attempts = attempts
-    record.attempt = prior.attempt
+    const held = holder(home, {...prior, touched})
+    const attempts = prior.attempts || 1
+    if (child.stoppedAt > prior.stoppedAt) {
+      // Re-tasked and rejected again: at most one more message for this thread.
+      const waiting = prior.status === 'pending'
+      if (attempts >= 2) return
+      if (waiting && held === 'elsewhere') return 'elsewhere'
+      record.attempts = attempts + (waiting ? 0 : 1)
+    } else {
+      if (!unfinished.has(prior.status) || held === 'here') return
+      if (held) return 'elsewhere'
+      if (prior.status === 'pending') {
+        record.attempts = attempts
+        record.attempt = prior.attempt
+      } else Object.assign(record, prior, {owner: process.pid})
+    }
   }
   await save(home, record)
-  return record
+  hold(file)
+  return {record, recent: Date.now() - touched < expiry}
 }
+
+const claim = (home, child, request) => exclusively(() => take(home, child, request))
 
 async function handoffFiles(home, thread, name) {
   let folders
@@ -205,11 +336,16 @@ async function current(home, root, now) {
     const seen = await open(home, thread)
     if (!seen) return {}
     if (!seen.end?.error) return {thread, seen}
+    // A forwarded record names a successor made for an earlier failure, so the
+    // time of the record counts, not that of the thread.
     const next = (await handoffFiles(home, thread, 'successor.json'))
       .filter(entry => threadId.test(entry.body.thread) && !entry.body.cancelled &&
-        createdAt(entry.body.thread) >= seen.end.at - 5000)
+        (entry.body.forwarded ? entry.at : createdAt(entry.body.thread)) >= seen.end.at - 5000)
       .sort((a, b) => b.at - a.at)[0]
-    if (next && await handoffStarted(home, next.body.thread, thread)) {
+    // A forwarded record's thread has its handoff already, maybe tagged with a
+    // thread in between. Any other successor has to show it.
+    if (next && await (next.body.forwarded ? findRollout(home, next.body.thread)
+      : handoffStarted(home, next.body.thread, thread))) {
       thread = next.body.thread
       continue
     }
@@ -227,7 +363,15 @@ export const childPrompt = list => '【Pirten 子代理接续】这些子代理�
   '。仍需要的任务请派新的子代理完成，让它用 UTF-8 读取对应文件了解任务和进度；文件里没有任务原文时，按你掌握的原任务交代。' +
   '已经另派、已经做完或不再需要的直接说明，不要重做。保留已有修改，遵守原授权，避免重复提交、发送或部署。'
 
-async function server(codex, home, work, start) {
+const prompt = (home, list) => [{type: 'text', text_elements: [],
+  text: childPrompt(list.map(record => ({...record, file: briefFile(home, record.child)})))}]
+// A notice names each of its subagents by their brief file.
+const names = (text, record) => childNotice.test(text || '') && text.includes(record.child)
+const about = (entry, record) => names(entry.input?.[0]?.text, record)
+// Only a message written after this failure can be about it.
+const arrived = (seen, record) => Boolean(seen?.users.some(user => user.at >= record.stoppedAt && names(user.text, record)))
+
+async function connect(codex, home, work, start) {
   const env = {...process.env, CODEX_HOME: home}
   delete env.CODEX_INTERNAL_ORIGINATOR_OVERRIDE
   const app = start(codex, env)
@@ -241,35 +385,75 @@ async function server(codex, home, work, start) {
   }
 }
 
-async function queued(app, thread, clientId) {
+// `codex` is one command, or a function listing the candidates for a window.
+const candidates = (codex, surface) => typeof codex === 'function' ? codex(surface) : codex ? [codex] : []
+
+// Try each Codex in turn until one does the work.
+async function server(commands, home, work, start) {
+  let failure = new Error('app-server-missing')
+  const tried = new Set()
+  for (const command of commands) {
+    const codex = typeof command === 'function' ? await command() : command
+    if (!codex || tried.has(codex.join('\0'))) continue
+    tried.add(codex.join('\0'))
+    try { return await connect(codex, home, app => work(app, codex), start) } catch (error) { failure = error }
+  }
+  throw failure
+}
+
+async function queue(app, thread) {
+  const found = []
   let cursor
   do {
     const page = await app.call('thread/queue/list', {threadId: thread, cursor})
-    const entry = page.data.find(entry => entry.clientUserMessageId === clientId)
-    if (entry) return entry.id
+    found.push(...page.data)
     cursor = page.nextCursor
   } while (cursor)
+  return found
 }
 
-// `entries` maps each client message id to the thread whose queue holds it.
-async function withdraw(home, codex, entries, start) {
-  await server(codex, home, async app => {
-    for (const [clientId, thread] of entries) {
-      const id = await queued(app, thread, clientId)
-      if (id) await app.call('thread/queue/delete', {threadId: thread, queuedSubmissionId: id})
-    }
-  }, start)
+async function unqueue(app, thread, record) {
+  for (const entry of await queue(app, thread)) {
+    if (entry.clientUserMessageId !== record.clientId && !about(entry, record)) continue
+    await app.call('thread/queue/delete', {threadId: thread, queuedSubmissionId: entry.id})
+  }
+}
+
+// An archived thread keeps its queue for the day it is restored.
+async function exists(home, thread) {
+  if (await findRollout(home, thread)) return true
+  try {
+    return (await readdir(path.join(home, 'archived_sessions'))).some(name => name.includes(thread))
+  } catch (error) {
+    if (error.code === 'ENOENT') return false
+    throw error
+  }
 }
 
 // A supplier pause or turning monitoring off cancels messages not yet run.
 export async function withdrawSubagents(home, codex, keep = () => false, start = appServer) {
-  const sent = new Map()
+  const queued = []
   for (const record of await records(home)) {
-    if (keep(record.provider)) continue
-    if (record.status === 'queued') sent.set(record.clientId, record.thread)
-    if (record.status === 'pending' || record.status === 'queued') await save(home, {...record, status: 'cancelled'})
+    // 'cancelling' is a withdrawal that an earlier attempt could not finish.
+    if (record.status !== 'cancelling' && (!unfinished.has(record.status) || keep(record.provider))) continue
+    const thread = record.thread || record.attempt?.thread
+    if (!thread) await update(home, record, {status: 'cancelled'})
+    else {
+      await update(home, record, {status: 'cancelling'})
+      queued.push({...record, thread, clientId: record.clientId || record.attempt?.clientId})
+    }
   }
-  if (sent.size) await withdraw(home, await (typeof codex === 'function' ? codex() : codex), sent, start)
+  if (!queued.length) return
+  const commands = [queued.find(record => record.codex)?.codex, await (typeof codex === 'function' ? codex() : codex)]
+  await server(commands.filter(Boolean), home, async app => {
+    // One thread that refuses must not leave the others queued.
+    for (const record of queued) {
+      try { await unqueue(app, record.thread, record) } catch {
+        if (await exists(home, record.thread).catch(() => true)) continue
+      }
+      await update(home, record, {status: 'cancelled'})
+    }
+  }, start)
 }
 
 // Why this failure needs no message, or nothing when it should get one.
@@ -285,34 +469,43 @@ async function skip(home, record, root, all) {
   if (new Set(sent.map(other => other.clientId)).size >= 3) return 'subagent-loop-guard'
 }
 
-const sending = new Map()
-
-// Send one message for every failure of this root that is still waiting.
-async function deliver(home, root, options) {
-  const {codex, signal, pause, now, start, desktop, allowed} = options
-  const mine = async () => (await records(home)).filter(record => record.root === root &&
-    record.status === 'pending' && record.owner === process.pid)
-  const close = async (list, status, extra) => {
-    for (const record of list) await save(home, {...record, ...extra, status})
-    return status
-  }
+// Queue one message for every failure of this root that is still waiting, once
+// the conversation can take it. Returns 'sent', or why nothing was sent.
+// `limited` collects why failing replacements were given up.
+async function post(home, request, claims, options, sent, limited) {
+  const {signal, pause, now, start, allowed} = options
+  const root = request.id
+  // Released failures of the same supplier that are still recent come along.
+  const waiting = async () => (await records(home)).filter(record => record.root === root && record.status === 'pending' &&
+    (record.owner === process.pid || (record.provider === request.provider && !holder(home, record) &&
+      Date.now() - record.touched < patience)))
+  const own = list => list.map(record => record.child).filter(child => claims.has(child))
   const deadline = now() + patience
   let target
   for (;;) {
-    const waiting = await mine()
-    if (!waiting.length) return 'in-notice'
-    if (signal?.aborted || !await allowed()) return close(waiting, 'cancelled')
+    const list = await waiting()
+    if (!list.length) return 'in-notice'
+    if (signal?.aborted || !await allowed()) {
+      // A lost reply may have left a message queued: a withdrawal removes it.
+      for (const record of list) await update(home, record, {status: record.attempt ? 'cancelling' : 'cancelled'})
+      return 'cancelled'
+    }
     target = await current(home, root, now)
-    if (!target.thread) return close(waiting, 'missing')
-    const parents = []
-    for (const record of waiting) {
-      if (record.parent !== root) parents.push(await open(home, record.parent))
+    if (!target.thread) return close(home, list, 'missing')
+    // The user stopped that turn. Send nothing until they continue the thread.
+    if (target.seen?.aborted) {
+      await release(home, own(list))
+      return 'subagent-interrupted'
     }
     // Let the turns that might still replace these subagents finish first.
-    if (!target.wait && !target.seen.running && !parents.some(parent => parent?.running)) break
+    let busy = target.wait || await turning(home, target.seen, target.thread)
+    for (const record of busy ? [] : list) {
+      if (record.parent !== root && await turning(home, await open(home, record.parent), root)) busy = true
+    }
+    if (!busy) break
     if (now() >= deadline) {
-      // Still wanted: give the claim up and come back later.
-      for (const record of waiting) await save(home, {...record, owner: 0})
+      // Still wanted: give up this job's own claims and come back later.
+      await release(home, own(list))
       return 'subagent-waiting'
     }
     await pause(3000)
@@ -320,87 +513,218 @@ async function deliver(home, root, options) {
   const top = await open(home, root)
   const all = await records(home)
   const list = []
-  for (const record of await mine()) {
+  for (const record of await waiting()) {
     const reason = await skip(home, record, top, all)
-    if (reason) await close([record], reason)
-    else list.push({...record, file: briefFile(home, record.child)})
-  }
-  // A lost reply must not send the same failure twice.
-  for (const record of [...list]) {
-    if (!record.attempt) continue
-    const history = await open(home, record.attempt.thread)
-    if (!history?.users.some(user => childNotice.test(user.text) && user.text.includes(record.child))) continue
-    await close([{...record, file: undefined}], 'delivered', record.attempt)
-    list.splice(list.indexOf(record), 1)
+    if (!reason) list.push(record)
+    else {
+      await close(home, [record], reason)
+      if (reason !== 'parent-handled') limited.push(reason)
+    }
   }
   if (!list.length) return 'handled'
   const surface = await threadSurface(home, target.seen.meta, target.thread)
-  if (!surface) return close(list, 'unsupported-surface')
-  const clientId = 'pirten-child-' + list[0].child
-  const attempt = {thread: target.thread, clientId, notified: now()}
+  if (!surface) return close(home, list, 'unsupported-surface')
+  const queued = async (some, extra) => {
+    await close(home, some, 'queued', {...extra, owner: process.pid})
+    for (const record of some) sent.add(record.child)
+  }
   try {
-    if (!codex) throw new Error('app-server-missing')
-    await server(codex, home, async app => {
-      for (const record of [...list]) {
-        if (!record.attempt || !await queued(app, record.attempt.thread, record.attempt.clientId)) continue
-        await close([{...record, file: undefined}], 'queued', record.attempt)
-        list.splice(list.indexOf(record), 1)
+    await server(await candidates(options.codex, surface), home, async (app, codex) => {
+      // Already queued, perhaps under another failure's id. Matching the text
+      // also covers a reply that was lost after the message was stored.
+      let left = list.filter(record => !sent.has(record.child))
+      for (const thread of new Set([...left.map(record => record.attempt?.thread || target.thread), target.thread])) {
+        for (const entry of await queue(app, thread)) {
+          const named = left.filter(record => about(entry, record))
+          if (!named.length) continue
+          await queued(named, {thread, clientId: entry.clientUserMessageId, notified: named[0].attempt?.notified ?? now(), codex})
+          left = left.filter(record => !named.includes(record))
+        }
       }
-      if (!list.length || await queued(app, target.thread, clientId)) return
-      for (const record of list) await save(home, {...record, file: undefined, attempt})
-      await app.call('thread/queue/add', {threadId: target.thread, clientUserMessageId: clientId,
-        input: [{type: 'text', text: childPrompt(list), text_elements: []}]})
+      // A lost reply whose message has run since must not be sent again, also
+      // not by the next Codex tried here.
+      for (const record of [...left]) {
+        if (!record.attempt || !arrived(await open(home, record.attempt.thread), record)) continue
+        await close(home, [record], 'delivered', record.attempt)
+        left = left.filter(item => item !== record)
+      }
+      if (!left.length) return
+      const attempt = {thread: target.thread, clientId: 'pirten-child-' + left[0].child, notified: now()}
+      for (const record of left) await update(home, record, {attempt})
+      for (const record of left) record.attempt = attempt
+      await app.call('thread/queue/add', {threadId: target.thread, clientUserMessageId: attempt.clientId,
+        input: prompt(home, left)})
+      await queued(left, {...attempt, codex})
     }, start)
-    if (!list.length) return 'subagent-queued'
   } catch (error) {
-    // Give the claim up so the retry can take these failures again.
-    for (const record of list) await save(home, {...record, file: undefined, attempt, owner: 0})
-    return 'app-server-failed'
+    // Give this job's claims up so the retry can take these failures again.
+    await release(home, own(list.filter(record => !sent.has(record.child))))
+    return error.message === 'app-server-missing' ? 'codex-missing' : 'app-server-failed'
   }
-  const sent = attempt
-  await close(list.map(record => ({...record, file: undefined})), 'queued', sent)
-  // The desktop app runs the queue once it shows the thread.
-  if (surface === 'desktop') await desktop(target.thread)
-  for (let poll = 0; poll < 30; poll++) {
-    if ((await open(home, target.thread))?.users.some(user => childNotice.test(user.text) &&
-        user.text.includes(list[0].child))) {
-      await close(list.map(record => ({...record, file: undefined})), 'delivered', sent)
-      return 'subagent-resumed'
-    }
-    if (signal?.aborted || !await allowed()) {
-      await withdraw(home, codex, new Map([[clientId, target.thread]]), start)
-      return close(list.map(record => ({...record, file: undefined})), 'cancelled', sent)
-    }
-    await pause(2000)
+  return 'sent'
+}
+
+// Desktop links opened and queues looked at by this host, per message sent.
+const opened = new Map()
+const looked = new Map()
+const sentAs = (home, record) => [home, record.clientId, record.notified].join(' ')
+
+// See one thread's queued message through to the conversation.
+async function follow(home, thread, list, options, justSent) {
+  const {signal, pause, start, desktop, allowed} = options
+  let seen = await open(home, thread)
+  // Archived or deleted. A withdrawal can still reach the queue.
+  if (!seen) return 'missing'
+  const off = async () => signal?.aborted || !await allowed()
+  const surface = await threadSurface(home, seen.meta, thread)
+  const commands = [list[0].codex, ...await candidates(options.codex, surface)].filter(Boolean)
+  let waiting = list
+  async function delivered() {
+    seen = await open(home, thread) || seen
+    const done = waiting.filter(record => arrived(seen, record))
+    await close(home, done, 'delivered')
+    waiting = waiting.filter(record => !done.includes(record))
+    return !waiting.length
   }
+  async function poll(times) {
+    for (let n = 0; n < times; n++) {
+      if (await delivered() || await off()) return true
+      await pause(2000)
+    }
+    return false
+  }
+  // Codex does not run its queue after a stopped turn, so there is nothing to
+  // open until the user sends a message there.
+  if (!await delivered() && !seen.aborted) {
+    if (surface === 'desktop' && (justSent || await writerLock(home, thread) !== 'held')) {
+      // The desktop app runs the queue once it shows the thread. A later check
+      // leaves alone a thread that is already loaded: it runs when idle.
+      const link = sentAs(home, waiting[0])
+      while ((opened.get(link) || 0) < 3) {
+        opened.set(link, (opened.get(link) || 0) + 1)
+        await desktop(thread)
+        if (await poll(10)) break
+      }
+    } else if (justSent) await poll(30)
+  }
+  if (await delivered()) return 'subagent-resumed'
+  if (await off()) {
+    await close(home, waiting, 'cancelling')
+    // If no server answers now, a later withdrawal finishes the job.
+    await server(commands, home, async app => {
+      for (const record of waiting) {
+        await unqueue(app, thread, record)
+        await close(home, [record], 'cancelled')
+      }
+    }, start).catch(() => {})
+    return 'cancelled'
+  }
+  if (seen.aborted) return 'subagent-interrupted'
+  if (await writerLock(home, thread) === 'held') {
+    // Codex runs the queue after each turn. If one has finished since and the
+    // message is gone from the queue too, the user removed it.
+    const key = sentAs(home, waiting[0])
+    if (!seen.running && seen.end?.at > waiting[0].notified && looked.get(key) !== seen.end.at) {
+      looked.set(key, seen.end.at)
+      const entries = await server(commands, home, app => queue(app, thread), start).catch(() => {})
+      if (entries && !entries.some(entry => waiting.some(record => about(entry, record)))) {
+        await pause(5000)
+        return await delivered() ? 'subagent-resumed' : close(home, waiting, 'withdrawn').then(() => 'handled')
+      }
+    }
+  }
+  // A closed conversation runs it when the user opens it.
   return 'subagent-queued'
+}
+
+const sending = new Map()
+
+// Send what waits, then see this request's messages through.
+async function deliver(home, request, claims, options) {
+  const sent = new Set(), limited = []
+  const mine = async () => (await records(home)).filter(record => claims.has(record.child) || sent.has(record.child))
+  let status = (await mine()).some(record => claims.has(record.child) && record.status === 'pending')
+    ? await post(home, request, claims, options, sent, limited) : 'in-notice'
+  if (!['app-server-failed', 'codex-missing', 'subagent-waiting', 'subagent-interrupted'].includes(status)) {
+    const notice = record => record.thread + ' ' + record.clientId
+    // A message is followed for every failure it names, whoever claimed them.
+    const notices = new Set((await mine()).filter(record => record.status === 'queued').map(notice))
+    const waiting = (await records(home)).filter(record => record.status === 'queued' && notices.has(notice(record)) &&
+      holder(home, record) !== 'elsewhere')
+    for (const thread of new Set(waiting.map(record => record.thread))) {
+      status = await follow(home, thread, waiting.filter(record => record.thread === thread), options, sent.size > 0)
+      if (!['subagent-resumed', 'cancelled', 'handled'].includes(status)) break
+    }
+  }
+  if (status === 'sent') status = 'handled'
+  // A replacement given up on is reported, also when others got their message.
+  if (limited.length && ['handled', 'subagent-resumed'].includes(status)) status = limited[0]
+  // A request is not done while something it claimed still waits to be sent.
+  if (!['app-server-failed', 'codex-missing', 'subagent-interrupted'].includes(status) &&
+      (await mine()).some(record => claims.has(record.child) && record.status === 'pending')) return 'subagent-waiting'
+  return status
 }
 
 export async function continueSubagents(home, request, options = {}) {
   const settings = {pause: sleep, now: Date.now, start: appServer, desktop: openDesktopThread,
     allowed: async () => true, ...options}
+  // Failures already claimed for this request. A subagent since given more work
+  // no longer lists as failed, but its message may still be on the way.
+  const earlier = async () => (await records(home)).filter(record => record.root === request.id &&
+    record.provider === request.provider && unfinished.has(record.status) &&
+    Math.abs(record.stoppedAt - request.ended) <= 10_000)
   let children = await failedChildren(home, request)
+  let known = await earlier()
   // Codex may flush the failed turn after the gateway logged the response.
-  while (!children.length && settings.now() < request.ended + 10_000 && !settings.signal?.aborted) {
+  while (!children.length && !known.length && settings.now() < request.ended + 10_000 && !settings.signal?.aborted) {
     await settings.pause(500)
     children = await failedChildren(home, request)
   }
-  if (!children.length) return 'subagent-not-found'
+  if (!children.length && !known.length) return 'subagent-not-found'
   await mkdir(folder(home), {recursive: true, mode: 0o700})
-  let claimed = 0
-  for (const child of children) {
-    if (!await claim(home, child, request)) continue
-    claimed++
-    await writeFile(briefFile(home, child.child), JSON.stringify(child, null, 2), {mode: 0o600})
-  }
-  if (!claimed) return 'duplicate'
-  // Jobs for one root take turns, so parallel failures share one message.
-  const turn = (sending.get(request.id) || Promise.resolve()).catch(() => {})
-    .then(() => deliver(home, request.id, settings))
-  sending.set(request.id, turn)
+  const claims = new Map()
+  let elsewhere = false
   try {
-    return await turn
+    for (const child of [...children, ...known.filter(record => !children.some(item => item.child === record.child))]) {
+      const claimed = await claim(home, child, request)
+      if (claimed === 'elsewhere') elsewhere = true
+      else if (claimed) {
+        claims.set(child.child, claimed)
+        if (claimed.record.status === 'pending' && children.includes(child)) {
+          await replace(briefFile(home, child.child), JSON.stringify(child, null, 2))
+        }
+      }
+    }
+    // Keep the request while another host has the failure, in case it exits first.
+    if (!claims.size) return elsewhere ? 'subagent-waiting' : 'duplicate'
+    // Replayed long after the fact: once the user has moved on, send nothing.
+    if (request.late) {
+      const root = await open(home, request.id)
+      let moved = 0
+      for (const {record, recent} of claims.values()) {
+        if (recent || record.status !== 'pending' || !root ||
+            !(root.users.some(user => user.at > record.stoppedAt && !childNotice.test(user.text)) ||
+              (root.end && !root.end.error && root.end.at > record.stoppedAt))) continue
+        await close(home, [record], 'continued')
+        moved++
+      }
+      if (moved === claims.size) return 'continued'
+    }
+    // Jobs for one root take turns, so parallel failures share one message.
+    const turn = (sending.get(request.id) || Promise.resolve()).catch(() => {})
+      .then(() => deliver(home, request, claims, settings))
+    sending.set(request.id, turn)
+    try {
+      const status = await turn
+      return elsewhere ? 'subagent-waiting' : status
+    } finally {
+      if (sending.get(request.id) === turn) sending.delete(request.id)
+    }
+  } catch (error) {
+    // Otherwise the retry would find these failures taken by this host.
+    await release(home, claims.keys()).catch(() => {})
+    throw error
   } finally {
-    if (sending.get(request.id) === turn) sending.delete(request.id)
+    for (const child of claims.keys()) working.delete(recordFile(home, child))
   }
 }
