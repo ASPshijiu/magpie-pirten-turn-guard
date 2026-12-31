@@ -43,6 +43,36 @@ test('Belay 实际关闭后，归档同编号 Codex 会话一次，忽略启动�
   assert.deepEqual(changes,[id]);assert.ok(events.includes('belay-codex-archived'))
 })
 
+test('Belay 关闭没有删除日志时，只在两次按原编号确认会话不存在后归档',async t=>{
+  for(const reason of ['closed','unknown','transient','reappeared','reused','lost-workspace','offline','pinned','queued','changed','disabled']){
+    const {live,list,session,record,host,changes,events,tick,disable}=await setup(t)
+    let checks=0
+    live.sessionMissing=async(ws,sessionId)=>{
+      assert.equal(ws,'ws');assert.equal(sessionId,sid);checks++
+      if(reason==='offline')throw Error('network error')
+      if(reason==='unknown')return false
+      return reason!=='transient' || checks===1
+    }
+    list.pop()
+    if(reason==='lost-workspace')live.workspaces=async()=>[]
+    if(reason==='pinned')record.is_pinned=1
+    if(reason==='queued')host.queueEmpty=async()=>false
+    await tick(2)
+    assert.deepEqual(changes,[])
+    if(reason==='reappeared')list.push(session)
+    if(reason==='reused')list.push({...session,id:sid.slice(0,-1)+'2'})
+    if(reason==='disabled')disable()
+    if(reason==='changed')record.originator='codexhost_identity_reader'
+    await tick(3);await tick(4);await tick(5)
+    assert.deepEqual(changes,reason==='closed'?[id]:[],reason)
+    if(reason==='closed'){
+      assert.equal(checks,2)
+      assert.deepEqual(events,['belay-codex-archived'])
+    }
+    if(reason==='lost-workspace')assert.equal(checks,0)
+  }
+})
+
 test('缺失、重用、被固定或重新活动的会话均不归档，提交结果不明时不再尝试',async t=>{
   for(const reason of ['present','reused','lost-workspace','wrong-log','pinned','section','archived','other','subagent','queued',
     'goal','working','questions','disabled','changed','uncertain']) {

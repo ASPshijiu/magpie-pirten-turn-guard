@@ -57,14 +57,16 @@ export function createBelaySync(home,active,{log=path.join(os.homedir(),'.belay/
       const file=await findRollout(home,id,'belay')
       if (!file) return 'belay-codex-skipped'
       const before=await lstat(file)
-      if (!before.isFile() || before.mtimeMs>s.at+5000) return 'belay-codex-skipped'
+      if (!before.isFile() || before.mtimeMs>(s.missingSince??s.at)+5000) return 'belay-codex-skipped'
       const host=await channel(home)
       const state=await run(['thread','read',id])
       if (state.threadId!==id || state.harnessId!=='codex' || state.cwd!==s.cwd || !state.turn?.turnId ||
           !['failed','completed','interrupted'].includes(state.status) || state.turn.status!==state.status ||
           state.pendingQuestions?.length!==0 || await host.getGoal(id)!==null || !await host.queueEmpty(id)) return 'belay-codex-skipped'
-      const {spaces,sessions}=await directory(await connect())
+      const client=await connect()
+      const {spaces,sessions}=await directory(client)
       if (!spaces.has(s.ws) || sessions.some(item=>item.id===s.id || item.thread===id)) return 'belay-codex-skipped'
+      if (s.verifyMissing && !await client.sessionMissing(s.ws,s.id)) return 'belay-codex-skipped'
       const row=await lookup(home,id)
       if (row?.id!==id || row.source!=='vscode' || row.originator!=='belay' || row.cwd!==s.cwd || row.rollout_path!==file ||
           row.is_pinned!==0 || row.archived!==0 || row.thread_section_id || (row.thread_source && row.thread_source!=='user')) return 'belay-codex-skipped'
@@ -112,8 +114,9 @@ export function createBelaySync(home,active,{log=path.join(os.homedir(),'.belay/
         report(id,result)
       }
       if (now>=refreshAt) {
-        refreshAt=now+60000
-        const {sessions}=await directory(await connect())
+        refreshAt=now+30000
+        const client=await connect()
+        const {spaces,sessions}=await directory(client)
         for (const s of sessions) {
           if (s.solo && sessionId.test(s.thread)) seen.set(s.id,s)
           else seen.delete(s.id)
@@ -122,7 +125,12 @@ export function createBelaySync(home,active,{log=path.join(os.homedir(),'.belay/
         for (const [id,s] of seen) {
           if (present.has(id)) continue
           s.missingSince??=now
-          if (now-s.missingSince>120000) seen.delete(id)
+          if (now-s.missingSince>120000) {seen.delete(id);continue}
+          // 部分关闭操作不写 DELETE 日志。只查本轮见过的原会话，并在归档前再次确认。
+          if (spaces.has(s.ws) && !sessions.some(item=>item.thread===s.thread) && client.sessionMissing &&
+              active() && await client.sessionMissing(s.ws,id).catch(()=>false)) {
+            closed({...s,verifyMissing:true},now)
+          }
         }
       }
     } finally {busy=false}

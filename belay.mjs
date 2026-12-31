@@ -35,7 +35,7 @@ export async function belayChannel(home = os.homedir()) {
   }
   const cert = await localFile(path.join(app,'identity/client.crt'))
   const key = await localFile(path.join(app,'identity/client.key'))
-  function api(route,method='GET',body) {
+  function api(route,method='GET',body,missingId) {
     const data = body && JSON.stringify(body)
     return new Promise((resolve,reject)=>{
       const fail = () => reject(new Error('belay-request'))
@@ -53,6 +53,12 @@ export async function belayChannel(home = os.homedir()) {
           chunks.push(part)
         })
         res.on('end',()=>{
+          if (missingId) {
+            // 只认已配对服务针对这个会话编号的明确答复。工作区或路由不存在也可能返回 404。
+            if (res.statusCode!==404) return resolve(false)
+            try { return resolve(JSON.parse(Buffer.concat(chunks)).error==='session not found: '+missingId) }
+            catch { return resolve(false) }
+          }
           if (method==='DELETE') return res.statusCode===204 ? resolve() : fail()
           if (res.statusCode < 200 || res.statusCode >= 300) return fail()
           try { resolve(JSON.parse(Buffer.concat(chunks))) } catch { fail() }
@@ -69,6 +75,10 @@ export async function belayChannel(home = os.homedir()) {
   return {
     workspaces:()=>api(''),
     sessions:async ws=>(await api(route(ws))).sessions,
+    sessionMissing:(ws,id)=>{
+      if (!uuid.test(id)) throw new Error('belay-id')
+      return api(route(ws,id)+'/entries?before=1','GET',undefined,id)
+    },
     entries:async (ws,id)=>(await api(route(ws,id)+'/entries?before=2147483647')).entries,
     deleteSession:(ws,id)=>{
       if (!uuid.test(id)) throw new Error('belay-id')
