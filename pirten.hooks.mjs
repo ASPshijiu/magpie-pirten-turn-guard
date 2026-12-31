@@ -1,12 +1,14 @@
-import { statSync } from 'node:fs'
+import { createReadStream, statSync } from 'node:fs'
 import { open } from 'node:fs/promises'
 import { spawn } from 'node:child_process'
 import { createInterface } from 'node:readline'
 import { fileURLToPath } from 'node:url'
 import os from 'node:os'
 import path from 'node:path'
-import { candidate, cleanupReadBrief, isLocalCodexUsage, selectedProviders } from './handoff.mjs'
-import { findCodex, recoverFocus, recoverWaiting, transfer } from './launch.mjs'
+import { candidate, cleanupReadBrief, findRollout, isLocalCodexUsage, selectedProviders, threadSurface } from './handoff.mjs'
+import { findCodex, recoverFocus, transfer } from './launch.mjs'
+import { findDesktopCodex } from './successor.mjs'
+import { startStatus } from './runtime.mjs'
 import { isStopped, recordStop, supplierStop } from './stop.mjs'
 
 const home = process.env.CODEX_HOME || path.join(os.homedir(), '.codex')
@@ -111,19 +113,73 @@ export function reviewScheduler(start, every = setInterval, cancel = clearInterv
   }
 }
 
-const review = reviewScheduler(() => {
-  // Desktop can still record children if its PATH does not include the CLI.
-  const codex = findCodex() || []
-  const python = path.join(process.env.SystemRoot || 'C:\\Windows', 'py.exe')
-  return spawn(python, ['-3', '-I', '-B', idleHelper, ...codex],
-    {windowsHide: true, shell: false, stdio: ['pipe', 'pipe', 'ignore']})
-})
+const python = path.join(process.env.SystemRoot || 'C:\\Windows', 'py.exe')
+export async function observedClient(home, id) {
+  const file = await findRollout(home, id)
+  if (!file) return
+  const stream = createReadStream(file)
+  try {
+    for await (const line of createInterface({input: stream, crlfDelay: Infinity})) {
+      if (!line.trim()) continue
+      const record = JSON.parse(line)
+      const meta = record.payload
+      if (record.type !== 'session_meta' || meta?.id !== id || meta.model_provider !== 'magpie' ||
+          (meta.thread_source && meta.thread_source !== 'user')) return
+      return threadSurface(home, meta, id)
+    }
+  } finally { stream.destroy() }
+}
+
+const observed = {}
+let recentSession, nextCheck = 0
+async function observe(id) {
+  const at = Date.now()
+  if (recentSession === id && at < nextCheck) return
+  if (recentSession !== id) delete observed.delivery
+  recentSession = id
+  nextCheck = at + 30000
+  let client = await observedClient(home, id)
+  if (!client && recentSession === id) {
+    // On the first request Codex may still be flushing session_meta.
+    await new Promise(resolve => setTimeout(resolve, 1200))
+    client = await observedClient(home, id)
+  }
+  if (id !== recentSession) return
+  if (!client) nextCheck = 0
+  observed.client = client
+  refreshStatus?.()
+}
+
+export function reviewLauncher(launch, lookup = findCodex, bundled = findDesktopCodex, report = () => {}) {
+  let searching, command, retryAt = 0
+  return () => {
+    command ||= lookup()
+    if (command) return launch(command)
+    if (!searching && Date.now() >= retryAt) {
+      searching = bundled().then(found => {
+        command = found
+        report(Boolean(found))
+        retryAt = Date.now() + 60000
+      }).catch(logError).finally(() => { searching = undefined })
+    }
+    // Keep recording child activity if the bundled executable was unavailable.
+    if (!searching) return launch([])
+  }
+}
+
+const review = reviewScheduler(reviewLauncher(codex =>
+  spawn(python, ['-3', '-I', '-B', idleHelper, ...codex],
+    {windowsHide: true, shell: false, stdio: ['pipe', 'pipe', 'ignore']}), findCodex, findDesktopCodex,
+  found => { observed.reviewAvailable = found; refreshStatus?.() }))
 
 let timer, until, settings, recovering
 const pending = new Map()
 const running = new Map()
 const checked = new Set()
 const cleaning = new Map()
+const refreshStatus = process.platform === 'win32' && process.versions.bun
+  ? startStatus(home, () => Boolean(timer), observed)
+  : undefined
 
 function scheduleCleanup(reader) {
   if (checked.has(reader) || cleaning.has(reader)) return
@@ -155,7 +211,7 @@ function schedule(request) {
   if (!settings.enabled || !settings.providers.has(request.provider)) return
   const prior = running.get(request.id)
   if (prior && prior.ended >= request.ended) return
-  if (prior) prior.cancelled = true
+  if (prior) prior.controller.abort()
   clearTimeout(pending.get(request.id))
   const task = setTimeout(async () => {
     // Wait for the previous turn to release its launch.lock. A second 400
@@ -164,16 +220,22 @@ function schedule(request) {
     if (pending.get(request.id) !== task) return
     pending.delete(request.id)
     if (!settings.enabled || !settings.providers.has(request.provider)) return
-    const job = { ended: request.ended, cancelled: false }
+    const job = { ended: request.ended, controller: new AbortController(), provider: request.provider }
     running.set(request.id, job)
     try {
       if (settings.stopOnRejection && await isStopped(home, settings.resumeAfterStop)) {
         console.info('[pirten-handoff]', request.id.slice(0, 8), 'stopped-after-rejection')
         return
       }
-      job.done = transfer(home, { ...request, askBranch: settings.askBranch, queue: settings.queue,
-        active: () => !job.cancelled && settings.enabled && settings.providers.has(request.provider) })
+      job.done = transfer(home, { ...request, signal: job.controller.signal,
+        resumeAfterStop: settings.resumeAfterStop, stopOnRejection: settings.stopOnRejection,
+        active: () => !job.controller.signal.aborted && settings.enabled && settings.providers.has(request.provider) })
       const status = await job.done
+      if (request.id === recentSession && ['app-server-profile', 'app-server-failed', 'resumed', 'desktop', 'desktop-not-opened',
+        'early-limit', 'resume-unconfirmed', 'same-tab-not-ready'].includes(status)) {
+        observed.delivery = status
+        refreshStatus?.()
+      }
       console.info('[pirten-handoff]', request.id.slice(0, 8), status)
     } catch (error) {
       logError(error)
@@ -188,13 +250,14 @@ async function judge(row) {
   if (!settings.enabled || !settings.stopOnRejection) return
   const rejection = supplierStop(row, settings.providers, settings.resumeAfterStop)
   if (!rejection) return
+  // Stop in-flight input immediately, including when persisting the stop is slow.
+  for (const task of pending.values()) clearTimeout(task)
+  pending.clear()
+  for (const job of running.values()) job.controller.abort()
   try {
     if (await isStopped(home, settings.resumeAfterStop)) return true
     await recordStop(home, rejection)
-    // Waiting continuations stop too; a running helper sees it before its next key.
-    for (const task of pending.values()) clearTimeout(task)
-    pending.clear()
-    for (const job of running.values()) job.cancelled = true
+    refreshStatus?.()
     console.warn('[pirten-handoff]', rejection.session.slice(0, 8), 'stopped-after-rejection', rejection.category)
   } catch (error) { logError(error) }
   return true
@@ -231,12 +294,14 @@ export async function rescan(file, judgeRow, since, limit = 256 * 1024, provider
 }
 
 function stop() {
+  const wasRunning = Boolean(timer)
   recovering = undefined
   clearInterval(timer)
   timer = undefined
+  if (wasRunning) refreshStatus?.()
   for (const task of pending.values()) clearTimeout(task)
   pending.clear()
-  for (const job of running.values()) job.cancelled = true
+  for (const job of running.values()) job.controller.abort()
   for (const task of cleaning.values()) clearTimeout(task)
   cleaning.clear()
 }
@@ -244,7 +309,10 @@ function stop() {
 export function onRequest(_body, ctx) {
   if (process.platform !== 'win32' || ctx.protocol !== 'responses' ||
       (ctx.agent && ctx.agent !== 'codex' && ctx.agent !== 'pirten_guard')) return
-  if (ctx.agent !== 'pirten_guard') review(ctx.options)
+  if (ctx.agent !== 'pirten_guard') {
+    review(ctx.options)
+    if (ctx.session && !ctx.kind) void observe(ctx.session).catch(logError)
+  }
   // A new turn takes priority over a delayed transfer, even if the new turn
   // goes to a different model and hasn't appeared in the usage log yet.
   if (ctx.session && !ctx.kind) {
@@ -252,18 +320,17 @@ export function onRequest(_body, ctx) {
     clearTimeout(pending.get(ctx.session))
     pending.delete(ctx.session)
     const job = running.get(ctx.session)
-    if (job) job.cancelled = true
+    if (job) job.controller.abort()
   }
   const providers = selectedProviders(ctx.options)
   settings = {
     providers,
     delaySeconds: ctx.options?.delaySeconds,
     enabled: ctx.options?.enabled !== false,
-    askBranch: ctx.options?.askBranch === true,
-    queue: ctx.options?.queueHandoff !== false,
     stopOnRejection: ctx.options?.stopOnRejection !== false,
     resumeAfterStop: ctx.options?.resumeAfterStop
   }
+  for (const job of running.values()) if (!providers.has(job.provider)) job.controller.abort()
   if (!providers.size || !settings.enabled) {
     stop()
     return
@@ -287,10 +354,7 @@ export function onRequest(_body, ctx) {
       }
     }).catch(logError).finally(() => {
       if (recovering === active) recovering = undefined
-    }).then(async () => {
-      if (settings.stopOnRejection && await isStopped(home, settings.resumeAfterStop)) return
-      for (const [id, status] of await recoverWaiting(home, providers)) console.info('[pirten-handoff]', id, status)
-    }).catch(logError)
+    })
     let busy = false
     timer = setInterval(async () => {
       if (busy) return
@@ -303,6 +367,7 @@ export function onRequest(_body, ctx) {
       finally { busy = false }
     }, 1000)
     timer.unref()
+    refreshStatus?.()
   } catch (error) {
     logError(error)
   }

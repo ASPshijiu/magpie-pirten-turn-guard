@@ -76,6 +76,30 @@ function checkAttempts() {
   return attempts
 }
 
+// These expectations are independent of the middleware. Check real tool results,
+// including every prefix that retransmits them, without logging their content.
+const copiedReference = /pirten_ref:v[0-9]+:[A-Za-z0-9_-]+/
+const literalAssignment = /^[ \t]*(?:api_key|access_token|password|client_secret)\s*[:=]\s*([\w-]{10,})\s*$/gim
+const authDefinition = /\bauthorization\\*["'\x60]?\s*\]?\s*[:=]\s*\\*["'\x60]?(?:bearer|basic)\b/i
+let references = 0, assignments = 0, headers = 0
+function checkResult(original, actual, session) {
+  if (typeof original !== 'string') return
+  assert.ok(typeof actual === 'string', 'Missing result in ' + session)
+  if (authDefinition.test(original)) {
+    assert.ok(!authDefinition.test(actual), 'Authentication header retained in ' + session)
+    headers++
+  }
+  if (copiedReference.test(original)) {
+    assert.ok(!copiedReference.test(actual), 'Historical reference retained in ' + session)
+    references++
+  }
+  for (const [, value] of original.matchAll(literalAssignment)) {
+    if (!/[0-9]/.test(value) || !/[a-z]/i.test(value)) continue
+    assert.ok(!actual.includes(value), 'Unmasked assignment in ' + session)
+    assignments++
+  }
+}
+
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b)
 
 function replay(input, instructions, session, provider) {
@@ -102,6 +126,11 @@ function replay(input, instructions, session, provider) {
     const next = output[i]
     assert.ok(item.call_id === next.call_id && item.type === next.type && item.role === next.role &&
       item.encrypted_content === next.encrypted_content, 'Protocol fields changed in ' + session)
+    if (['function_call_output', 'custom_tool_call_output'].includes(item.type)) {
+      if (Array.isArray(item.output)) {
+        for (const [j, part] of item.output.entries()) checkResult(part.text, next.output[j]?.text, session)
+      } else checkResult(item.output, next.output, session)
+    }
     if (item.type === 'function_call' && item.arguments !== next.arguments) {
       assert.doesNotThrow(() => JSON.parse(next.arguments), 'Invalid tool arguments in ' + session)
     }
@@ -163,7 +192,11 @@ function run() {
     }
   }
   assert.ok(stats.routes || attempts, 'No matching history. Run npm run corpus:record first.')
-  if (!values.session && !values.category) assert.ok(stats.replayed, 'No saved rollouts exercised')
+  if (!values.session && !values.category) {
+    assert.ok(stats.replayed, 'No saved rollouts exercised')
+    assert.ok(references > 0 && headers > 0, 'Missing historical references or authentication header samples')
+    assert.ok(stats.changed > 0, 'Middleware never changed a request')
+  }
 }
 
 const info = console.info
@@ -176,4 +209,4 @@ try {
   db.close()
 }
 console.table(Object.fromEntries([...labels].map(([label, counts]) => [label || 'success', counts])))
-console.log('Offline middleware replay, historical outcomes only', {protectMagpie, asNew, ...stats})
+console.log('Offline middleware replay, historical outcomes only', {protectMagpie, asNew, references, headers, assignments, ...stats})

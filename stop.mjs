@@ -1,5 +1,5 @@
 // Only explicit supplier restrictions can pause unrelated conversations.
-import { mkdir, readFile, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { isLocalCodexUsage } from './handoff.mjs'
 
@@ -41,16 +41,32 @@ export function supplierStop(row, providers, resumedAt = 0) {
 
 export async function recordStop(home, rejection, now = Date.now()) {
   await mkdir(path.dirname(file(home)), {recursive: true, mode: 0o700})
-  await writeFile(file(home), JSON.stringify({...rejection, at: now}), {mode: 0o600})
+  const tmp = file(home) + '.' + process.pid + '.' + now + '.tmp'
+  try {
+    await writeFile(tmp, JSON.stringify({...rejection, at: now}), {mode: 0o600})
+    await rename(tmp, file(home))
+  } finally {
+    await rm(tmp, {force: true})
+  }
+}
+
+const reasons = new Set(['masking-placeholder', 'sensitive-content', 'safety-violation', 'account-disabled',
+  'invalid-reference', 'early-limit', 'rejected'])
+
+// Only a fixed reason and time may leave the local stop file.
+export async function readStop(home) {
+  try {
+    const record = JSON.parse(await readFile(file(home), 'utf8'))
+    if (!Number.isSafeInteger(record?.at) || record.at <= 0) return null
+    return {at: record.at, category: reasons.has(record.category) ? record.category : 'rejected'}
+  } catch (error) {
+    if (error.code === 'ENOENT') return
+    if (error instanceof SyntaxError) return null
+    throw error
+  }
 }
 
 // The settings page resumes by saving a later timestamp.
 export async function isStopped(home, resumedAt) {
-  try {
-    const record = JSON.parse(await readFile(file(home), 'utf8'))
-    return record.at > (Number(resumedAt) || 0)
-  } catch (error) {
-    if (error.code === 'ENOENT' || error instanceof SyntaxError) return false
-    throw error
-  }
+  return (await readStop(home))?.at > (Number(resumedAt) || 0)
 }

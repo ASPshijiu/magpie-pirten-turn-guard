@@ -39,7 +39,8 @@ def history(tid, n=3, questions=1, pair=True, turn=TURN, at=TIME, cwd="local"):
 
     add("session_meta", **meta)
     add("event_msg", type="task_started", turn_id=turn)
-    add("turn_context", turn_id=turn, model=MODEL)
+    add("turn_context", turn_id=turn, model=MODEL, approval_policy="on-request",
+        sandbox_policy={"type": "workspace-write", "exclude_tmpdir_env_var": True, "exclude_slash_tmp": True})
     message("<environment_context>")
     message("<subagent_notification>{}</subagent_notification>")
     for i in range(n):
@@ -423,12 +424,15 @@ class IdleReview(unittest.TestCase):
             for update in [{"id": ROOT}, {"status": {"type": "active"}}, {"canAcceptDirectInput": False},
                            {"sessionId": OTHER}, {"parentThreadId": OTHER}, {}]:
                 rpc = Mock()
-                rpc.call.side_effect = [{}, {"thread": {**thread, **update}},
+                config = {"sandbox_mode": "workspace-write", "sandbox_workspace_write": {
+                    "exclude_slash_tmp": True, "exclude_tmpdir_env_var": True}}
+                rpc.call.side_effect = [{}, {"config": config}, {"thread": {**thread, **update}},
                                         {"data": [{"id": TURN, "status": "completed"}]}, {"turn": {"id": OTHER}}]
                 claim = Mock(return_value=True)
-                result = review.direct_review(rpc, target, "review", claim, shared)
+                result = review.direct_review(rpc, target, "review", claim, shared, self.folder / "review.jsonl")
                 methods = [c.args[0] for c in rpc.call.call_args_list]
-                self.assertEqual(methods[1], "thread/read" if shared else "thread/resume")
+                self.assertEqual(methods[1:3], ["config/read", "thread/read" if shared else "thread/resume"])
+                self.assertNotIn("model", rpc.call.call_args_list[2].args[1])
                 if update:
                     self.assertNotIn("turn/start", methods)
                     claim.assert_not_called()
@@ -437,7 +441,77 @@ class IdleReview(unittest.TestCase):
                     args = rpc.call.call_args.args[1]
                     self.assertEqual(args["threadId"], CHILD)
                     self.assertEqual(args["sandboxPolicy"], {"type": "readOnly", "networkAccess": False})
-                    rpc.finish.assert_called_once_with(CHILD, OTHER)
+                    self.assertEqual(rpc.finish.call_args.args[:2], (CHILD, OTHER))
+                    self.assertNotIn("model", args)
+                    log = self.folder / "review.jsonl"
+                    context = dict(turn_id=OTHER, model=MODEL, approval_policy="never", sandbox_policy={"type": "read-only"})
+                    log.write_text(lines([dict(type="turn_context", payload=context)]))
+                    rpc.call.side_effect = [{"data": [{"id": OTHER, "status": "completed"}]}, {"thread": thread}, {}]
+                    restore = rpc.finish.call_args.args[2]
+                    self.assertTrue(restore())
+                    rpc.call.assert_called_with("thread/settings/update", {
+                        "threadId": CHILD, "approvalPolicy": "on-request",
+                        "sandboxPolicy": dict(type="workspaceWrite", writableRoots=[], networkAccess=False,
+                                              excludeTmpdirEnvVar=True, excludeSlashTmp=True)})
+                    rpc.call.reset_mock()
+                    for change in [{"turn_id": ROOT}, {"approval_policy": "untrusted"},
+                                   {"sandbox_policy": {"type": "workspace-write"}}]:
+                        log.write_text(lines([dict(type="turn_context", payload={**context, **change})]))
+                        self.assertFalse(restore())
+                    rpc.call.assert_not_called()
+
+    def test_only_exact_builtin_policies_are_restored_as_named_profiles(self):
+        for kind, name in [("danger-full-access", ":danger-full-access"), ("workspace-write", ":workspace"),
+                           ("read-only", ":read-only")]:
+            original = {"sandbox_policy": {"type": kind}, "approval_policy": "on-request"}
+            self.assertEqual(review.review_permissions(original, None),
+                             {"approvalPolicy": "on-request", "permissions": name})
+
+    def test_another_review_preserves_the_settings_restored_after_the_previous_one(self):
+        events, usage = history(CHILD)
+        context = events[2]["payload"]
+        context.update(permission_profile={"type": "managed", "file_system": {"entries": []}}, cwd="local")
+        original = analyze(CHILD, events, usage).permissions
+        extra, replies = history(CHILD, turn=OTHER)
+        extra[2]["payload"].update(approval_policy="never", sandbox_policy={"type": "read-only"})
+        restored = dict(model=MODEL, cwd="local", approval_policy="on-request",
+                        permission_profile=context["permission_profile"])
+        last = dict(type="event_msg", payload=dict(type="thread_settings_applied", thread_id=CHILD,
+                                                   thread_settings=restored))
+        def next_settings():
+            return analyze(CHILD, events + extra[1:] + [last], usage + replies).permissions
+        self.assertEqual(next_settings(), original)
+        restored["permission_profile"] = {"type": "disabled"}
+        self.assertIsNone(next_settings())
+        restored["active_permission_profile"] = {"id": ":danger-full-access"}
+        self.assertEqual(next_settings(), {"approvalPolicy": "on-request", "permissions": ":danger-full-access"})
+        restored["model"] = "other/model"
+        self.assertIsNone(next_settings())
+
+    def test_custom_workspace_review_skips_when_a_reload_would_expand_or_drop_rights(self):
+        target = analyze(CHILD, *history(CHILD))
+        for config in [{"sandbox_mode": "read-only"}, {"sandbox_mode": "workspace-write"},
+                       {"sandbox_mode": "workspace-write", "sandbox_workspace_write": {
+                           "exclude_slash_tmp": True, "exclude_tmpdir_env_var": True, "network_access": True}}]:
+            rpc = Mock()
+            rpc.call.side_effect = [{}, {"config": config}]
+            claim = Mock()
+            self.assertEqual(review.direct_review(rpc, target, "review", claim, True, self.folder / "r.jsonl"),
+                             "settings-unavailable")
+            claim.assert_not_called()
+            self.assertEqual([call.args[0] for call in rpc.call.call_args_list], ["initialize", "config/read"])
+
+    def test_successful_guard_replies_count_by_response_id_for_both_surfaces(self):
+        for thread in (ROOT, CHILD):
+            events, usage = history(thread, n=15, questions=2)
+            for row in usage[-5:]:
+                row['agent'] = 'pirten_guard'
+            target = analyze(thread, events, usage)
+            self.assertIsNotNone(target)
+            self.assertEqual(target.replies, 15)
+            self.assertFalse(target.needs_review)
+            usage[-1]['agent'] = 'unknown-client'
+            self.assertIsNone(analyze(thread, events, usage))
 
     def test_locked_child_never_types_in_its_parent(self):
         target = analyze(CHILD, *history(CHILD))

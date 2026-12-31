@@ -20,7 +20,9 @@ test('settings save activation, repository override and the empty-directory defa
   const elements = new Map()
   const element = name => {
     if (!elements.has(name)) elements.set(name, {
+      dataset: {},
       addEventListener(key, fn) { this[key] = fn },
+      querySelector() { return {} },
       querySelectorAll() { return [] },
       replaceChildren() {}
     })
@@ -32,6 +34,7 @@ test('settings save activation, repository override and the empty-directory defa
   }}
   const script = await readFile(new URL('../page/settings.js', import.meta.url), 'utf8')
   await runInNewContext(script, {document:{querySelector:element},magpie:bridge})
+  assert.equal(element('#runtime-state').textContent, '已关闭')
   const save = async () => {
     element('fieldset').change()
     await new Promise(resolve => setImmediate(resolve))

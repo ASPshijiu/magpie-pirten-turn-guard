@@ -28,18 +28,19 @@ export function sessionSurface(meta, id) {
       (meta.thread_source && meta.thread_source !== 'user')) return
   if (meta.source === 'cli' && meta.originator === 'codex-tui') return 'cli'
   if (meta.source !== 'vscode') return
+  if (meta.originator === 'codex-tui') return 'shared'
   if (meta.originator === 'Codex Desktop' || meta.originator === 'codex_work_desktop') return 'desktop'
   if (meta.originator === 'pirten_guard') return 'successor'
 }
 
 export const surfaceFile = (home, thread) => path.join(home, 'pirten-handoff', 'successors', thread + '.json')
 
-async function threadSurface(home, meta, id) {
+export async function threadSurface(home, meta, id) {
   const surface = sessionSurface(meta, id)
   if (surface !== 'successor') return surface
   try {
     const saved = JSON.parse(await readFile(surfaceFile(home, id), 'utf8'))
-    if (saved.surface === 'cli' || saved.surface === 'desktop') return saved.surface
+    if (['cli', 'shared', 'desktop'].includes(saved.surface)) return saved.surface
   } catch (error) {
     if (error.code !== 'ENOENT' && !(error instanceof SyntaxError)) throw error
   }
@@ -246,7 +247,7 @@ export async function readHandoff(home, file, request) {
   let meta, surface, turn, started, turnStart, end, parent, line = 0, replies = 0
   const recorded = new Set()
   const user = [], progress = [], proposed = new Set()
-  let changedFiles
+  let changedFiles, applied
   let lastTool, lastCommand
   for await (const raw of lines) {
     line++
@@ -261,6 +262,9 @@ export async function readHandoff(home, file, request) {
       if (!surface) return
     }
     if (record.type === 'turn_context') turn = p
+    if (record.type === 'event_msg' && p.type === 'thread_settings_applied' && p.thread_id === request.id) {
+      applied = p.thread_settings
+    }
     if (parent && record.type === 'token_usage_record') replies++
     if (record.type === 'event_msg') {
       if (p.type === 'task_started') {
@@ -358,6 +362,8 @@ export async function readHandoff(home, file, request) {
     omittedMessages: (prior?.omittedMessages || 0) + Math.max(0, user.length - 24),
     progress: progress.slice(-12), files: [...files].slice(0, 80), lastTool, lastCommand
   }
+  // The service tier and active profile are recorded separately from turn_context.
+  if (applied) turn = {...turn, applied}
   return { brief, turn, version, surface, earlyLimit }
 }
 

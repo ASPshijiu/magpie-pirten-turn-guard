@@ -1,10 +1,14 @@
 """Continue in the same Codex window: /resume a prepared thread, or /new and type the handoff."""
 
+import csv
 import ctypes as ct
+from contextlib import closing
 from datetime import datetime
 import json
 import os
 import re
+import sqlite3
+import subprocess
 import sys
 import time
 import unicodedata
@@ -651,6 +655,22 @@ def prepare_handoff(pid, locks, model, rollout, version, brief, current):
     return status
 
 
+def delivery_cancelled():
+    cancel = os.environ.get("PIRTEN_GUARD_CANCEL")
+    if cancel and Path(cancel).exists():
+        return True
+    stop = os.environ.get("PIRTEN_GUARD_STOP")
+    if not stop:
+        return False
+    try:
+        record = json.loads(Path(stop).read_text(encoding="utf-8"))
+        return record["at"] > int(os.environ.get("PIRTEN_GUARD_RESUMED") or 0)
+    except FileNotFoundError:
+        return False
+    except (OSError, KeyError, TypeError, ValueError):
+        return True
+
+
 def send(pid, text):
     # The attached console handles the input even when another tab has focus.
     handle = w.HANDLE(checked("input", kernel.CreateFileW, "CONIN$", CONSOLE_ACCESS, 3, None, 3, 0, None))
@@ -663,7 +683,7 @@ def send(pid, text):
             events.extend(Key(1, down, 1, code, 0, char, 0) for down in (True, False))
         records = (Key * len(events))(*events)
         written = w.DWORD()
-        if not attached(pid):
+        if not attached(pid) or delivery_cancelled():
             raise RuntimeError("codex-closed")
         checked("write", kernel.WriteConsoleInputW, handle, records, len(events), ct.byref(written))
         if written.value != len(events):
@@ -1010,17 +1030,140 @@ def resume_picker(frame):
             and any(line.startswith("› 1. Use session directory (") for line in lines))
 
 
-def resume_successor(pid, locks, model, successor, current, source=None):
+def codex_pids():
+    """List local Codex processes, including TUIs that own no rollout files."""
+    tasklist = Path(os.environ["SystemRoot"]) / "System32" / "tasklist.exe"
+    try:
+        rows = subprocess.run([str(tasklist), "/fi", "imagename eq codex.exe", "/fo", "csv", "/nh"],
+                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                              creationflags=subprocess.CREATE_NO_WINDOW, timeout=5, check=True)
+    except (OSError, subprocess.SubprocessError):
+        return []
+    return [int(row[1]) for row in csv.reader(rows.stdout.decode("ascii", "ignore").splitlines())
+            if len(row) >= 2 and row[0].lower() == "codex.exe" and row[1].isdigit()]
+
+
+def status_path(value):
+    # The state index uses extended paths. The TUI abbreviates the home directory.
+    path = value.replace("/", "\\").removeprefix("\\\\?\\")
+    if path == "~" or path.startswith("~\\"):
+        path = str(Path.home()) + path[1:]
+    return os.path.normcase(os.path.normpath(path))
+
+
+def visible_name(name):
+    # The handoff itself can be the title. The TUI clips its tail but keeps
+    # the preceding thread's full ID. Never guess from a shortened ID.
+    text = "".join(name.split())
+    tag = re.match(r"^【Pirten自动接续(" + UUID.pattern + r")】", text)
+    return tag[0] if tag else text
+
+
+def shared_frame(frame, home, brief):
+    """Match only the active pane's status line, never prose, a draft or a sidebar."""
+    _, _, footer = conversation(frame)
+    parts = []
+    for row in footer:
+        text = row.strip()
+        if text.startswith(("← for agents", "? for shortcuts", "⚠")):
+            break
+        if text:
+            parts.append(text)
+    # A wrapped status field can lose a space or be split in the middle of a word.
+    fields = [field.strip() for field in "".join(parts).split("·")]
+    sid = brief["source"]
+    cwd = status_path(brief["cwd"])
+    paths = [field for field in fields
+             if Path(field).is_absolute() or field.startswith(("~\\", "~/")) or field == "~"]
+    if any(status_path(field) != cwd for field in paths):
+        return False
+    ids = [field for field in fields if UUID.fullmatch(field)]
+    if ids:
+        return ids == [sid]
+    if len(fields) < 3 or status_path(fields[-2]) != cwd:
+        return False
+    label = visible_name(fields[-1])
+    if not label:
+        return False
+    # A daemon may own several threads in the same project. A name match
+    # must be unique across them, even if only one console was readable.
+    index = home / "state_5.sqlite"
+    try:
+        with closing(sqlite3.connect(index.as_uri() + "?mode=ro", uri=True, timeout=0.25)) as db:
+            rows = db.execute("SELECT id, name, cwd FROM threads WHERE archived=0 AND name IS NOT NULL")
+            matches = {tid for tid, name, path in rows if path and visible_name(name) == label
+                       and status_path(path) == cwd}
+            if sid not in matches:
+                return False
+            # Closed threads retain their title in the index. Only another open
+            # writer can make this status line ambiguous. Unknown I/O fails closed.
+            for peer in matches - {sid}:
+                if not UUID.fullmatch(peer):
+                    return False
+                try:
+                    (home / "thread-writer-locks" / (peer + ".lock")).stat()
+                except FileNotFoundError:
+                    continue
+                return False
+            return True
+    except (OSError, ValueError, sqlite3.Error):
+        return False
+
+
+def shared_console(home, brief):
+    # Reading a console is temporary. Only an unambiguous match can ever
+    # advance to the normal draft, focus, cancellation and key checks.
+    match = None
+    for pid in codex_pids():
+        if not kernel.AttachConsole(pid):
+            continue
+        try:
+            if attached(pid) and shared_frame(screen(), home, brief):
+                if match is not None:
+                    return None
+                match = pid
+        except ConsoleError:
+            continue
+        finally:
+            kernel.FreeConsole()
+    return match
+
+
+def picker_directory_matches(frame, cwd):
+    _, rows, footer = conversation(frame)
+    for line in rows + footer:
+        entry = re.fullmatch(r"› 1\. Use session directory \((.+)\)", line.strip())
+        if entry:
+            return status_path(entry[1]) == status_path(cwd)
+    return False
+
+
+def resume_successor(pid, locks, model, successor, current, source=None, *, daemon=None, brief=None):
     """Show the prepared thread in this window. Codex then runs its queued handoff."""
     target = locks / (successor + ".lock")
     owner = codex_owner(target)
     if owner:
-        return 0 if owner == pid else NEW_THREAD_ACTIVE
-    if source and shared_process(pid, locks, source):
-        return BACKGROUND
-    if not current():
+        return 0 if not daemon and owner == pid else NEW_THREAD_ACTIVE
+
+    def source_frame(expected=None):
+        # Resolve slow file ownership checks before the last read of the prompt.
+        needs_identity = daemon or (source and shared_process(pid, locks, source))
+        frame = screen(expected)
+        if not needs_identity:
+            return frame
+        if not brief or not brief.get("cwd") or not shared_frame(frame, locks.parent, brief):
+            return None
+        # The local index can briefly be locked. A draft or tab switch during
+        # the lookup invalidates the frame that was just verified.
+        latest = screen(expected)
+        return latest if conversation(latest) == conversation(frame) else None
+
+    if delivery_cancelled() or not current():
         return CHANGED
-    status = composer_status(screen(), model, check_error=True, verified=bool(source))
+    frame = source_frame()
+    if frame is None:
+        return BACKGROUND
+    status = composer_status(frame, model, check_error=True, verified=bool(source))
     if status:
         return status
     if not claim_typing():
@@ -1030,25 +1173,36 @@ def resume_successor(pid, locks, model, successor, current, source=None):
     if not wait_for(lambda: resume_echoed(screen(command), command), 6):
         return HANDOFF_UNCONFIRMED
     time.sleep(0.25)
-    if source and shared_process(pid, locks, source):
+    if not current():
         return HANDOFF_UNCONFIRMED
-    if not current() or not resume_echoed(screen(command), command):
+    echo = source_frame(command)
+    if echo is None or not resume_echoed(echo, command) or delivery_cancelled():
         return HANDOFF_UNCONFIRMED
     send(pid, "\r")
     confirmed = False
 
     def loaded():
         nonlocal confirmed
-        if codex_owner(target) == pid:
+        if codex_owner(target) == (daemon or pid):
             return True
+        if delivery_cancelled():
+            return CHANGED
         if not confirmed and attached(pid) and resume_picker(screen()):
             time.sleep(0.15)
-            if attached(pid) and resume_picker(screen()):
+            needs_directory = daemon or (source and shared_process(pid, locks, source))
+            if not current():
+                return CHANGED
+            choice = screen()
+            if needs_directory:
+                if not brief or not brief.get("cwd") or not picker_directory_matches(choice, brief["cwd"]):
+                    return HANDOFF_UNCONFIRMED
+            if resume_picker(choice) and not delivery_cancelled():
                 send(pid, "\r")
                 confirmed = True
         return None
 
-    return 0 if wait_for(loaded, 30) else RESUME_UNCONFIRMED
+    result = wait_for(loaded, 30)
+    return 0 if result is True else result or RESUME_UNCONFIRMED
 
 
 def claim_typing():
@@ -1197,6 +1351,7 @@ def main(saved, model, prompt, question=None):
     resume = os.environ.get("PIRTEN_GUARD_RESUME")
     if successor and (not UUID.fullmatch(successor) or successor == sid or resume):
         return BUSY
+    daemon = None
     if resume:
         pending = json.loads(resume)
         target = pending["target"]
@@ -1213,30 +1368,45 @@ def main(saved, model, prompt, question=None):
         pid = codex_owner(rollout)
         if not pid or codex_owner(locks / (sid + ".lock")) != pid:
             return UNAVAILABLE
-        pinned = os.environ.get("PIRTEN_GUARD_PID")
-        if pinned and str(pid) != pinned:
-            return CHANGED
         if not os.environ.get("PIRTEN_GUARD_PROVIDER"):
             marker = None
     kernel.FreeConsole()
-    if not kernel.AttachConsole(pid):
-        # An elevated or vanished console never attaches, so do not wait for it.
-        return UNAVAILABLE if ct.get_last_error() in (5, 87) else ATTACH_RETRY
+    if not resume and os.environ.get("PIRTEN_GUARD_SHARED") == "1":
+        if not successor:
+            return BUSY
+        daemon = pid
+    elif not kernel.AttachConsole(pid):
+        error = ct.get_last_error()
+        # Session metadata records the original client. A CLI thread later
+        # reopened via the daemon has a writer with no console (invalid handle).
+        if error != 6 or not successor:
+            return UNAVAILABLE if error in (5, 87) else ATTACH_RETRY
+        daemon = pid
+    if daemon:
+        if not brief.get("cwd"):
+            return BUSY
+        pid = shared_console(locks.parent, brief)
+        if not pid:
+            return BACKGROUND
+        if not kernel.AttachConsole(pid):
+            return ATTACH_RETRY
     try:
+        pinned = os.environ.get("PIRTEN_GUARD_PID")
+        if not resume and pinned and str(pid) != pinned:
+            return CHANGED
         if resume:
             return finish_replacement(pid, locks, new_lock, model, prompt, question, marker, resume, brief)
 
         def still_current():
             return (
                 attached(pid)
-                and codex_owner(locks / (sid + ".lock")) == pid
-                and codex_owner(rollout) == pid
+                and codex_owner(locks / (sid + ".lock")) == (daemon or pid)
+                and codex_owner(rollout) == (daemon or pid)
                 and rollout_version(rollout) == version
             )
 
         if successor:
-            # /resume keeps the thread's own model. Bind the keyboard to the
-            # sole writer of the failed turn even if its banner scrolled away.
+            # A shared terminal owns the console while the daemon owns the files.
             try:
                 reason = wait_for_composer(pid, model, rollout, version, verified=True)
             except ConsoleError as exc:
@@ -1244,7 +1414,7 @@ def main(saved, model, prompt, question=None):
             if reason:
                 report_frame(pid, model, reason)
                 return reason
-            return resume_successor(pid, locks, model, successor, still_current, sid)
+            return resume_successor(pid, locks, model, successor, still_current, sid, daemon=daemon, brief=brief)
 
         same_route = default_route_matches(saved.parents[2], model)
         try:

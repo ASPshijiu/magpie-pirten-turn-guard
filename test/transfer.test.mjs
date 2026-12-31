@@ -88,6 +88,19 @@ test('Start at EOF, handle split writes, ignore success and malformed records', 
   assert.deepEqual(found, [event])
 })
 
+test('brief cleanup follows local Codex replies across providers without reporting supplier activity', async t => {
+  const {home} = await fixture(t)
+  const file = path.join(home, 'usage.jsonl')
+  await writeFile(file, '')
+  const seen = []
+  const read = followUsage(file, () => assert.fail('unexpected launch'), (...args) => seen.push(args))
+  const replies = [{provider:'other'}, {kind:'collab_spawn'}, {agent:'pirten_guard'},
+    {ep:'/v1/responses/compact'}, {req:'group/coding'}, {client_ip:'192.0.2.1'}]
+  await appendFile(file, replies.map(patch => JSON.stringify({...row, status:200, upstream_status:200, ...patch}) + '\n').join(''))
+  await read(+time, new Set(['pirten']))
+  assert.deepEqual(seen, [[id], [id], [id]])
+})
+
 test('restarting around an unknown 400 recovers only a fresh, unsuperseded failure once', async t => {
   const {home} = await fixture(t)
   const usage = path.join(home, 'usage.jsonl')

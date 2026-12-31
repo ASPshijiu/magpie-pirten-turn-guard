@@ -1,6 +1,6 @@
 {
   "name": "magpie-pirten-turn-guard",
-  "version": "1.10.0",
+  "version": "1.11.0",
   "private": true,
   "type": "module",
   "description": "Pirten百轮守护 · Codex CLI 和桌面端在上游 HTTP 400 导致任务中断时自动接续一次。",
@@ -9,7 +9,7 @@
     "type": "git",
     "url": "https://github.com/jliushi/magpie-pirten-turn-guard.git"
   },
-  "files": ["pirten.hooks.mjs", "privacy.middleware.mjs", "handoff.mjs", "launch.mjs", "successor.mjs", "stop.mjs", "same_tab.py", "idle_review.py", "page/index.html", "page/providers.html", "page/settings.js", "page/settings.css", "README.md"],
+  "files": ["pirten.hooks.mjs", "privacy.middleware.mjs", "handoff.mjs", "launch.mjs", "successor.mjs", "stop.mjs", "runtime.mjs", "same_tab.py", "idle_review.py", "page/index.html", "page/providers.html", "page/settings.js", "page/settings.css", "README.md"],
   "magpie": {
     "name": "Pirten百轮守护",
     "summary": {
@@ -19,11 +19,11 @@
     "hooks": "./pirten.hooks.mjs",
     "middleware": "./privacy.middleware.mjs",
     "permissions": ["providers:list"],
-    "options": { "enabled": true, "providers": [], "delaySeconds": 1, "queueHandoff": true, "stopOnRejection": true, "resumeAfterStop": 0, "askBranch": false, "protectTools": true, "rewriteToolCalls": false, "rewriteReplies": false, "protectSubagents": true, "protectMagpie": false, "idleReview": false, "reviewRepo": "", "reviewSince": 0 },
+    "options": { "enabled": true, "providers": [], "delaySeconds": 1, "stopOnRejection": true, "resumeAfterStop": 0, "protectTools": true, "rewriteToolCalls": false, "rewriteReplies": false, "protectSubagents": true, "protectMagpie": false, "idleReview": false, "reviewRepo": "", "reviewSince": 0 },
     "page": {
       "title": "Pirten百轮守护",
       "titles": { "zh": "Pirten百轮守护", "zh-TW": "Pirten百輪守護" },
-      "file": "page/providers.html"
+      "file": "page/index.html"
     }
   },
   "scripts": {

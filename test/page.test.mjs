@@ -1,20 +1,37 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { readFile } from 'node:fs/promises'
+import { mkdtemp, readFile, readdir, rm } from 'node:fs/promises'
+import os from 'node:os'
+import path from 'node:path'
 import { runInNewContext } from 'node:vm'
+import { publish } from '../runtime.mjs'
+import { readStop, recordStop } from '../stop.mjs'
 
 const root = new URL('../', import.meta.url)
 const read = file => readFile(new URL(file, root), 'utf8')
 
 test('the desktop sidebar can still load either cached entry after a plugin upgrade', async () => {
   const pkg = JSON.parse(await read('package.json'))
-  // The desktop keeps an open index.html frame alive until its URL changes.
-  assert.equal(pkg.magpie.page.file, 'page/providers.html')
+  // v1.9.0 used providers.html. Change the entry URL to replace its cached frame.
+  assert.equal(pkg.magpie.page.file, 'page/index.html')
   const html = await read(pkg.magpie.page.file)
-  assert.equal(pkg.magpie.options.queueHandoff, true)
+  assert.equal(pkg.magpie.options.queueHandoff, undefined)
+  assert.equal(pkg.magpie.options.askBranch, undefined)
+  assert.doesNotMatch(html, /id="(?:queueHandoff|askBranch)"/)
   assert.equal(pkg.magpie.options.stopOnRejection, true)
   assert.match(html, /供应商返回 HTTP 400 时自动接续主会话/)
   assert.match(html, /插件会尝试接续一次.*报错内容可以为空/)
+  assert.ok(pkg.files.includes('runtime.mjs'))
+  assert.ok(!pkg.files.includes('page/runtime.css'))
+  const intro = (await read('README.md')).split('## 主会话和子代理')[0]
+  const description = html.split('<nav')[0].match(/<p class="intro">([^<]+)<\/p>/)?.[1]
+  assert.match(description, /HTTP 400.*插件在本地.*生成交接提示.*不调用模型.*新会话沿用原模型设置/)
+  assert.match(intro, /magpie plugin add[\s\S]*选择 Codex 使用的供应商/)
+  for (const source of [html, await read('page/settings.js'), intro]) {
+    assert.doesNotMatch(source, /共享后台|复制命令|本机环境|终端启动方式|环境检测时间|最近接续|已收到回复|toLocaleTimeString/)
+  }
+  assert.match(html, /<header[^>]*>\s*<h1>Pirten百轮守护<\/h1>\s*<span id="runtime-state" role="status"><\/span>\s*<\/header>/)
+  assert.match(html, /<div id="pause" hidden>[\s\S]*?id="resumeStopped"/)
   assert.equal(pkg.magpie.options.tabMode, undefined)
   for (const [key, id] of [['rewriteToolCalls', 'rewrite-tool-calls'], ['rewriteReplies', 'rewrite-replies']]) {
     assert.equal(pkg.magpie.options[key], false)
@@ -68,7 +85,7 @@ test('privacy help starts collapsed and explains each switch in display order', 
   assert.match(entries[4][2], /占位符.*还原/)
 })
 
-async function settingsPage(initial, list) {
+async function settingsPage(initial, list, runtimeCSS = '') {
   let focused, failSave = false
   const saved = []
   class Element {
@@ -103,6 +120,7 @@ async function settingsPage(initial, list) {
       for (const child of children) this.append(child)
     }
     focus() { focused = this }
+    remove() {}
   }
   const elements = new Map()
   const element = selector => {
@@ -126,18 +144,116 @@ async function settingsPage(initial, list) {
       saved.push(JSON.parse(JSON.stringify(next)))
     }
   }}
+  let refresh
   const script = await read('page/settings.js')
   await runInNewContext(script, {document: {
-    querySelector: element, createElement: tag => new Element(tag)
-  }, magpie})
+    querySelector: element, createElement: tag => new Element(tag),
+    head: {append(sheet) {
+      assert.match(sheet.href, /^runtime\.css\?t=\d+$/)
+      sheet.onload()
+    }},
+    addEventListener() {}
+  }, magpie, atob, clearTimeout, setTimeout, setInterval(fn) { refresh = fn },
+  getComputedStyle: () => ({getPropertyValue: key =>
+    key === '--pirten-runtime' ? runtimeCSS.match(/--pirten-runtime:([^}]+)/)?.[1] || '' : ''})})
   return {
     element, saved,
+    update(css) { runtimeCSS = css; refresh() },
     failSaving() { failSave = true },
     focused: () => focused,
     button: id => [...element('#providers').children, ...element('#available-providers').children]
       .find(button => button.dataset.provider === id)
   }
 }
+
+async function statusFiles(t) {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'pirten-status-'))
+  t.after(() => rm(dir, {recursive:true, force:true}))
+  return {
+    dir,
+    async css(values) {
+      await publish({at:Date.now(), watching:false, ...values}, dir)
+      return readFile(path.join(dir, 'runtime.css'), 'utf8')
+    }
+  }
+}
+
+test('the first provider selection needs no setup step and stays quiet until a stop', async t => {
+  const {css} = await statusFiles(t)
+  const page = await settingsPage({}, [{id:'p2'}, {id:'pirten'}], await css({}))
+  const state = page.element('#runtime-state')
+  const choices = page.element('#provider-choices')
+  assert.equal(state.textContent, '未选择供应商')
+  assert.equal(choices.open, false)
+  assert.equal(choices.hidden, false)
+  assert.equal(choices.querySelector('summary').textContent, '选择供应商')
+  assert.equal(page.saved.length, 0)
+  choices.open = true
+  await page.button('p2').handlers.click()
+  assert.equal(choices.querySelector('summary').textContent, '添加供应商')
+  assert.deepEqual(page.saved, [{providers:['p2']}])
+  assert.equal(state.textContent, '待命')
+  page.update(await css({watching:true}))
+  assert.equal(state.textContent, '正在监控')
+  assert.equal(page.element('#pause').hidden, true)
+  assert.equal(page.element('#resumeStopped').disabled, true)
+  page.update(await css({at: Date.now()-90000, watching:true}))
+  assert.equal(state.textContent, '状态未知')
+  assert.equal(page.saved.length, 1)
+})
+
+test('the actual stop file exposes only reason and time, and a failed resume stays paused', async t => {
+  const {dir, css} = await statusFiles(t)
+  const at = Date.now()-5000
+  await recordStop(dir, {session:'private-id',category:'masking-placeholder'}, at)
+  const stop = await readStop(dir)
+  assert.deepEqual(stop, {category:'masking-placeholder',at})
+  const data = await css({stop, watching:true})
+  const initial = {providers:['p2'],reviewRepo:'private-folder',idleReview:true}
+  const page = await settingsPage(initial, [{id:'p2'}], data)
+  assert.equal(page.element('#runtime-state').textContent, '已暂停')
+  assert.equal(page.element('#pause-reason').textContent, '平台因脱敏代理强制停止会话')
+  assert.equal(page.element('#pause').hidden, false)
+  await page.element('#resumeStopped').handlers.click()
+  assert.equal(page.element('#pause').hidden, true)
+  assert.deepEqual(page.saved[0], {...initial, resumeAfterStop:page.saved[0].resumeAfterStop})
+  page.update(data)
+  assert.equal(page.element('#runtime-state').textContent, '正在监控')
+  const other = await settingsPage(initial, [{id:'p2'}], data)
+  other.failSaving()
+  await other.element('#resumeStopped').handlers.click()
+  assert.equal(other.element('#runtime-state').textContent, '已暂停')
+  assert.equal(other.element('#resumeStopped').disabled, false)
+  assert.equal(other.element('#resumeStopped').textContent, '恢复失败，重试')
+  assert.equal(other.element('#pause').hidden, false)
+  assert.equal(other.saved.length, 0)
+  assert.deepEqual((await readdir(dir)).sort(), ['pirten-handoff','runtime.css'])
+})
+
+test('unavailable status, disabled switch or missing providers never claim monitoring', async t => {
+  const {css} = await statusFiles(t)
+  const data = await css({watching:true})
+  for (const [opts, list, sheet, expected] of [
+    [{providers:['p2']}, [{id:'p2'}], '', '状态未知'],
+    [{providers:['p2'],enabled:false}, [{id:'p2'}], data, '已关闭'],
+    [{providers:['removed']}, [{id:'p2'}], data, '供应商不可用'],
+    [{providers:['p2']}, [{id:'p2'}], await css({watching:true,stop:null}), '状态未知'],
+    [{providers:[]}, [], data, '未选择供应商']
+  ]) {
+    const page = await settingsPage(opts, list, sheet)
+    assert.equal(page.element('#runtime-state').textContent, expected)
+    assert.equal(page.saved.length, 0)
+  }
+})
+
+test('runtime updates need neither environment scans nor interaction history', async t => {
+  const {css} = await statusFiles(t)
+  const source = await read('runtime.mjs')
+  assert.doesNotMatch(source, /node:child_process|Get-CimInstance|--version|app\.log|usage\.jsonl/)
+  const data = await css({at:123,watching:true,env:{cli:'private'},last:{at:123},matchedAt:123})
+  const encoded = data.match(/--pirten-runtime:([^}]+)/)[1]
+  assert.deepEqual(JSON.parse(atob(encoded)), {at:123,watching:true})
+})
 
 test('feature buttons switch panels and support keyboard navigation without saving options', async () => {
   const page = await settingsPage({providers: []}, [])
@@ -202,7 +318,7 @@ test('Magpie masking is opt-in, persists independently and rolls back a failed s
   await new Promise(resolve => setImmediate(resolve))
   const saved = page.saved.at(-1)
   const {tabMode, ...kept} = original
-  assert.deepEqual(saved, {...kept, askBranch:false, queueHandoff:true, stopOnRejection:true,
+  assert.deepEqual(saved, {...kept, stopOnRejection:true,
     rewriteToolCalls:false, rewriteReplies:false, protectSubagents:false, protectMagpie:true})
   const loaded = await settingsPage(saved, [])
   const toggle = loaded.element('#protect-magpie')
@@ -255,11 +371,11 @@ test('unselected providers stay collapsed and move between lists only after a su
 
 test('empty and legacy selections preserve provider identity and discoverability', async () => {
   const empty = await settingsPage({providers: []}, [{id: 'p2'}])
-  assert.equal(empty.element('#selected-empty').hidden, false)
+  assert.equal(empty.element('#provider-choices').querySelector('summary').textContent, '选择供应商')
   assert.equal(empty.element('#provider-choices').open, false)
   empty.element('#provider-choices').open = true
   await empty.button('p2').handlers.click()
-  assert.equal(empty.element('#selected-empty').hidden, true)
+  assert.equal(empty.element('#provider-choices').hidden, true)
   assert.deepEqual(empty.saved.at(-1).providers, ['p2'])
   const legacy = await settingsPage({provider: 'old-provider'}, [{id: 'p2'}])
   assert.equal(legacy.button('old-provider').parentElement, legacy.element('#providers'))
@@ -269,11 +385,43 @@ test('empty and legacy selections preserve provider identity and discoverability
   assert.equal(Object.hasOwn(legacy.saved.at(-1), 'provider'), false)
 })
 
-test('resuming after a stop saves a later timestamp without touching other options', async () => {
-  const page = await settingsPage({providers: ['pirten'], delaySeconds: 3}, [])
+test('a disabled stop switch suppresses the old pause and a new stop is resumable', async t => {
+  const {css} = await statusFiles(t)
+  const stop = {at: Date.now()-5000, category: 'account-disabled'}
+  const data = await css({stop,watching:true})
+  const config = {providers: ['pirten'], delaySeconds: 3}
+  const list = [{id:'pirten'}]
+  const disabled = await settingsPage({...config,stopOnRejection:false},list,data)
+  assert.equal(disabled.element('#runtime-state').textContent, '正在监控')
+  assert.equal(disabled.element('#pause').hidden, true)
+  const page = await settingsPage(config,list,data)
+  assert.equal(page.element('#pause').hidden, false)
   const before = Date.now()
   await page.element('#resumeStopped').handlers.click()
   const saved = page.saved.at(-1)
   assert.ok(saved.resumeAfterStop >= before)
   assert.equal(saved.delaySeconds, 3)
+  page.update(await css({watching:true,stop:{...stop,at:saved.resumeAfterStop+1}}))
+  assert.equal(page.element('#runtime-state').textContent, '已暂停')
+  assert.equal(page.element('#pause').hidden, false)
+})
+
+test('the last observed client determines the method and stale data loses its live indicator', async t => {
+  const {css} = await statusFiles(t)
+  const page = await settingsPage({providers:['p2'], idleReview:true}, [{id:'p2'}], await css({watching:true}))
+  assert.equal(page.element('#client').hidden, true)
+  for (const [client, name, method] of [['cli','独立终端','原标签页接续'],
+      ['shared','终端 · 共用后台','原标签页接续'], ['desktop','Codex 桌面端','新会话接续']]) {
+    page.update(await css({client, watching:true, reviewAvailable:false}))
+    assert.equal(page.element('#client-name').textContent, name)
+    assert.equal(page.element('#client-method').textContent, method)
+    assert.equal(page.element('#review-unavailable').hidden, false)
+    assert.equal(page.element('#client-detail').hidden, true)
+    assert.equal(page.element('#runtime-state').textContent, '正在监控')
+  }
+  page.update(await css({watching:true, client:'cli', delivery:'app-server-profile'}))
+  assert.match(page.element('#client-detail').textContent, /设置与原会话不一致/)
+  page.update(await css({watching:true, client:'cli', at:Date.now()-90000}))
+  assert.equal(page.element('#client').hidden, true)
+  assert.equal(page.element('#runtime-state').textContent, '状态未知')
 })

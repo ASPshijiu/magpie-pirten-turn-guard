@@ -1,4 +1,6 @@
 """Local, read-only Codex history checks for the opt-in idle review scheduler."""
+from __future__ import annotations
+
 import gzip
 import json
 import os
@@ -49,6 +51,7 @@ class Target:
     finished: int
     cwd: str
     cli: bool
+    permissions: dict | None = None
 
     @property
     def needs_review(self):
@@ -80,7 +83,7 @@ def usage_index(rows, providers=None):
     """A gateway session can serve several parallel threads. Only join by response ID."""
     index = {}
     for row in rows:
-        if (row.get("agent") != "codex" or not row.get("provider")
+        if (row.get("agent") not in ("codex", "pirten_guard") or not row.get("provider")
                 or (providers is not None and row.get("provider") not in providers)
                 or row.get("kind") not in (None, "", "collab_spawn")
                 or row.get("status") != 200 or (row.get("ep") or "").split(" → ")[0] != "/v1/responses"
@@ -105,7 +108,8 @@ def question(content):
 
 def summarize(events, thread, index, observation=None):
     """Keep counters, never the text of messages, commands or tool output."""
-    meta = turn = started = complete = latest = None
+    meta = turn = started = complete = latest = applied = None
+    workspace = restored = None
     calls, counts, seen = {}, {}, set()
     pending, returned = set(), set()
     asked = False
@@ -151,13 +155,19 @@ def summarize(events, thread, index, observation=None):
         elif typ == "event_msg" and kind == "task_started":
             state = "running"
             started = p["turn_id"]
-            turn = complete = latest = None
+            turn = complete = latest = restored = None
             pending.clear()
             returned.clear()
             asked = False
         elif typ == "turn_context":
             turn = p
-            complete = None
+            complete = restored = None
+            if (turn.get("sandbox_policy") or {}).get("type") == "workspace-write":
+                workspace = turn
+        elif typ == "event_msg" and kind == "thread_settings_applied" and p.get("thread_id") == thread:
+            applied = p.get("thread_settings")
+            if complete:
+                restored = applied
         elif typ == "event_msg" and kind == "turn_aborted":
             state = "aborted"
             started = complete = None
@@ -215,8 +225,61 @@ def summarize(events, thread, index, observation=None):
     if parent and (missing_ids or len(seen) != sum(v[0] for v in counts.values())):
         return
     finished = int(datetime.fromisoformat(complete.replace("Z", "+00:00")).timestamp() * 1000)
+    cwd = turn.get("cwd") or meta["cwd"]
+    permissions = review_permissions(turn, applied)
+    # Following an automatic review, the last turn is intentionally read-only.
+    # Its later settings record is what a subsequent review must restore.
+    if restored and not permissions and restored.get("model") == turn.get("model") and restored.get("cwd") == cwd:
+        profile = (restored.get("active_permission_profile") or {}).get("id")
+        if profile and restored.get("approval_policy"):
+            permissions = dict(permissions=profile, approvalPolicy=restored["approval_policy"])
+        elif workspace and workspace.get("cwd") == cwd and workspace.get("permission_profile"):
+            permissions = review_permissions(workspace, restored)
     return Target(thread, session, parent, started, latest[2], latest[1], *counts[latest[1]], finished,
-                  turn.get("cwd") or meta["cwd"], cli)
+                  cwd, cli, permissions)
+
+
+def workspace_policy(sandbox):
+    return dict(type="workspaceWrite", networkAccess=sandbox.get("network_access", False),
+                writableRoots=sandbox.get("writable_roots", []),
+                excludeSlashTmp=sandbox.get("exclude_slash_tmp", False),
+                excludeTmpdirEnvVar=sandbox.get("exclude_tmpdir_env_var", False))
+
+
+def review_permissions(turn, applied):
+    # Only the two settings overridden for a read-only review may be restored.
+    approval = turn.get("approval_policy")
+    sandbox = turn.get("sandbox_policy") or {}
+    if not approval or not sandbox:
+        return None
+    result = {"approvalPolicy": approval}
+    if applied:
+        if (applied.get("approval_policy") != approval or applied.get("model") != turn.get("model")
+                or applied.get("permission_profile") != turn.get("permission_profile")):
+            return None
+        profile = (applied.get("active_permission_profile") or {}).get("id")
+        if profile and not profile.startswith(":"):
+            return dict(result, permissions=profile)
+    # Codex can acknowledge an anonymous policy and replace it with local
+    # defaults at the next cold resume. Use built-ins only for exact matches.
+    kind = sandbox.get("type")
+    if kind == "danger-full-access":
+        return dict(result, permissions=":danger-full-access")
+    if kind == "read-only" and not sandbox.get("network_access"):
+        return dict(result, permissions=":read-only")
+    if kind == "workspace-write":
+        policy = workspace_policy(sandbox)
+        if policy == workspace_policy({}):
+            return dict(result, permissions=":workspace")
+        return dict(result, sandboxPolicy=policy)
+
+
+def can_restore(rpc, target):
+    if "permissions" in target.permissions:
+        return True
+    config = rpc.call("config/read", {"cwd": target.cwd, "includeLayers": False})["config"]
+    return (config.get("sandbox_mode") == "workspace-write"
+            and workspace_policy(config.get("sandbox_workspace_write") or {}) == target.permissions["sandboxPolicy"])
 
 
 def progress(replies, questions, tools, pair):
@@ -491,17 +554,52 @@ def assign(target, repo, ledger, current, deliver):
     return deliver(target, review_prompt(repo, sha), claim)
 
 
-def direct_review(rpc, target, prompt, claim, shared=False):
+def restore_after_review(rpc, target, turn, file):
+    # A user can take over the shared thread during an automatic review. Do
+    # not replace their settings, including when the review was interrupted.
+    stamp = version(file)
+    context = applied = None
+    for event in records(file):
+        payload = event["payload"]
+        if event["type"] == "turn_context":
+            context, applied = payload, None
+        if event["type"] == "event_msg" and payload.get("type") == "thread_settings_applied":
+            applied = payload["thread_settings"]
+    if (not context or context.get("turn_id") != turn or context.get("approval_policy") != "never"
+            or context.get("sandbox_policy", {}).get("type") != "read-only"
+            or context["sandbox_policy"].get("network_access") or context.get("model") != target.model):
+        return False
+    if applied and (applied.get("approval_policy") != "never" or applied.get("model") != target.model
+                    or applied.get("permission_profile") != context.get("permission_profile")):
+        return False
+    tid = target.thread
+    turns = rpc.call("thread/turns/list", {"threadId": tid, "limit": 1, "sortDirection": "desc"})["data"]
+    if not turns or turns[0]["id"] != turn or turns[0]["status"] == "inProgress":
+        return False
+    thread = rpc.call("thread/read", {"threadId": tid})["thread"]
+    if (thread.get("id") != tid or thread.get("status", {}).get("type") != "idle"
+            or thread.get("model") != target.model or thread.get("modelProvider") != "magpie"
+            or thread.get("sessionId") != target.session or thread.get("parentThreadId") != target.parent
+            or version(file) != stamp):
+        return False
+    rpc.call("thread/settings/update", {"threadId": tid, **target.permissions})
+    return True
+
+
+def direct_review(rpc, target, prompt, claim, shared=False, file=None):
     """Never steer a running turn or fall back to the parent or a new thread."""
+    if not target.permissions or not file:
+        return "settings-unavailable"
     tid = target.thread
     rpc.call("initialize", {"clientInfo": {"name": "pirten_guard", "version": "1"},
                             "capabilities": {"experimentalApi": True, "requestAttestation": False}})
     rpc.notify("initialized", {})
+    if not can_restore(rpc, target):
+        return "settings-unavailable"
     if shared:
         thread = rpc.call("thread/read", {"threadId": tid})["thread"]
     else:
-        result = rpc.call("thread/resume", {"threadId": tid, "excludeTurns": True,
-                                            "model": target.model, "modelProvider": "magpie"})
+        result = rpc.call("thread/resume", {"threadId": tid, "excludeTurns": True})
         thread = result["thread"]
     if (thread.get("id") != tid or thread.get("sessionId") != target.session
             or thread.get("parentThreadId") != target.parent or thread.get("modelProvider") != "magpie"
@@ -515,9 +613,9 @@ def direct_review(rpc, target, prompt, claim, shared=False):
     result = rpc.call("turn/start", {
         "threadId": tid, "input": [{"type": "text", "text": prompt, "text_elements": []}],
         "approvalPolicy": "never", "sandboxPolicy": {"type": "readOnly", "networkAccess": False},
-        "model": target.model,
     })
-    rpc.finish(tid, result["turn"]["id"])
+    turn = result["turn"]["id"]
+    rpc.finish(tid, turn, lambda: restore_after_review(rpc, target, turn, file))
     return "submitted"
 
 
@@ -551,6 +649,11 @@ class AppServer:
         self.process.stdin.write(data.encode())
         self.process.stdin.flush()
 
+    def notify_error(self, request_id):
+        msg = {"id": request_id, "error": {"code": -32601, "message": "unsupported"}}
+        self.process.stdin.write((json.dumps(msg) + "\n").encode())
+        self.process.stdin.flush()
+
     def call(self, method, params):
         self.sequence += 1
         self.notify(method, params, id=self.sequence)
@@ -562,7 +665,7 @@ class AppServer:
             if msg.get("id") == self.sequence:
                 return msg["result"]
 
-    def finish(self, tid, turn):
+    def finish(self, tid, turn, restore):
         # Keep the stdio server alive until the real turn finishes, without
         # blocking the scheduler or retaining any assistant text.
         def wait():
@@ -570,9 +673,19 @@ class AppServer:
                 while (msg := self.messages.get()) is not None:
                     p = msg.get("params", {})
                     if p.get("threadId") == tid and p.get("turn", {}).get("id") == turn:
+                        # A completion can precede the last rollout write or idle notification.
+                        for delay in (0, 0.15, 0.4, 1):
+                            if delay:
+                                time.sleep(delay)
+                            if restore():
+                                break
+                        else:
+                            log(tid, "review-settings-changed")
                         break
                     if "id" in msg and "method" in msg:
-                        break
+                        self.notify_error(msg["id"])
+            except (KeyError, ValueError, TypeError, OSError, queue.Empty):
+                log(tid, "review-restore-failed")
             finally:
                 self.close()
         threading.Thread(target=wait).start()
@@ -622,7 +735,7 @@ def deliver(home, codex, file, target, prompt, claim, current):
             same_tab.kernel.FreeConsole()
     rpc = AppServer(codex, bool(pid))
     try:
-        return direct_review(rpc, target, prompt, claim, bool(pid))
+        return direct_review(rpc, target, prompt, claim, bool(pid), file)
     finally:
         if rpc.owned:
             rpc.close()

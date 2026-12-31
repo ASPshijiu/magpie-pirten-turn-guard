@@ -2,6 +2,7 @@
 
 import io
 import json
+import sqlite3
 import sys
 import unittest
 from itertools import product
@@ -1455,6 +1456,179 @@ class ResumeReplay(unittest.TestCase):
 
     def resume(self):
         return tab.resume_successor(42, self.locks, MODEL, SUCCESSOR, lambda: True)
+
+    def test_resume_never_uses_another_limited_writer_in_the_same_console(self):
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            self.locks = root / 'thread-writer-locks'
+            self.locks.mkdir()
+            sid = SUCCESSOR[:-1] + '5'
+            peer = SUCCESSOR[:-1] + '6'
+            for thread in (sid, peer):
+                (self.locks / (thread + '.lock')).touch()
+            saved = root / 'pirten-handoff' / sid / 'brief.json'
+            saved.parent.mkdir(parents=True)
+            saved.write_text(json.dumps({'source': sid}), encoding='utf8')
+            source = root / 'old.jsonl'
+            source.touch()
+            mock = Mock()
+            mock.AttachConsole.return_value = True
+            for error in [ERROR, '■ pirten: 当前会话上下文已接近 250K 上限，请直接新开一个会话继续']:
+                self.frame = (2, [error, '', EMPTY], ['', STATUS, WARNING])
+                with patch.object(tab, 'kernel', mock), patch.object(tab, 'source_rollout', return_value=source), \
+                        patch.object(tab, 'codex_owner', side_effect=lambda f: None if f.stem == SUCCESSOR else 42), \
+                        patch.dict(tab.os.environ, {'PIRTEN_GUARD_SUCCESSOR': SUCCESSOR}, clear=True):
+                    status = tab.main(saved, MODEL, '【Pirten 自动接续 ' + sid + '】离线回放')
+                self.assertEqual(self.sent, [])
+                self.assertNotEqual(status, 0)
+                self.claim.assert_not_called()
+
+    def replay_shared(self, *, other=False, switch=False, duplicate=False, pinned=None,
+                      explicit=False, draft=False, missing=False, stop=False, name=None, closed=False,
+                      embedded=False, reopened=False, picker=None, wrong_cwd=False, wrapped=False,
+                      sidebar=False, late_draft=False):
+        # The recorded TUI and the daemon that owns both files have different PIDs.
+        sid = SUCCESSOR[:-1] + '5'
+        peer = SUCCESSOR[:-1] + '6'
+        writer = 42 if embedded else 35040
+        self.sent.clear()
+        self.loaded = False
+        self.claim.reset_mock()
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            locks = root / 'thread-writer-locks'
+            locks.mkdir()
+            for thread in (sid, peer):
+                if thread == sid or not closed:
+                    (locks / (thread + '.lock')).touch()
+            saved = root / 'pirten-handoff' / sid / 'brief.json'
+            saved.parent.mkdir(parents=True)
+            saved.write_text(json.dumps({'source': sid, 'cwd': r'C:\work'}), encoding='utf8')
+            source = root / 'old.jsonl'
+            source.touch()
+            title = name or '回放终端接续'
+            db = sqlite3.connect(root / 'state_5.sqlite')
+            try:
+                db.execute('create table threads(id primary key, name, cwd, archived)')
+                for tid, label in [(sid, title), (peer, title if duplicate else '另一个任务')]:
+                    db.execute('insert into threads values(?,?,?,0)', (tid, label, r'\\?\C:\work'))
+                db.commit()
+            finally:
+                db.close()
+            env = {'PIRTEN_GUARD_SUCCESSOR': SUCCESSOR, 'PIRTEN_GUARD_SHARED': '1',
+                   'PIRTEN_GUARD_CANCEL': str(root / 'cancel')}
+            if embedded or reopened:
+                del env['PIRTEN_GUARD_SHARED']
+            if pinned:
+                env['PIRTEN_GUARD_PID'] = str(pinned)
+            attached = None
+            refreshes = 0
+            mock = Mock()
+            def attach(pid):
+                nonlocal attached
+                attached = pid
+                return pid in (42, 51)
+            mock.AttachConsole.side_effect = attach
+            def owner(file):
+                if file.stem == SUCCESSOR and not self.loaded:
+                    return None
+                return writer
+            def frame(expected=None):
+                nonlocal refreshes
+                if picker and len(self.sent) == 2:
+                    lines = [line.replace('C:\\work2', picker) for line in PICKER_DIRECTORY]
+                    return 0, lines[:1], lines[1:]
+                ours = (attached == 42 or other) and not missing and not (switch and self.sent)
+                label = (sid if explicit else title) if ours else (peer if explicit else '另一个任务')
+                if label.startswith('【Pirten'):
+                    label = label.split('】')[0] + '】请用 UTF-8…'
+                path = r'C:\wrong' if wrong_cwd else r'C:\work'
+                status = ['', '  pirten/example xhigh · ' + path + ' · ' + label, WARNING]
+                if wrapped:
+                    status = ['', '  pirten/example xhigh · C:\\wo', '  rk · ' + label[:3],
+                              '  ' + label[3:], WARNING]
+                refreshes += 1
+                if late_draft and self.sent:
+                    prompt = '› ' + self.sent[0] + ' 草稿'
+                elif self.sent:
+                    prompt = '› ' + self.sent[0]
+                else:
+                    prompt = '› 草稿' if draft else EMPTY
+                result = 2, [ERROR, '', prompt], status
+                return with_sidebar(result, title='邻居任务 ' + str(refreshes)) if sidebar else result
+            def send(pid, text):
+                self.picker = bool(picker)
+                self.send(pid, text)
+                if stop:
+                    (root / 'cancel').touch()
+            with patch.object(tab, 'kernel', mock), patch.object(tab, 'source_rollout', return_value=source), \
+                    patch.object(tab, 'codex_owner', side_effect=owner), patch.object(tab, 'screen', side_effect=frame), \
+                    patch.object(tab, 'attached', side_effect=lambda pid: pid == attached), \
+                    patch.object(tab.ct, 'get_last_error', return_value=6), \
+                    patch.object(tab, 'codex_pids', return_value=[35040, 51, 42]), \
+                    patch.object(tab, 'send', side_effect=send), patch.dict(tab.os.environ, env, clear=True):
+                return tab.main(saved, MODEL, '【Pirten 自动接续 ' + sid + '】离线回放')
+
+    def test_shared_console_search_uses_only_local_codex_rows(self):
+        rows = b'"codex.exe","2500","Console"\r\n"other.exe","42"\r\n"CODEX.EXE","35040"\r\n'
+        with patch.object(tab.subprocess, 'run', return_value=SimpleNamespace(stdout=rows)) as run:
+            self.assertEqual(tab.codex_pids(), [2500, 35040])
+            self.assertIn('imagename eq codex.exe', run.call_args.args[0])
+            run.side_effect = OSError()
+            self.assertEqual(tab.codex_pids(), [])
+
+    def test_shared_terminal_uses_the_right_console_and_daemon_lock_for_success(self):
+        for case in [{}, {'explicit': True, 'duplicate': True}, {'duplicate': True, 'closed': True},
+                     {'reopened': True}, {'embedded': True}, {'wrapped': True}, {'sidebar': True},
+                     {'name': '【Pirten 自动接续 ' + SUCCESSOR[:-1] + '9】请用 UTF-8 读取交接文件'}]:
+            self.assertEqual(self.replay_shared(**case), 0, case)
+            self.assertEqual(self.sent, ['/resume ' + SUCCESSOR, '\r'])
+            self.claim.assert_called_once()
+
+    def test_shared_terminal_rejects_ambiguous_changed_and_occupied_tabs(self):
+        for case in [{'duplicate': True}, {'other': True}, {'pinned': 51}, {'draft': True}, {'missing': True},
+                     {'explicit': True, 'wrong_cwd': True},
+                     {'wrong_cwd': True}, {'embedded': True, 'missing': True}, {'embedded': True, 'duplicate': True}]:
+            self.assertNotEqual(self.replay_shared(**case), 0, case)
+            self.assertEqual(self.sent, [], case)
+            self.claim.assert_not_called()
+        for case in [{'switch': True}, {'stop': True}, {'late_draft': True}]:
+            self.assertNotEqual(self.replay_shared(**case), 0, case)
+            self.assertEqual(self.sent, ['/resume ' + SUCCESSOR], case)
+
+    def test_shared_identity_is_limited_to_the_active_status_line(self):
+        brief = {'source': SUCCESSOR, 'cwd': r'C:\work'}
+        status = '  pirten/example xhigh · C:\\work · '
+        for label in ['另一个任务', '说明 ' + SUCCESSOR, SUCCESSOR[:-2] + '…']:
+            frame = (2, [SUCCESSOR, ERROR, '', EMPTY], ['', status + label, WARNING])
+            self.assertFalse(tab.shared_frame(with_sidebar(frame, 44, SUCCESSOR), Path.cwd(), brief))
+        self.assertTrue(tab.shared_frame(with_sidebar((2, [ERROR, '', EMPTY],
+                            ['', status + SUCCESSOR, WARNING])), Path.cwd(), brief))
+
+    def test_shared_terminal_confirms_only_the_saved_directory(self):
+        for embedded in (False, True):
+            self.assertEqual(self.replay_shared(embedded=embedded, picker=r'C:\work'), 0)
+            self.assertEqual(self.sent, ['/resume ' + SUCCESSOR, '\r', '\r'])
+        self.assertNotEqual(self.replay_shared(picker=r'C:\another'), 0)
+        self.assertEqual(self.sent, ['/resume ' + SUCCESSOR, '\r'])
+
+    def test_stop_written_after_resume_echo_blocks_enter_and_directory_selection(self):
+        for after in [1, 2]:
+            self.picker = True
+            self.sent.clear()
+            self.loaded = False
+            self.frame = (2, [ERROR, '', EMPTY], ['', STATUS, WARNING])
+            with TemporaryDirectory() as folder:
+                record = Path(folder) / 'stopped.json'
+                def send(pid, text):
+                    self.send(pid, text)
+                    if len(self.sent) == after:
+                        record.write_text('{"at":124,"category":"safety-violation"}')
+                env = {'PIRTEN_GUARD_STOP': str(record), 'PIRTEN_GUARD_RESUMED': '123'}
+                with patch.dict(tab.os.environ, env), patch.object(tab, 'send', side_effect=send):
+                    result = self.resume()
+                self.assertEqual(self.sent, ['/resume ' + SUCCESSOR, '\r'][:after])
+                self.assertNotEqual(result, 0)
 
     def test_types_one_command_and_waits_for_the_thread(self):
         self.assertEqual(self.resume(), 0)

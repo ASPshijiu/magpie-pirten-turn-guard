@@ -10,8 +10,22 @@
 </head>
 <body>
   <main>
-    <h1>Pirten百轮守护</h1>
-    <p>管理 Codex 主会话的自动接续、主会话和子代理的空闲审查与脱敏。</p>
+    <header class="heading">
+      <h1>Pirten百轮守护</h1>
+      <span id="runtime-state" role="status"></span>
+    </header>
+    <p class="intro">供应商返回 HTTP 400 时，插件在本地生成交接提示，不调用模型。新会话沿用原模型设置。</p>
+    <div class="client" id="client" hidden>
+      <div class="client-row">
+        <span id="client-name"></span>
+        <span id="client-method"></span>
+      </div>
+      <p id="client-detail" hidden></p>
+    </div>
+    <div id="pause" hidden>
+      <div><strong id="pause-reason"></strong><span id="pause-time"></span></div>
+      <button type="button" id="resumeStopped">恢复自动接续</button>
+    </div>
     <nav class="settings-tabs" role="tablist" aria-label="功能设置">
       <button id="handoff-tab" type="button" role="tab" aria-selected="true" aria-controls="handoff-panel">自动接续</button>
       <button id="review-tab" type="button" role="tab" aria-selected="false" aria-controls="review-panel" tabindex="-1">空闲审查</button>
@@ -21,9 +35,8 @@
       <section class="provider-settings" aria-labelledby="provider-title">
         <h2 id="provider-title">监控供应商 <small>可多选</small></h2>
         <div id="providers" class="provider-list" role="group" aria-labelledby="provider-title"></div>
-        <p id="selected-empty" hidden>尚未选择供应商</p>
         <details id="provider-choices" class="provider-choices" hidden>
-          <summary>添加供应商</summary>
+          <summary>选择供应商</summary>
           <div id="available-providers" class="provider-list" role="group" aria-label="未选中的供应商"></div>
         </details>
         <p id="provider-status" role="status">正在读取供应商…</p>
@@ -35,23 +48,11 @@
           <input id="enabled" type="checkbox" role="switch">
         </label>
         <label>
-          <span>接续前多发一句「查询当前git分支」</span>
-          <input id="askBranch" type="checkbox" role="switch">
-        </label>
-        <label>
-          <span>排队交接，终端里只敲一条 /resume</span>
-          <input id="queueHandoff" type="checkbox" role="switch" checked>
-        </label>
-        <label>
-          <span>平台明确限制使用时，暂停全部自动接续</span>
+          <span>平台限制使用时暂停自动接续</span>
           <input id="stopOnRejection" type="checkbox" role="switch" checked>
         </label>
         <label>
-          <span>停止后，恢复自动接续</span>
-          <button id="resumeStopped" type="button">恢复</button>
-        </label>
-        <label>
-          <span>报错后等待</span>
+          <span>接续前等待</span>
           <select id="delay">
             <option value="1">1 秒</option>
             <option value="3">3 秒</option>
@@ -71,9 +72,8 @@
         </details>
         <details>
           <summary>新会话会接到哪些内容？</summary>
-          <p>插件先建好新会话，把交接提示放进它的消息队列，再在原标签页敲 <code>/resume</code> 切过去，切过去后才开始执行。关闭排队交接，或开启分支提问时，改用 <code>/new</code> 加粘贴。Codex 桌面端会直接打开新会话。</p>
-          <p>确认输入框为空但暂时失焦时，插件会等焦点恢复。有草稿时最多等 5 分钟。原会话有新消息或已关闭时停止。插件不会在看不见的后台替你运行任务。</p>
-          <p>Codex 自动加载项目指令和环境信息。插件在本机读取 Git 分支，默认只发一条交接提示。开启额外提问后，先发「查询当前git分支」，等回答结束再发交接提示。</p>
+          <p>新会话收到原任务、最新要求、进度和 Git 分支。插件先核对模型、审批和权限，设置一致时才会交接。</p>
+          <p>终端在原标签页执行 <code>/resume</code>，桌面端直接打开新会话。原会话有新消息或触发暂停时，插件撤回尚未发出的交接。</p>
           <p>交接文件暂存在 Codex 数据目录下的 <code>pirten-handoff</code> 文件夹。新会话完整读取并继续工作后，插件会自动删除这份文件。</p>
         </details>
       </section>
@@ -82,13 +82,16 @@
           <span>空闲 30 分钟后自动审查提交</span>
           <input id="idleReview" type="checkbox" role="switch">
         </label>
-        <small>主会话和每个子代理独立计数。所有子代理都记录，只有勾选的供应商才会自动补审。</small>
-        <label for="reviewRepo">审查仓库</label>
-        <input id="reviewRepo" type="text" placeholder="留空使用各会话的工作目录" spellcheck="false" autocomplete="off">
+        <small>主会话和每个子代理独立计数。所有子代理都记录，只有勾选的供应商才会自动补审。审查消耗真实额度。</small>
+        <small id="review-unavailable" hidden>暂时找不到 Codex，仅记录回复次数。</small>
+        <div id="review-options">
+          <label for="reviewRepo">审查仓库</label>
+          <input id="reviewRepo" type="text" placeholder="留空使用各会话的工作目录" spellcheck="false" autocomplete="off">
+        </div>
         <details>
           <summary>空闲审查什么时候停止？</summary>
-          <p>每个子代理单独检查 2 次有效提问和 15 次助手回复，还会检查工具定义和实际工具调用与返回。全部满足或已达 100 次回复时停止。</p>
-          <p>每条提交只派一次。每次审查正常完成后重新计时。审查使用真实额度。</p>
+          <p>每个子代理单独检查 2 次有效提问和 15 次助手回复，还会检查工具定义和实际工具调用与返回。全部满足或回复超过 90 次时停止。每轮最多分派 3 个审查。</p>
+          <p>每条提交只派一次。每次审查正常完成后重新计时。</p>
         </details>
       </section>
       <section id="privacy-panel" class="settings-panel" role="tabpanel" aria-labelledby="privacy-tab" hidden>
@@ -115,6 +118,7 @@
         <details class="privacy-help">
           <summary>这五项分别处理什么？</summary>
           <p>这五项只处理发给所选供应商的内容，本地文件和聊天记录保持原样。模型生成的内容默认原样回传，避免供应商的历史校验认为它被改过。会话进行中切换开关也会改变已发出的历史，建议在新会话里改。</p>
+          <p>北京时间 2026 年 12 月 31 日凌晨 1 点前创建的会话沿用旧版改写规则。</p>
           <dl>
             <dt>加强工具结果脱敏</dt>
             <dd>工具返回结果第一次发出前就隐藏识别出的密码、密钥等信息，之后每次重发保持一致。</dd>

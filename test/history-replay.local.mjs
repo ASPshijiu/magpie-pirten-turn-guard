@@ -164,7 +164,14 @@ async function replayTurn(root, row, request, label, checkDuplicate, checkLaunch
   await writeFile(file, serialize(records))
   if (checkLaunch) return await checkLaunch(root, request, result)
   let launches = 0
-  const launch = async (turn, brief, saved) => {
+  const queued = '01a2c74f-c3b6-7990-99bd-280cc8aff729'
+  const prepare = async (home, input) => {
+    assert.equal(input.turn.model, request.model)
+    assert.ok(input.prompt.startsWith('【Pirten 自动接续 ' + row.session + '】'))
+    return {thread: queued, started: false}
+  }
+  const launch = async (turn, brief, saved, options) => {
+    assert.equal(options.successor, queued)
     launches++
     assert.equal(turn.model, request.model)
     assert.equal(brief.source, request.id)
@@ -173,8 +180,8 @@ async function replayTurn(root, row, request, label, checkDuplicate, checkLaunch
     assert.equal(Object.hasOwn(stored, 'sourceLog'), false)
     return 'launched'
   }
-  assert.equal(await transfer(root, {...request, queue: false}, launch), 'launched', label)
-  if (checkDuplicate) assert.equal(await transfer(root, {...request, queue: false}, launch), 'duplicate', label)
+  assert.equal(await transfer(root, request, launch, prepare), 'launched', label)
+  if (checkDuplicate) assert.equal(await transfer(root, request, launch, prepare), 'duplicate', label)
   assert.equal(launches, 1, label)
   return true
 }
@@ -192,12 +199,14 @@ sys.path.insert(0, sys.argv[1])
 import test_same_tab as replay
 tab = replay.tab
 saved = Path(sys.argv[2])
-brief = json.loads(saved.read_text(encoding="utf-8"))
 replay.MODEL = sys.argv[3]
-case = replay.TerminalReplay()
+case = replay.ResumeReplay()
 case.setUp()
 try:
-    case.picker = None
+    successor = sys.argv[8]
+    command = "/resume " + successor
+    def owner(file):
+        return None if file.stem == successor and not case.loaded else 42
     case.time = int(sys.argv[4]) / 1000
     prompt = "【Pirten 自动接续 " + saved.parent.name + "】离线回放"
     rows = [""] * 33 + ["■ " + sys.argv[5], "", replay.EMPTY]
@@ -208,33 +217,26 @@ try:
             return case.frame
         status = footer if case.time * 1000 >= int(sys.argv[6]) else [*footer[:2], "unknown"]
         return tab.composer_frame(2, rows, status, False)
-    def send(pid, text):
-        case.send(pid, text)
-        if case.sent == ["/new", chr(13)]:
-            locks = saved.parents[2] / "thread-writer-locks"
-            (locks / (saved.parent.name + ".lock")).unlink()
-            (locks / case.new.name).touch()
-            case.frame = case.welcome(brief["cwd"])
-    env = {"PIRTEN_GUARD_UNSENT": str(saved.with_name("launch.unsent")), "PIRTEN_GUARD_PID": sys.argv[7]}
+    env = {"PIRTEN_GUARD_UNSENT": str(saved.with_name("launch.unsent")),
+           "PIRTEN_GUARD_PID": sys.argv[7], "PIRTEN_GUARD_SUCCESSOR": successor}
     diagnostic = io.StringIO()
     with patch.object(tab, "kernel", Mock()), patch.object(tab, "screen", side_effect=frame), \\
-         patch.object(tab.sys, "stderr", diagnostic), patch.object(tab, "send", side_effect=send), \\
+         patch.object(tab.sys, "stderr", diagnostic), patch.object(tab, "codex_owner", side_effect=owner), patch.object(tab, "claim_typing", replay.claim_first_key), \\
          patch.dict(tab.os.environ, env, clear=True):
         code = tab.main(saved, replay.MODEL, prompt)
-    assert case.sent == ([] if code else ["/new", chr(13), prompt, chr(13)]), (code, len(case.sent))
+    assert case.sent == ([] if code else [command, chr(13)]), (code, len(case.sent))
     print(json.dumps([code, round(case.time * 1000), len(case.sent), diagnostic.getvalue()]))
 finally:
     case.doCleanups()
 `
   await replay(row, true, false, async (root, request) => {
-    await writeFile(path.join(root, 'config.toml'), 'model_provider="magpie"\nmodel=' + JSON.stringify(request.model))
     await mkdir(path.join(root, 'thread-writer-locks'))
     await writeFile(path.join(root, 'thread-writer-locks', request.id + '.lock'), '')
     let clock = 0
     const checks = []
     const consoleReplay = (turn, brief, saved, options) => launchHandoff(turn, brief, saved, options, () => {
       const [code, ms, keys, diagnostic] = JSON.parse(execFileSync('py',
-        ['-3', '-I', '-B', '-c', script, import.meta.dirname, saved, turn.model, String(clock), row.err, String(recoverAt), String(options.focusPid || '')],
+        ['-3', '-I', '-B', '-c', script, import.meta.dirname, saved, turn.model, String(clock), row.err, String(recoverAt), String(options.focusPid || ''), options.successor],
         {windowsHide: true, encoding: 'utf8', timeout: 15000}))
       checks.push([code, keys])
       clock = ms
@@ -242,16 +244,32 @@ finally:
       if (code === 25) assert.match(diagnostic, /^pirten-frame=-1,36,3 footer 42/)
       return helperResult(code, diagnostic)
     })
-    const launch = (...args) => launchPending(...args, consoleReplay, ms => { clock += ms }, () => clock)
-    // Replays the /new path; the queued handoff needs a Codex app server.
-    const typed = {...request, queue: false}
-    const results = await Promise.all([transfer(root, typed, launch), transfer(root, typed, launch)])
-    assert.deepEqual(results.sort(), ['duplicate', 'same-tab'])
+    const thread = '01a2c74f-c3b6-7990-99bd-280cc8aff729'
+    const created = new Date(parseInt(thread.replaceAll('-', '').slice(0, 12), 16))
+    const date = [created.getFullYear(), created.getMonth() + 1, created.getDate()].map(n => String(n).padStart(2,'0'))
+    const dir = path.join(root, 'sessions', ...date)
+    await mkdir(dir, {recursive:true})
+    let queued
+    const prepare = async (home, input) => {
+      assert.equal(queued, undefined)
+      queued = input.prompt
+      return {thread, started:false}
+    }
+    const launch = async (...args) => {
+      const status = await launchPending(...args, consoleReplay, ms => { clock += ms }, () => clock)
+      if (status === 'resumed') {
+        const received = {type:'response_item',payload:{type:'message',role:'user',content:[{type:'input_text',text:queued}]}}
+        await writeFile(path.join(dir, 'rollout-test-' + thread + '.jsonl'), serialize([received]))
+      }
+      return status
+    }
+    const results = await Promise.all([transfer(root, request, launch, prepare), transfer(root, request, launch, prepare)])
+    assert.deepEqual(results.sort(), ['duplicate', 'resumed'])
     assert.ok(clock >= recoverAt)
-    assert.deepEqual(checks.at(-1), [0, 4])
+    assert.deepEqual(checks.at(-1), [0, 2])
     assert.ok(checks.length > 1 && checks.slice(0, -1).every(([code, keys]) => code === 25 && keys === 0))
     await assert.rejects(readFile(path.join(root, 'pirten-handoff', request.id + '.focus.json')), {code:'ENOENT'})
-    t.diagnostic(label + ' wait=' + clock + 'ms, checks=' + checks.length + ', /new=1, prompts=1, new tabs=0')
+    t.diagnostic(label + ' wait=' + clock + 'ms, checks=' + checks.length + ', /resume=1, queued prompts=1, new tabs=0')
   })
 }
 
