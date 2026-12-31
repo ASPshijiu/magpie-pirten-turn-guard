@@ -111,6 +111,23 @@ test('Selected supplier can hand off its own model or the original routing group
   }
 })
 
+test('a 100-call notice can explain counting before asking for a new session', async t => {
+  const {home, file, log} = await fixture(t)
+  const reason = 'pirten: 本会话累计调用已达 100 次上限，跨日不清零，重发也可能计次。'
+  const action = '请新开会话继续，已有合格记录不受影响。'
+  for (const message of [reason, action, reason.replace('100', '10') + action,
+    JSON.stringify({message: reason, hint: action})]) {
+    await writeFile(file, log + ended(message))
+    assert.equal(await transfer(home, request, () => assert.fail('unexpected launch')), 'skipped')
+  }
+  const message = reason + action + ' (HTTP 400, invalid_request_error)'
+  await writeFile(file, log + ended(JSON.stringify({error: {code: 'invalid_request_error', message}})))
+  assert.equal(await transfer(home, request, (turn, brief) => {
+    assert.equal(brief.source, id)
+    assert.equal(brief.user.at(-1).text, '继续检查，不要推送')
+  }), 'launched')
+})
+
 test('p2 can require a new session at the 250K context limit before 100 calls', async t => {
   const model = 'p2/gpt-6.2-sol'
   const {home, file, log} = await fixture(t, model)

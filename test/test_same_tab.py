@@ -1460,6 +1460,19 @@ class ResumeReplay(unittest.TestCase):
         self.assertEqual(self.resume(), 0)
         self.assertEqual(self.sent, ["/resume " + SUCCESSOR, "\r"])
 
+    def test_wrapped_counting_notice_above_background_terminals(self):
+        first = '■ {"error":{"code":"invalid_request_error","message":"pirten: 本会话累计调用已达 100 次上限，跨日不清零，重发也可能计次。请新开会话'
+        second = '继续，已有合格记录不受影响。 (HTTP 400, invalid_request_error)","type":"invalid_request_error"}}'
+        footer = ["", "  GPT-6.3 Astra · pirten xhigh fast · D:/work · 修复接续", WARNING]
+        rows = [first, second, "", "  2 background terminals running · /ps to view · /stop to close", ""]
+        for history, prompt in ((rows[1:], EMPTY), ([first], EMPTY), (rows, "› 草稿")):
+            self.frame = tab.composer_frame(2, [*history, prompt], footer, False)
+            self.assertNotEqual(self.resume(), 0)
+            self.assertEqual(self.sent, [])
+        self.frame = tab.composer_frame(2, [*rows, EMPTY], footer, False)
+        self.assertEqual(self.resume(), 0)
+        self.assertEqual(self.sent, ["/resume " + SUCCESSOR, "\r"])
+
     def test_confirms_only_the_session_directory_question(self):
         self.picker = True
         self.assertEqual(self.resume(), 0)

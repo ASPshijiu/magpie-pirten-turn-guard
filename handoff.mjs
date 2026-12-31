@@ -5,7 +5,8 @@ import { createInterface } from 'node:readline'
 import path from 'node:path'
 
 const sessionId = /^[a-f0-9]{8}-[a-f0-9]{4}-7[a-f0-9]{3}-[a-f0-9]{4}-[a-f0-9]{12}$/i
-const callLimitError = /(?:本会话累计调用已达\s*100\s*次|当前会话已达\s*100\s*轮)上限[，,]\s*请新开会话继续/
+// Allow one short counting note, without matching across error fields. Keep in sync with same_tab.py.
+const callLimitError = /(?:本会话累计调用已达\s*100\s*次|当前会话已达\s*100\s*轮)上限[，,]\s*(?:[\u4e00-\u9fff0-9，,、 ]{1,64}。\s*)?请新开会话继续/
 const contextLimitError = /当前会话上下文已接近\s*250\s*K\s*上限[，,]\s*请直接新开一个会话继续/i
 export const isLimitError = text => callLimitError.test(text) || contextLimitError.test(text)
 export const handoffTag = /^【Pirten 自动接续 ([0-9a-f-]+)】/

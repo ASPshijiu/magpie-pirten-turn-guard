@@ -420,17 +420,18 @@ def matches_echo(rows, expected):
     return "".join(rendered.split()) == "".join(expected.split())
 
 
+# Same as callLimitError in handoff.mjs, after removing terminal wrapping and normalizing commas.
+CALL_LIMIT = re.compile(r"(?:本会话累计调用已达100次|当前会话已达100轮)上限,"
+                        r"(?:[\u4e00-\u9fff0-9,、]{1,64}。)?请新开会话继续")
+
+
 def limit_visible(rows):
     # Skip the prompt and any blank padding after a short turn.
     end = len(rows) - 1
     while end and not rows[end - 1].strip():
         end -= 1
     history = "".join("".join(rows[max(0, end - 18):end]).split()).replace("，", ",").upper()
-    return any(error in history for error in (
-        "本会话累计调用已达100次上限,请新开会话继续",
-        "当前会话已达100轮上限,请新开会话继续",
-        "当前会话上下文已接近250K上限,请直接新开一个会话继续",
-    ))
+    return CALL_LIMIT.search(history) is not None or "当前会话上下文已接近250K上限,请直接新开一个会话继续" in history
 
 
 def history_navigation(rows, footer):
