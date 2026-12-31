@@ -6,9 +6,9 @@ import path from 'node:path'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { candidate, promptFor, readHandoff, sessionSurface, surfaceFile } from '../handoff.mjs'
-import { launchDesktop, launchHandoff, transfer } from '../launch.mjs'
+import { confirmHandoff, launchDesktop, launchHandoff, transfer } from '../launch.mjs'
 import { appServer, handoffStarted, marker, openDesktopThread, prepareSuccessor, successorFor } from '../successor.mjs'
-import { isStopped, recordStop, rejectedContinuation } from '../stop.mjs'
+import { isStopped, recordStop, supplierStop } from '../stop.mjs'
 import { followUsage } from '../pirten.hooks.mjs'
 
 // No Codex process, desktop app, console or network is used here.
@@ -134,15 +134,29 @@ test('terminal handoff queues first and only then passes the thread to the helpe
   const prepared = []
   const prepare = async (homeDir, input) => { prepared.push(input); return {thread: successor, started: false} }
   const status = await transfer(root, request, (turn, brief, saved, options) => launchHandoff(turn, brief, saved, options,
-    (turn, brief, file, ask, provider, resume, pid, thread) => {
+    async (turn, brief, file, ask, provider, resume, pid, thread) => {
       assert.equal(thread, successor)
       assert.equal(ask, false)
+      await writeFile(rolloutFile(root, successor), user(prepared[0].prompt))
       return 0
     }), prepare)
   assert.equal(status, 'resumed')
   assert.equal(prepared[0].surface, 'cli')
   assert.equal(prepared[0].turn.effort, 'xhigh')
   assert.match(prepared[0].prompt, new RegExp('^【Pirten 自动接续 ' + id + '】'))
+})
+
+test('an open thread is confirmed only after its own handoff message is recorded', async t => {
+  const root = await home(t)
+  const file = rolloutFile(root, successor)
+  await writeFile(file, record('session_meta', meta(successor)) + user(promptFor(uuid(3), 'other.json')))
+  assert.equal(await confirmHandoff(root, successor, id, async () => {}), false)
+  let waits = 0
+  const received = await confirmHandoff(root, successor, id, async () => {
+    if (++waits === 3) await appendFile(file, user(promptFor(id, 'brief.json')))
+  })
+  assert.ok(received)
+  assert.equal(waits, 3)
 })
 
 test('a failed preparation or the branch question keeps the /new path', async t => {
@@ -231,41 +245,29 @@ test('surfaces are recognised and a prepared thread chains only with its record'
   assert.equal((await readHandoff(root, file, request)).surface, 'cli')
 })
 
-async function continuation(root, extra = '', replies = 0) {
-  const at = ms => new Date(+time + ms)
-  await writeFile(rolloutFile(root, successor), record('session_meta', meta(successor, {source: 'vscode', originator: 'pirten_guard'})) +
-    user('<environment_context>x</environment_context>', at(-5000)) + user(promptFor(id, 'brief.json'), at(-4000)) +
-    record('token_usage_record', {}, at(-3000)).repeat(replies) + extra)
-}
 const rejected = (patch = {}) => ({...row, session: successor, native_session: successor, t: new Date(+time - 100).toISOString(),
   ms: 100, err: 'pirten: 检测到 Magpie 等客户端脱敏代理用占位符替换真实内容，本会话已停止。', ...patch})
 const providers = new Set([provider])
 
-test('a refused continuation stops automation; delivery and user turns do not', async t => {
-  const root = await home(t)
-  await continuation(root, '', 20)
-  assert.deepEqual(await rejectedContinuation(root, rejected(), providers), {session: successor, category: 'masking-placeholder'})
-  assert.equal((await rejectedContinuation(root, rejected({status: 403, upstream_status: 403, err: 'x'}), providers)).category, 'rejected')
+test('only explicit supplier restrictions pause other threads, including during a background review', () => {
+  assert.deepEqual(supplierStop(rejected(), providers), {session: successor, category: 'masking-placeholder'})
+  const err = 'pirten: 本会话已检测到疑似真实密钥或敏感违规内容，后续请求已自动中止；请清理后新开会话继续（账号未受影响）'
+  assert.deepEqual(supplierStop({...row, err}, providers), {session: id, category: 'sensitive-content'})
+  assert.equal(supplierStop(rejected({agent: 'pirten_guard'}), providers).category, 'masking-placeholder')
+  assert.equal(candidate(rejected({agent: 'pirten_guard', err: limit}), +time, provider), undefined)
   for (const patch of [{status: 429, upstream_status: 429}, {status: 499, err_type: 'agent_canceled'}, {status: 502},
     {kind: 'memory_consolidation'}, {provider: 'other'}, {agent: 'claude'}, {ep: '/v1/responses/compact'},
-    {session: id, native_session: id}]) {
-    assert.equal(await rejectedContinuation(root, rejected(patch), providers), undefined, JSON.stringify(patch))
+    {upstream_status: undefined}, {upstream_status: 502}, {native_session: id}, {err: limit},
+    {err: 'p2: 历史上下文引用无效'}, {err: 'p2: 本站只收文本，请去掉图片、音频、文件等非文本内容'},
+    {status: 403, upstream_status: 403, err: 'pirten: No active subscription found for this group'}]) {
+    assert.equal(supplierStop(rejected(patch), providers), undefined, JSON.stringify(patch))
   }
-  // A normal limit after real work is the ordinary chain; an immediate one is not.
-  assert.equal(await rejectedContinuation(root, rejected({err: limit}), providers), undefined)
-  await continuation(root, '', 2)
-  assert.equal((await rejectedContinuation(root, rejected({err: limit}), providers)).category, 'early-limit')
-  // Once the user has typed something of their own, a rejection is theirs.
-  await continuation(root, user('接着改这里', new Date(+time - 1000)))
-  assert.equal(await rejectedContinuation(root, rejected(), providers), undefined)
-  await continuation(root, user('之后才发的', new Date(+time + 5000)))
-  assert.ok(await rejectedContinuation(root, rejected(), providers))
 })
 
 test('the stop persists until the settings page resumes it', async t => {
   const root = await home(t)
   assert.equal(await isStopped(root), false)
-  await recordStop(root, {session: successor, category: 'rejected'}, 1000)
+  await recordStop(root, supplierStop(rejected(), providers), 1000)
   assert.equal(await isStopped(root), true)
   assert.equal(await isStopped(root, 999), true)
   assert.equal(await isStopped(root, 1001), false)

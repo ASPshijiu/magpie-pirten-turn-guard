@@ -1,9 +1,9 @@
 {
   "name": "magpie-pirten-turn-guard",
-  "version": "1.9.0",
+  "version": "1.10.0",
   "private": true,
   "type": "module",
-  "description": "Pirten百轮守护 · Codex CLI 和桌面端百次调用、250K 上下文上限自动接续。",
+  "description": "Pirten百轮守护 · Codex CLI 和桌面端在上游 HTTP 400 导致任务中断时自动接续一次。",
   "keywords": ["magpie-plugin", "magpie", "pirten", "codex", "windows-terminal"],
   "repository": {
     "type": "git",
@@ -13,8 +13,8 @@
   "magpie": {
     "name": "Pirten百轮守护",
     "summary": {
-      "zh": "Codex CLI 和桌面端百轮、250K 上限接续，支持主会话和子代理的空闲审查与脱敏。",
-      "en": "Continue Codex CLI and desktop work at the 100-call or 250K context limit, and stop after a rejected continuation."
+      "zh": "百次调用、250K 上限及其他上游 HTTP 400 中断时自动接续一次，支持空闲审查与脱敏。",
+      "en": "Continue a failed Codex turn once after an upstream HTTP 400, regardless of the error message."
     },
     "hooks": "./pirten.hooks.mjs",
     "middleware": "./privacy.middleware.mjs",

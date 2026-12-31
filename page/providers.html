@@ -11,7 +11,7 @@
 <body>
   <main>
     <h1>Pirten百轮守护</h1>
-    <p>管理 Codex 主会话和子代理的空闲审查、脱敏与上限接续。</p>
+    <p>管理 Codex 主会话的自动接续、主会话和子代理的空闲审查与脱敏。</p>
     <nav class="settings-tabs" role="tablist" aria-label="功能设置">
       <button id="handoff-tab" type="button" role="tab" aria-selected="true" aria-controls="handoff-panel">自动接续</button>
       <button id="review-tab" type="button" role="tab" aria-selected="false" aria-controls="review-panel" tabindex="-1">空闲审查</button>
@@ -31,7 +31,7 @@
       </section>
       <section id="handoff-panel" class="settings-panel" role="tabpanel" aria-labelledby="handoff-tab">
         <label>
-          <span>百轮或 250K 上限后自动接续主会话</span>
+          <span>供应商返回 HTTP 400 时自动接续主会话</span>
           <input id="enabled" type="checkbox" role="switch">
         </label>
         <label>
@@ -43,7 +43,7 @@
           <input id="queueHandoff" type="checkbox" role="switch" checked>
         </label>
         <label>
-          <span>接续会话被供应商拒绝后，停止自动接续</span>
+          <span>平台明确限制使用时，暂停全部自动接续</span>
           <input id="stopOnRejection" type="checkbox" role="switch" checked>
         </label>
         <label>
@@ -62,11 +62,12 @@
         </label>
         <details>
           <summary>停止保护什么时候触发？</summary>
-          <p>接续会话在你发出自己的消息之前就被所选供应商拒绝，例如脱敏占位符、历史引用无效，或成功回复不到 3 次就撞上限。触发后所有自动接续暂停，点「恢复」继续。插件自己没能送达不算。</p>
+          <p>所选供应商明确提示疑似真实密钥、安全违规、因脱敏代理强制停止会话，或永久停用账号的 API 调用时，暂停全部自动接续。普通会话、接续会话和自动审查都适用。</p>
+          <p>接续后你还没发消息，且成功回复不足 3 次就再次报错时，这条接续链会停止，避免循环创建会话。</p>
         </details>
         <details>
           <summary>什么时候会自动接续？</summary>
-          <p>所选供应商返回 HTTP 400，且同一条 Codex 会话因百次调用上限或接近 250K 上下文上限被要求新开会话时，插件会自动接续。普通限流和网络错误会跳过。</p>
+          <p>所选供应商返回 HTTP 400，且 Codex 同一轮以错误结束时，插件会尝试接续一次。百次调用、250K 上限和其他 400 报错都适用，报错内容可以为空。</p>
         </details>
         <details>
           <summary>新会话会接到哪些内容？</summary>

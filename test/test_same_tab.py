@@ -1070,11 +1070,11 @@ class TerminalReplay(unittest.TestCase):
         frame = (2, ["■ 当前会话已达 100 轮上限，请新开会话继续", EMPTY], ["", MODEL])
         self.assertTrue(tab.composer_matches(frame, MODEL, check_error=True))
 
-    def test_wrapped_context_limit_requires_explicit_new_session_instruction(self):
+    def test_wrapped_context_error_does_not_need_an_instruction(self):
         model = "p2/gpt-6.2-sol"
         rows = ["■ p2: 当前会话上下文已接近 250K 上限，", "请直接新开一个会话继续", EMPTY]
         self.assertTrue(tab.composer_matches((2, rows, [model]), model, check_error=True))
-        self.assertFalse(tab.composer_matches((2, [rows[0], EMPTY], [model]), model, check_error=True))
+        self.assertTrue(tab.composer_matches((2, [rows[0], EMPTY], [model]), model, check_error=True))
 
     def test_rotating_footer_and_cursor_below_picker(self):
         frame = (2, [ERROR, "", EMPTY], ["", "  workbuddy 森果莲 Credits 100% Extra credits 25%"])
@@ -1132,7 +1132,7 @@ class TerminalReplay(unittest.TestCase):
         rows = ["■ alternate: 本会话累计调用已达 100 次上限,", "请新开会话继续", EMPTY]
         self.assertTrue(tab.composer_matches((2, rows, ["group/coding"]), "group/coding", check_error=True))
         self.assertFalse(tab.composer_matches((2, rows, ["12zx/example"]), "group/coding", check_error=True))
-        self.assertFalse(tab.composer_matches((2, [rows[0], EMPTY], []), MODEL, check_error=True))
+        self.assertTrue(tab.composer_matches((2, [rows[0], EMPTY], []), MODEL, check_error=True))
 
     def test_selection_changes_before_confirmation(self):
         changed = PICKER.copy()
@@ -1465,13 +1465,37 @@ class ResumeReplay(unittest.TestCase):
         second = '继续，已有合格记录不受影响。 (HTTP 400, invalid_request_error)","type":"invalid_request_error"}}'
         footer = ["", "  GPT-6.3 Astra · pirten xhigh fast · D:/work · 修复接续", WARNING]
         rows = [first, second, "", "  2 background terminals running · /ps to view · /stop to close", ""]
-        for history, prompt in ((rows[1:], EMPTY), ([first], EMPTY), (rows, "› 草稿")):
+        for history, prompt in ((rows[1:], EMPTY), (rows, "› 草稿")):
             self.frame = tab.composer_frame(2, [*history, prompt], footer, False)
             self.assertNotEqual(self.resume(), 0)
             self.assertEqual(self.sent, [])
         self.frame = tab.composer_frame(2, [*rows, EMPTY], footer, False)
         self.assertEqual(self.resume(), 0)
         self.assertEqual(self.sent, ["/resume " + SUCCESSOR, "\r"])
+
+    def test_unknown_or_blank_error_body_still_resumes_once(self):
+        for message in ("■", "■ opaque", "■ 改过的报错", '■ {"reason":"E123"}'):
+            self.loaded = False
+            self.sent.clear()
+            self.frame = (2, [message, "", EMPTY], ["", STATUS, WARNING])
+            self.assertEqual(self.resume(), 0)
+            self.assertEqual(self.sent, ["/resume " + SUCCESSOR, "\r"])
+
+    def test_verified_writer_can_resume_after_banner_scrolls_away(self):
+        self.frame = (2, ["…", EMPTY], ["", STATUS, WARNING])
+        source = "01a2c4ae-4d93-7950-9280-b161ab1c4785"
+        with patch.object(tab, "shared_process", return_value=True):
+            self.assertEqual(tab.resume_successor(42, self.locks, MODEL, SUCCESSOR, lambda: True, source),
+                             tab.BACKGROUND)
+            self.assertEqual(self.sent, [])
+        with patch.object(tab, "shared_process", return_value=False):
+            for prompt in ("› 草稿", "› /new"):
+                self.frame = (2, ["…", prompt], ["", STATUS, WARNING])
+                self.assertNotEqual(tab.resume_successor(42, self.locks, MODEL, SUCCESSOR, lambda: True, source), 0)
+                self.assertEqual(self.sent, [])
+            self.frame = (2, ["…", EMPTY], ["", STATUS, WARNING])
+            self.assertEqual(tab.resume_successor(42, self.locks, MODEL, SUCCESSOR, lambda: True, source), 0)
+            self.assertEqual(self.sent, ["/resume " + SUCCESSOR, "\r"])
 
     def test_confirms_only_the_session_directory_question(self):
         self.picker = True

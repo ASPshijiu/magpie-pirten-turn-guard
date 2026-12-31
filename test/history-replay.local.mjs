@@ -4,10 +4,11 @@ import { execFileSync } from 'node:child_process'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
-import { candidate, findRollout, readHandoff } from '../handoff.mjs'
+import { findRollout, readHandoff } from '../handoff.mjs'
 import { onProvider } from '../privacy.middleware.mjs'
 import { helperResult, launchHandoff, launchPending, transfer } from '../launch.mjs'
 import { followUsage, handoffDelay } from '../pirten.hooks.mjs'
+import { supplierStop } from '../stop.mjs'
 
 const codexHome = process.env.CODEX_HOME || path.join(os.homedir(), '.codex')
 const usageFile = path.join(os.homedir(), '.config', 'magpie', 'usage.jsonl')
@@ -28,11 +29,53 @@ async function usageRows() {
 
 // Classify expected outcomes from the gateway, before invoking plugin code.
 // Replaying today's EOF would hide old limits when the user later continued.
-const failures = (await usageRows()).filter(row =>
+const usage = await usageRows()
+const failures = usage.filter(row =>
   ['pirten', 'p2'].includes(row.provider) && row.agent === 'codex' && !row.kind &&
   row.status === 400 && row.upstream_status === 400 && row.ep === '/v1/responses' &&
   /^[a-f0-9]{8}-[a-f0-9]{4}-7/i.test(row.session) && (!row.native_session || row.native_session === row.session) &&
   (!row.client_ip || ['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(row.client_ip)))
+
+test('replays supplier stop decisions from local usage including the Dec 30 idle review', t => {
+  const providers = new Set(['pirten', 'p2'])
+  const counts = new Map()
+  // Label the recorded responses independently of their status and the plugin's patterns.
+  const samples = [
+    ['敏感违规内容，后续请求已自动中止', 'sensitive-content'],
+    ['用占位符替换真实内容，本会话已停止', 'masking-placeholder'],
+    ['已永久停用 API 调用', 'account-disabled'],
+    ['历史上下文引用无效'], ['No active subscription'], ['只收文本'], ['接口认证头代码'],
+    ['仅开放 OpenAI Responses'], ['上游未能完成请求'], ['请新开会话继续'], ['请直接新开一个会话继续']
+  ]
+  let reviewed = false
+  for (const row of usage) {
+    if (!providers.has(row.provider) || !['codex', 'pirten_guard'].includes(row.agent) || row.kind ||
+        row.ep?.split(' → ')[0] !== '/v1/responses' || !(row.status >= 400) ||
+        !/^[a-f0-9]{8}-[a-f0-9]{4}-7/i.test(row.session) || (row.native_session && row.native_session !== row.session) ||
+        (row.client_ip && !['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(row.client_ip))) continue
+    const transient = row.status >= 500 || [408, 409, 425, 429, 499].includes(row.status)
+    const sample = transient ? ['transient'] : samples.find(([fragment]) => row.err?.includes(fragment))
+    if (!sample) continue
+    const [fragment, expected] = sample
+    const result = supplierStop(row, providers)
+    assert.deepEqual(result, expected ? {session: row.session, category: expected} : undefined, row.t)
+    if (expected) {
+      const ended = Date.parse(row.t) + Number(row.ms)
+      assert.equal(supplierStop(row, providers, ended), undefined, 'already resumed: ' + row.t)
+      assert.deepEqual(supplierStop(row, providers, ended - 1), result)
+    }
+    const key = expected || fragment
+    counts.set(key, (counts.get(key) || 0) + 1)
+    if (row.session.endsWith('c9a8accc') && row.t.startsWith('2026-12-30T13:24:')) {
+      assert.equal(result?.category, 'masking-placeholder')
+      reviewed = true
+    }
+  }
+  assert.ok(reviewed, '缺少 12 月 30 日自动审查被拒的记录')
+  for (const key of ['sensitive-content', 'account-disabled', '历史上下文引用无效', 'No active subscription',
+    '请新开会话继续', '请直接新开一个会话继续', 'transient']) assert.ok(counts.has(key), key)
+  t.diagnostic(JSON.stringify(Object.fromEntries(counts)))
+})
 
 async function historyFor(row) {
   const file = await findRollout(codexHome, row.session)
@@ -68,63 +111,72 @@ function serialize(records) {
 async function replay(row, expected, checkDuplicate, checkLaunch) {
   const label = row.session.slice(0, 8) + ' ' + row.t
   const ended = Date.parse(row.t) + Number(row.ms)
-  const request = candidate(row, ended, row.provider)
-  assert.ok(request, label + ' 未识别本机网关记录')
+  const providers = new Set([row.provider])
+  const root = await mkdtemp(path.join(os.tmpdir(), 'pirten-history-replay-'))
+  try {
+    const usage = path.join(root, 'usage.jsonl')
+    const requests = []
+    const poll = followUsage(usage, request => requests.push(request), undefined, item => supplierStop(item, providers))
+    await writeFile(usage, JSON.stringify(row) + '\n')
+    await poll(ended, providers)
+    assert.equal(requests.length, expected ? 1 : 0, label)
+    if (!expected) return false
+    return await replayTurn(root, row, requests[0], label, checkDuplicate, checkLaunch)
+  } finally {
+    await rm(root, {recursive:true, force:true})
+  }
+}
+
+async function replayTurn(root, row, request, label, checkDuplicate, checkLaunch) {
+  const ended = request.ended
   const history = await historyFor(row)
   const records = snapshot(history.records, ended, label)
   const parent = records.filter(r => r.type === 'response_item' && r.payload.role === 'user')
     .flatMap(r => r.payload.content).map(p => p.text?.match(/^【Pirten 自动接续 ([a-f0-9-]+)】/)?.[1]).find(Boolean)
-  const root = await mkdtemp(path.join(os.tmpdir(), 'pirten-history-replay-'))
-  try {
-    const file = path.join(root, path.relative(codexHome, history.file))
-    await mkdir(path.dirname(file), {recursive:true})
-    await writeFile(file, serialize(records))
-    // Validate chains against their original read-only receipts before moving
-    // the working directory into the isolated terminal simulation.
-    const result = await readHandoff(codexHome, file, request)
-    assert.equal(Boolean(result), expected, label)
-    if (expected) {
-      // Ensure the faster default still waits for the actual Codex stop
-      // record, including when usage.jsonl was read late in a poll cycle.
-      const stop = Date.parse(result.brief.stoppedAt)
-      const poll = ended + 900
-      assert.ok(poll + handoffDelay(ended, undefined, poll) >= stop, label + ' 接续早于错误落盘')
-      assert.equal(result.brief.parent, parent, label)
-      const edits = records.filter(r => r.type === 'event_msg' && r.payload.type === 'item_completed' &&
-        r.payload.item?.type === 'FileChange' && r.payload.item.status === 'completed')
-      const paths = new Set(edits.flatMap(r => Object.keys(r.payload.item.changes)))
-      if (paths.size <= 80) {
-        for (const name of paths) assert.ok(result.brief.files.includes(name), label + ' 摘要遗漏成功修改的文件')
-      }
-    }
-    // A receipt is bound to the original cwd. Only standalone launches can
-    // be moved to an empty directory without changing their chain of trust.
-    if (parent && expected) {
-      assert.ok(!checkLaunch, 'expected a standalone source for the full console replay')
-      return false
-    }
-    for (const record of records) {
-      if (record.type === 'session_meta' || record.type === 'turn_context') record.payload.cwd = root
-    }
-    await writeFile(file, serialize(records))
-    if (checkLaunch) return await checkLaunch(root, request, result)
-    let launches = 0
-    const launch = async (turn, brief, saved) => {
-      launches++
-      assert.equal(turn.model, request.model)
-      assert.equal(brief.source, request.id)
-      const stored = JSON.parse(await readFile(saved, 'utf8'))
-      assert.equal(Object.hasOwn(stored, 'rollout'), false)
-      assert.equal(Object.hasOwn(stored, 'sourceLog'), false)
-      return 'launched'
-    }
-    assert.equal(await transfer(root, {...request, queue: false}, launch), expected ? 'launched' : 'skipped', label)
-    if (checkDuplicate) assert.equal(await transfer(root, {...request, queue: false}, launch), 'duplicate', label)
-    assert.equal(launches, expected ? 1 : 0, label)
-    return true
-  } finally {
-    await rm(root, {recursive:true, force:true})
+  const file = path.join(root, path.relative(codexHome, history.file))
+  await mkdir(path.dirname(file), {recursive:true})
+  await writeFile(file, serialize(records))
+  // Validate chains against their original read-only receipts before moving
+  // the working directory into the isolated terminal simulation.
+  const result = await readHandoff(codexHome, file, request)
+  assert.ok(result, label)
+  // Ensure the faster default still waits for the actual Codex stop
+  // record, including when usage.jsonl was read late in a poll cycle.
+  const stop = Date.parse(result.brief.stoppedAt)
+  const poll = ended + 900
+  assert.ok(poll + handoffDelay(ended, undefined, poll) >= stop, label + ' 接续早于错误落盘')
+  assert.equal(result.brief.parent, parent, label)
+  const edits = records.filter(r => r.type === 'event_msg' && r.payload.type === 'item_completed' &&
+    r.payload.item?.type === 'FileChange' && r.payload.item.status === 'completed')
+  const paths = new Set(edits.flatMap(r => Object.keys(r.payload.item.changes)))
+  if (paths.size <= 80) {
+    for (const name of paths) assert.ok(result.brief.files.includes(name), label + ' 摘要遗漏成功修改的文件')
   }
+  // A receipt is bound to the original cwd. Only standalone launches can
+  // be moved to an empty directory without changing their chain of trust.
+  if (parent) {
+    assert.ok(!checkLaunch, 'expected a standalone source for the full console replay')
+    return false
+  }
+  for (const record of records) {
+    if (record.type === 'session_meta' || record.type === 'turn_context') record.payload.cwd = root
+  }
+  await writeFile(file, serialize(records))
+  if (checkLaunch) return await checkLaunch(root, request, result)
+  let launches = 0
+  const launch = async (turn, brief, saved) => {
+    launches++
+    assert.equal(turn.model, request.model)
+    assert.equal(brief.source, request.id)
+    const stored = JSON.parse(await readFile(saved, 'utf8'))
+    assert.equal(Object.hasOwn(stored, 'rollout'), false)
+    assert.equal(Object.hasOwn(stored, 'sourceLog'), false)
+    return 'launched'
+  }
+  assert.equal(await transfer(root, {...request, queue: false}, launch), 'launched', label)
+  if (checkDuplicate) assert.equal(await transfer(root, {...request, queue: false}, launch), 'duplicate', label)
+  assert.equal(launches, 1, label)
+  return true
 }
 
 async function replayFocus(t, sample, label, recoverAt) {
@@ -148,7 +200,7 @@ try:
     case.picker = None
     case.time = int(sys.argv[4]) / 1000
     prompt = "【Pirten 自动接续 " + saved.parent.name + "】离线回放"
-    rows = [""] * 33 + [sys.argv[5], "", replay.EMPTY]
+    rows = [""] * 33 + ["■ " + sys.argv[5], "", replay.EMPTY]
     footer = ["", "  GPT-6.3 Astra · pirten xhigh fast · D:/demo 排查Pirten插件未生效及未接续原因",
               "  ← for agents · ? for shortcuts            ⚠ 1 warning · f2 to view"]
     def frame(expected=None):
@@ -207,13 +259,20 @@ test('Dec 30 10:47 limit waits in the original tab for verified focus', t => rep
 test('Dec 30 17:08 limit waits in the original tab for verified focus', t => replayFocus(t, '01a2c607-', '17:08', 499000))
 
 
-for (const [title, pattern, expected] of [
-  ['100-call', /100\s*(?:次|轮)上限/, true],
-  ['250K', /250\s*K\s*上限/i, true],
-  ['invalid history reference', /历史上下文引用无效/, false]
-]) {
+// Labels are only for the replay report. New wording must enter the suite too.
+function sampleLabel(row) {
+  const text = row.err || ''
+  if (/敏感违规内容|脱敏代理用占位符/.test(text)) return 'explicit supplier stop'
+  if (/100\s*(?:次|轮)上限/.test(text)) return '100-call'
+  if (/250\s*K\s*上限/i.test(text)) return '250K'
+  if (/历史上下文引用无效/.test(text)) return 'invalid history reference'
+  return 'other upstream 400'
+}
+
+for (const title of ['100-call', '250K', 'invalid history reference', 'other upstream 400', 'explicit supplier stop']) {
   test('replays all local ' + title + ' failures at the original turn', async t => {
-    const rows = failures.filter(row => pattern.test(row.err || ''))
+    const rows = failures.filter(row => sampleLabel(row) === title)
+    const expected = title !== 'explicit supplier stop'
     assert.ok(rows.length, '缺少本机历史 ' + title)
     const seen = new Set()
     let duplicateChecks = 0

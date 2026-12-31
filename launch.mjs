@@ -199,6 +199,16 @@ export async function launchPending(turn, brief, saved, options, launch = launch
   return status
 }
 
+// A writer lock proves only that the window loaded the thread. Wait for
+// its own user message without retyping the command or resending the prompt.
+export async function confirmHandoff(home, thread, source, pause = sleep) {
+  for (let poll = 0; poll < 20; poll++) {
+    if (await handoffStarted(home, thread, source)) return true
+    await pause(1000)
+  }
+  return handoffStarted(home, thread, source)
+}
+
 // The desktop app has no console. Opening the prepared thread makes it run the
 // queued handoff there, so nothing runs before the user's window shows it.
 export async function launchDesktop(home, brief, thread, options, open = openDesktopThread, pause = sleep) {
@@ -206,10 +216,7 @@ export async function launchDesktop(home, brief, thread, options, open = openDes
   if (!options.claim()) return 'duplicate'
   for (let attempt = 0; attempt < 3; attempt++) {
     await open(thread)
-    for (let poll = 0; poll < 20; poll++) {
-      await pause(1000)
-      if (await handoffStarted(home, thread, brief.source)) return 'desktop'
-    }
+    if (await confirmHandoff(home, thread, brief.source, pause)) return 'desktop'
     if (options.active && !options.active()) break
   }
   return 'desktop-not-opened'
@@ -219,8 +226,22 @@ export async function transfer(home, request, launch = launchPending, prepare = 
     desktop = launchDesktop) {
   const file = await findRollout(home, request.id)
   if (!file) return 'missing'
-  const result = await readHandoff(home, file, request)
+  // Magpie may finish before Codex flushes task_complete. Only re-read
+  // when the file grows, within the same correlation window as readHandoff.
+  let info = await stat(file)
+  let result = await readHandoff(home, file, request)
+  while (!result && request.active?.() && Date.now() < request.ended + 10000) {
+    await sleep(200)
+    const latest = await stat(file)
+    if (latest.size === info.size && latest.mtimeMs === info.mtimeMs) continue
+    info = latest
+    result = await readHandoff(home, file, request)
+  }
+  if (request.active && !request.active()) return 'session-changed'
   if (!result) return 'skipped'
+  // A new thread failing immediately must never spawn an unattended loop,
+  // even with the separate global pause switch off.
+  if (result.earlyLimit) return 'early-limit'
   const { turn, brief, surface } = result
   let { version } = result
   const recovery = request.focus
@@ -335,6 +356,10 @@ export async function transfer(home, request, launch = launchPending, prepare = 
       successor: successor?.thread, current, refresh, claimed: () => !existsSync(unsentMarker(saved)),
       focusPid: recovery?.pid, saveFocus, clearFocus })
     if (existsSync(focusFile)) await clearFocus()
+    if (successor && (status === 'resumed' || status === 'resume-unconfirmed')) {
+      const delivered = await confirmHandoff(home, successor.thread, brief.source)
+      return delivered ? 'resumed' : 'resume-unconfirmed'
+    }
     const helperFailure = typeof status === 'string' && /^(?:terminal-io-|helper-)/.test(status)
     if (status === 'busy' || status === 'waiting-for-focus' || helperFailure || [...switchFailures.values()].includes(status)) {
       await release()

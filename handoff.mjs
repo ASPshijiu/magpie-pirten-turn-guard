@@ -5,17 +5,13 @@ import { createInterface } from 'node:readline'
 import path from 'node:path'
 
 const sessionId = /^[a-f0-9]{8}-[a-f0-9]{4}-7[a-f0-9]{3}-[a-f0-9]{4}-[a-f0-9]{12}$/i
-// Allow one short counting note, without matching across error fields. Keep in sync with same_tab.py.
-const callLimitError = /(?:本会话累计调用已达\s*100\s*次|当前会话已达\s*100\s*轮)上限[，,]\s*(?:[\u4e00-\u9fff0-9，,、 ]{1,64}。\s*)?请新开会话继续/
-const contextLimitError = /当前会话上下文已接近\s*250\s*K\s*上限[，,]\s*请直接新开一个会话继续/i
-export const isLimitError = text => callLimitError.test(text) || contextLimitError.test(text)
 export const handoffTag = /^【Pirten 自动接续 ([0-9a-f-]+)】/
 // Also recognize this optional opening question in older handoff chains.
 export const branchPrompt = '查询当前git分支'
 const seconds = 1000
 
-export function isLocalCodexUsage(row) {
-  return row?.agent === 'codex' && sessionId.test(row.session) &&
+export function isLocalCodexUsage(row, {includeGuard = false} = {}) {
+  return (row?.agent === 'codex' || (includeGuard && row?.agent === 'pirten_guard')) && sessionId.test(row.session) &&
     (!row.client_ip || ['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(row.client_ip)) &&
     (!row.native_session || row.native_session === row.session)
 }
@@ -60,13 +56,14 @@ export function isModelRoute(model) {
 
 // Match the supplier that served the request and keep the model Codex asked for.
 export function candidate(row, now, provider) {
-  if (!provider || row?.kind || !isLocalCodexUsage(row) || row.provider !== provider ||
+  if (!provider || row?.kind || row?.err_type === 'agent_canceled' || !isLocalCodexUsage(row) || row.provider !== provider ||
       row.status !== 400 || row.upstream_status !== 400 || (row.ep || '').split(' → ')[0] !== '/v1/responses') return
   const model = row.req || (row.model && provider + '/' + row.model)
   if (!isModelRoute(model)) return
-  const ended = Date.parse(row.t) + Number(row.ms)
-  if (!Number.isFinite(ended) || Math.abs(now - ended) > 60 * seconds) return
-  return { id: row.session, provider, model, ended }
+  const startedAt = Date.parse(row.t)
+  const ended = startedAt + Number(row.ms)
+  if (!Number.isFinite(ended) || ended < startedAt || Math.abs(now - ended) > 60 * seconds) return
+  return { id: row.session, provider, model, startedAt, ended }
 }
 
 // Codex CLI uses the local date at thread creation, also encoded in its UUIDv7.
@@ -246,7 +243,7 @@ export async function cleanupReadBrief(home, reader) {
 export async function readHandoff(home, file, request) {
   const version = await stat(file)
   const lines = createInterface({ input: createReadStream(file), crlfDelay: Infinity })
-  let meta, surface, turn, started, end, parent, line = 0
+  let meta, surface, turn, started, turnStart, end, parent, line = 0, replies = 0
   const recorded = new Set()
   const user = [], progress = [], proposed = new Set()
   let changedFiles
@@ -264,8 +261,12 @@ export async function readHandoff(home, file, request) {
       if (!surface) return
     }
     if (record.type === 'turn_context') turn = p
+    if (parent && record.type === 'token_usage_record') replies++
     if (record.type === 'event_msg') {
-      if (p.type === 'task_started') started = p.turn_id
+      if (p.type === 'task_started') {
+        started = p.turn_id
+        turnStart = Date.parse(record.timestamp)
+      }
       if (p.type === 'turn_aborted' && (!p.turn_id || p.turn_id === started)) started = undefined
       // A completed tool can wrap a failed command. Keep the exit code from
       // the command event, without copying the command or its output.
@@ -324,14 +325,18 @@ export async function readHandoff(home, file, request) {
     }
     if (lastTool && p.call_id === lastTool.id && p.type.endsWith('_output')) lastTool.resultLine = line
   }
-  const error = end?.payload.error?.message || ''
-  if (!meta || !turn || !started || !end || started !== end.payload.turn_id ||
-      turn.turn_id !== started || turn.model !== request.model ||
-      !isLimitError(error) ||
-      !Number.isFinite(Date.parse(end.timestamp)) ||
-      Math.abs(Date.parse(end.timestamp) - request.ended) > 10 * seconds) return
+  // The gateway supplies the upstream status. Codex must independently record
+  // a failed final turn. The supplier's message may be empty or absent.
+  const stoppedAt = Date.parse(end?.timestamp)
+  if (!meta || !turn || !started || !end?.payload.error || started !== end.payload.turn_id ||
+      turn.turn_id !== started || turn.model !== request.model || turnStart > request.ended ||
+      !Number.isFinite(stoppedAt) || stoppedAt < request.startedAt ||
+      Math.abs(stoppedAt - request.ended) > 10 * seconds) return
 
   const cwd = turn.cwd || meta.cwd
+  // Only count replies after the handoff. The optional branch check precedes
+  // it, and an automatic review is not a user taking over this chain.
+  const earlyLimit = Boolean(parent) && !user.length && replies < 3
   const files = changedFiles ?? proposed
   const prior = parent && await previousBrief(home, parent, cwd, meta.id, recorded)
   if (parent && !prior) return
@@ -353,7 +358,7 @@ export async function readHandoff(home, file, request) {
     omittedMessages: (prior?.omittedMessages || 0) + Math.max(0, user.length - 24),
     progress: progress.slice(-12), files: [...files].slice(0, 80), lastTool, lastCommand
   }
-  return { brief, turn, version, surface }
+  return { brief, turn, version, surface, earlyLimit }
 }
 
 export function promptFor(id, briefFile) {

@@ -420,18 +420,17 @@ def matches_echo(rows, expected):
     return "".join(rendered.split()) == "".join(expected.split())
 
 
-# Same as callLimitError in handoff.mjs, after removing terminal wrapping and normalizing commas.
-CALL_LIMIT = re.compile(r"(?:本会话累计调用已达100次|当前会话已达100轮)上限,"
-                        r"(?:[\u4e00-\u9fff0-9,、]{1,64}。)?请新开会话继续")
-
-
-def limit_visible(rows):
-    # Skip the prompt and any blank padding after a short turn.
+def error_visible(rows):
+    """The CLI's error marker is independent of supplier text and language."""
     end = len(rows) - 1
     while end and not rows[end - 1].strip():
         end -= 1
-    history = "".join("".join(rows[max(0, end - 18):end]).split()).replace("，", ",").upper()
-    return CALL_LIMIT.search(history) is not None or "当前会话上下文已接近250K上限,请直接新开一个会话继续" in history
+    for line in reversed(rows[max(0, end - 18):end]):
+        if line.lstrip().startswith("■"):
+            return True
+        if line.lstrip().startswith(("›", "•")):
+            break
+    return False
 
 
 def history_navigation(rows, footer):
@@ -456,7 +455,7 @@ def unfocused_target(frame):
     if start is None:
         return LAYOUT
     browsing = history_navigation(rows, footer)
-    stopped = limit_visible(lines[:start + 1])
+    stopped = error_visible(lines[:start + 1])
     if lines[start].strip() != "› Ask Codex to do anything":
         return NOT_EMPTY if browsing is not None or stopped else LAYOUT
     # The history viewer owns Enter. Never manufacture a caret here.
@@ -468,7 +467,7 @@ def unfocused_target(frame):
     return BACKGROUND
 
 
-def composer_status(frame, model, expected=None, check_error=False):
+def composer_status(frame, model, expected=None, check_error=False, *, verified=False):
     x, rows, footer = conversation(frame)
     if history_navigation(rows, footer) is not None:
         return NOT_FOCUSED
@@ -500,8 +499,11 @@ def composer_status(frame, model, expected=None, check_error=False):
             return NOT_EMPTY
         if x != prompt.index("›") + 2:
             return NOT_FOCUSED
-        if check_error and not limit_visible(rows):
-            return NO_LIMIT
+        if check_error and not error_visible(rows):
+            # A long error may scroll entirely out of view. Only a verified
+            # source writer with an idle Codex footer can use this fallback.
+            if not verified or not any(line.strip() for line in footer) or not status_rows(footer):
+                return NO_LIMIT
         return 0
     if expected == "/new":
         return new_command_status(x, rows)
@@ -541,7 +543,7 @@ def rollout_version(rollout):
     return info.st_size, info.st_mtime_ns
 
 
-def wait_for_composer(pid, model, rollout, version):
+def wait_for_composer(pid, model, rollout, version, *, verified=False):
     # A background terminal can lag behind the completed Codex log entry.
     # Recheck the same error without submitting any message or retrying the API.
     deadline = time.monotonic() + 1.2
@@ -554,7 +556,7 @@ def wait_for_composer(pid, model, rollout, version):
         if rollout_version(rollout) != version:
             return CHANGED
         frame = screen()
-        status = composer_status(frame, model, check_error=True)
+        status = composer_status(frame, model, check_error=True, verified=verified)
         if status == 0 and previous == frame[0]:
             return 0
         if status == NOT_EMPTY or (status in (LAYOUT, NOT_FOCUSED, WRONG_MODEL)
@@ -591,8 +593,8 @@ def extended_idle_footer(frame, model):
         (x, rows, status), model, check_error=True) == 0
 
 
-def target_status(frame, model, shared, timed_out):
-    status = composer_status(frame, model, check_error=True)
+def target_status(frame, model, shared, timed_out, *, verified=False):
+    status = composer_status(frame, model, check_error=True, verified=verified)
     if status == 0:
         # The visible thread can change between /new and the first message.
         # A matching progress line does not bind console input to a thread.
@@ -615,7 +617,8 @@ def target_status(frame, model, shared, timed_out):
 
 
 def prepare_handoff(pid, locks, model, rollout, version, brief, current):
-    reason = wait_for_composer(pid, model, rollout, version)
+    verified = bool(brief.get("stoppedAt"))
+    reason = wait_for_composer(pid, model, rollout, version, verified=verified)
     if reason in (LAYOUT, NOT_FOCUSED):
         # Never convert a generic timeout or a single redraw into permission
         # to type. Both fresh frames must show the limit and an idle footer.
@@ -636,13 +639,13 @@ def prepare_handoff(pid, locks, model, rollout, version, brief, current):
     shared = shared_process(pid, locks, brief["source"])
     if not current():
         return CHANGED
-    status = target_status(screen(), model, shared, reason != 0)
+    status = target_status(screen(), model, shared, reason != 0, verified=verified)
     if status == BACKGROUND:
         time.sleep(0.2)
         if not current():
             return CHANGED
         frame = screen()
-        check = target_status(frame, model, shared, reason != 0)
+        check = target_status(frame, model, shared, reason != 0, verified=verified)
         if check != BACKGROUND:
             return NOT_EMPTY if check == NOT_EMPTY else LAYOUT
     return status
@@ -1007,15 +1010,17 @@ def resume_picker(frame):
             and any(line.startswith("› 1. Use session directory (") for line in lines))
 
 
-def resume_successor(pid, locks, model, successor, current):
+def resume_successor(pid, locks, model, successor, current, source=None):
     """Show the prepared thread in this window. Codex then runs its queued handoff."""
     target = locks / (successor + ".lock")
     owner = codex_owner(target)
     if owner:
         return 0 if owner == pid else NEW_THREAD_ACTIVE
+    if source and shared_process(pid, locks, source):
+        return BACKGROUND
     if not current():
         return CHANGED
-    status = composer_status(screen(), model, check_error=True)
+    status = composer_status(screen(), model, check_error=True, verified=bool(source))
     if status:
         return status
     if not claim_typing():
@@ -1025,6 +1030,8 @@ def resume_successor(pid, locks, model, successor, current):
     if not wait_for(lambda: resume_echoed(screen(command), command), 6):
         return HANDOFF_UNCONFIRMED
     time.sleep(0.25)
+    if source and shared_process(pid, locks, source):
+        return HANDOFF_UNCONFIRMED
     if not current() or not resume_echoed(screen(command), command):
         return HANDOFF_UNCONFIRMED
     send(pid, "\r")
@@ -1067,7 +1074,7 @@ def switch(pid, locks, model, prompt, still_current=lambda: True, *, question=No
     shared = brief is not None and shared_process(pid, locks, brief["source"])
     if brief is not None and not still_current():
         return CHANGED
-    status = target_status(screen(), model, shared, False)
+    status = target_status(screen(), model, shared, False, verified=bool(brief and brief.get("stoppedAt")))
     if status:
         return status
     if not claim_typing():
@@ -1152,7 +1159,7 @@ def report_frame(pid, model, reason):
     # This is a fresh read. Do not extend the wait for a changed view, draft,
     # ambiguous owner, or a generic background result (e.g. a route change).
     if (reason in (NOT_FOCUSED, BACKGROUND) and rows
-            and rows[-1].strip() == "› Ask Codex to do anything" and limit_visible(rows)
+            and rows[-1].strip() == "› Ask Codex to do anything" and error_visible(rows)
             and not any(line.lstrip().startswith("›") for line in footer)
             and composer_status(frame, model, check_error=True) == NOT_FOCUSED):
         if history_navigation(rows, footer) is not None:
@@ -1228,16 +1235,16 @@ def main(saved, model, prompt, question=None):
             )
 
         if successor:
-            # /resume keeps the thread's own model and replaces only the view,
-            # so neither the default route nor other writers matter here.
+            # /resume keeps the thread's own model. Bind the keyboard to the
+            # sole writer of the failed turn even if its banner scrolled away.
             try:
-                reason = wait_for_composer(pid, model, rollout, version)
+                reason = wait_for_composer(pid, model, rollout, version, verified=True)
             except ConsoleError as exc:
                 return io_failure(exc.stage, exc.code, before_input=True)
             if reason:
                 report_frame(pid, model, reason)
                 return reason
-            return resume_successor(pid, locks, model, successor, still_current)
+            return resume_successor(pid, locks, model, successor, still_current, sid)
 
         same_route = default_route_matches(saved.parents[2], model)
         try:

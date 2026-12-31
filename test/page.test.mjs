@@ -13,6 +13,8 @@ test('the desktop sidebar can still load either cached entry after a plugin upgr
   const html = await read(pkg.magpie.page.file)
   assert.equal(pkg.magpie.options.queueHandoff, true)
   assert.equal(pkg.magpie.options.stopOnRejection, true)
+  assert.match(html, /供应商返回 HTTP 400 时自动接续主会话/)
+  assert.match(html, /插件会尝试接续一次.*报错内容可以为空/)
   assert.equal(pkg.magpie.options.tabMode, undefined)
   for (const [key, id] of [['rewriteToolCalls', 'rewrite-tool-calls'], ['rewriteReplies', 'rewrite-replies']]) {
     assert.equal(pkg.magpie.options[key], false)

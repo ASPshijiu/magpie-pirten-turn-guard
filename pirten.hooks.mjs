@@ -7,7 +7,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { candidate, cleanupReadBrief, isLocalCodexUsage, selectedProviders } from './handoff.mjs'
 import { findCodex, recoverFocus, recoverWaiting, transfer } from './launch.mjs'
-import { isStopped, recordStop, rejectedContinuation } from './stop.mjs'
+import { isStopped, recordStop, supplierStop } from './stop.mjs'
 
 const home = process.env.CODEX_HOME || path.join(os.homedir(), '.codex')
 const usage = path.join(os.homedir(), '.config', 'magpie', 'usage.jsonl')
@@ -51,7 +51,7 @@ export function followUsage(file, consume, onSuccess, onFailure) {
         try { row = JSON.parse(line) } catch { continue }
         const selected = provider instanceof Set ? (provider.has(row?.provider) && row.provider) : provider
         // Judge a rejection before this row can schedule another continuation.
-        if (row?.status >= 400) await onFailure?.(row)
+        if (row?.status >= 400 && await onFailure?.(row)) continue
         const request = candidate(row, now, selected)
         if (request) consume(request)
         // A routed handoff can finish reading its brief on a different provider.
@@ -160,7 +160,7 @@ function schedule(request) {
   const task = setTimeout(async () => {
     // Wait for the previous turn to release its launch.lock. A second 400
     // from a real follow-up must not be lost as a duplicate.
-    if (prior) await prior.done.catch(() => {}) // logged by the original job
+    if (prior?.done) await prior.done.catch(() => {}) // logged by the original job
     if (pending.get(request.id) !== task) return
     pending.delete(request.id)
     if (!settings.enabled || !settings.providers.has(request.provider)) return
@@ -185,11 +185,11 @@ function schedule(request) {
 }
 
 async function judge(row) {
-  if (!settings.stopOnRejection) return
+  if (!settings.enabled || !settings.stopOnRejection) return
+  const rejection = supplierStop(row, settings.providers, settings.resumeAfterStop)
+  if (!rejection) return
   try {
-    if (await isStopped(home, settings.resumeAfterStop)) return
-    const rejection = await rejectedContinuation(home, row, settings.providers)
-    if (!rejection) return
+    if (await isStopped(home, settings.resumeAfterStop)) return true
     await recordStop(home, rejection)
     // Waiting continuations stop too; a running helper sees it before its next key.
     for (const task of pending.values()) clearTimeout(task)
@@ -197,13 +197,16 @@ async function judge(row) {
     for (const job of running.values()) job.cancelled = true
     console.warn('[pirten-handoff]', rejection.session.slice(0, 8), 'stopped-after-rejection', rejection.category)
   } catch (error) { logError(error) }
+  return true
 }
 
-// A rejection written while the host was restarting is judged once on start.
-export async function rescan(file, judgeRow, since, limit = 256 * 1024) {
+// On restart, recover a recent upstream failure only when it is still the
+// latest request in that thread. A success or cancellation supersedes it.
+export async function rescan(file, judgeRow, since, limit = 256 * 1024, providers = new Set(), now = Date.now()) {
+  const recent = new Map()
   let handle
   try { handle = await open(file, 'r') } catch (error) {
-    if (error.code === 'ENOENT') return
+    if (error.code === 'ENOENT') return []
     throw error
   }
   try {
@@ -213,8 +216,15 @@ export async function rescan(file, judgeRow, since, limit = 256 * 1024) {
     for (const line of chunk.toString('utf8').split('\n')) {
       let row
       try { row = JSON.parse(line) } catch { continue }
-      if (row?.status >= 400 && Date.parse(row.t) + Number(row.ms) > since) await judgeRow(row)
+      if (!(Date.parse(row?.t) + Number(row?.ms) > since)) continue
+      const blocked = row.status >= 400 && await judgeRow(row)
+      if (row.kind || !isLocalCodexUsage(row, {includeGuard:true})) continue
+      recent.delete(row.session)
+      if (blocked || !providers.has(row.provider)) continue
+      const request = candidate(row, now, row.provider)
+      if (request) recent.set(row.session, request)
     }
+    return [...recent.values()]
   } finally {
     await handle.close()
   }
@@ -232,8 +242,9 @@ function stop() {
 }
 
 export function onRequest(_body, ctx) {
-  if (process.platform !== 'win32' || ctx.protocol !== 'responses' || (ctx.agent && ctx.agent !== 'codex')) return
-  review(ctx.options)
+  if (process.platform !== 'win32' || ctx.protocol !== 'responses' ||
+      (ctx.agent && ctx.agent !== 'codex' && ctx.agent !== 'pirten_guard')) return
+  if (ctx.agent !== 'pirten_guard') review(ctx.options)
   // A new turn takes priority over a delayed transfer, even if the new turn
   // goes to a different model and hasn't appeared in the usage log yet.
   if (ctx.session && !ctx.kind) {
@@ -266,7 +277,10 @@ export function onRequest(_body, ctx) {
     const active = new Set(ctx.kind ? [] : [ctx.session])
     recovering = active
     const since = Math.max(Date.now() - 600_000, Number(settings.resumeAfterStop) || 0)
-    void rescan(usage, judge, since).catch(logError).then(() => recoverFocus(home, providers)).then(requests => {
+    void rescan(usage, judge, since, undefined, providers).catch(logError).then(async (recent = []) => {
+      // The saved focus wait pins the original writer. Prefer it over a
+      // simultaneous discovery of the same failure in the usage log.
+      const requests = [...await recoverFocus(home, providers), ...recent]
       if (recovering !== active) return
       for (const request of requests) {
         if (!active.has(request.id) && !pending.has(request.id) && !running.has(request.id)) schedule(request)
