@@ -1,12 +1,14 @@
+import { spawnSync } from 'node:child_process'
 import { EventEmitter } from 'node:events'
 import { PassThrough } from 'node:stream'
+import { setTimeout as sleep } from 'node:timers/promises'
 import { mkdir, mkdtemp, readFile, realpath, rm, writeFile, appendFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { candidate, promptFor, readHandoff, sessionSurface, surfaceFile } from '../handoff.mjs'
-import { confirmHandoff, launchDesktop, launchHandoff, transfer } from '../launch.mjs'
+import { agentKinds, candidate, cleanupReadBrief, handoffFolder, promptFor, readHandoff, sessionSurface, surfaceFile, turnKey } from '../handoff.mjs'
+import { confirmHandoff, launchDesktop, launchHandoff, recoverPending, transfer } from '../launch.mjs'
 import { appServer, handoffStarted, marker, openDesktopThread, prepareSuccessor, successorFor } from '../successor.mjs'
 import { isStopped, recordStop, supplierStop } from '../stop.mjs'
 import { followUsage, observedClient, reviewLauncher } from '../pirten.hooks.mjs'
@@ -67,8 +69,54 @@ test('the app-server client speaks JSON lines and refuses server requests', asyn
   assert.deepEqual(await server.call('ask', {}), {method: 'ask', argv: ['app-server', '--stdio']})
   await server.close()
   await assert.rejects(server.call('again', {}), /app-server/)
+  const proxy = appServer([process.execPath, fake], process.env, 5000, true)
+  assert.deepEqual(await proxy.call('ask', {}), {method:'ask', argv:['app-server','proxy']})
+  await proxy.close()
   const missing = appServer([path.join(root, 'no-such-codex.exe')], process.env)
   await assert.rejects(missing.call('initialize', {}), /app-server/)
+})
+
+test('a standalone background server stays alive through its own turn and exits afterwards', async t => {
+  const root = await home(t)
+  const folder = handoffFolder(root, id)
+  await mkdir(folder, {recursive:true})
+  await writeFile(path.join(folder, 'successor.json'), JSON.stringify({thread:successor, turn:'task', submitted:true}))
+  const prompt = promptFor(id, 'brief.json')
+  const entry = {id:'queued', clientUserMessageId:'pirten-' + id, input:[{text:prompt}]}
+  const fake = path.join(root, 'fake-codex.mjs')
+  const receipt = path.join(root, 'worker.log')
+  await writeFile(fake, `
+    import { appendFileSync } from 'node:fs'
+    import { createInterface } from 'node:readline'
+    const send = msg => process.stdout.write(JSON.stringify(msg) + '\\n')
+    const log = text => appendFileSync(${JSON.stringify(receipt)}, text)
+    const lines = createInterface({input:process.stdin})
+    lines.on('line', line => {
+      const {id,method,params} = JSON.parse(line)
+      if (!id) return
+      if (method === 'thread/queue/list') return send({id, result:{data:[${JSON.stringify(entry)}]}})
+      if (method !== 'thread/resume') return send({id, result:{}})
+      const threadId = params.threadId
+      lines.once('close', () => log('closed'))
+      send({method:'turn/started', params:{threadId}})
+      send({id, result:{thread:{id:threadId}}})
+      send({method:'turn/completed', params:{threadId:'another'}})
+      setTimeout(() => {
+        log('completed,')
+        send({method:'turn/completed', params:{threadId}})
+      }, 80)
+    })
+  `)
+  const input = {turn:original, brief:{source:id, cwd:root}, surface:'cli', prompt}
+  const prepared = await successorFor(root, input, [process.execPath, fake])
+  assert.equal(await prepared.activate(false), true)
+  let log
+  for (let attempt = 0; attempt < 100; attempt++) {
+    log = await readFile(receipt, 'utf8').catch(() => '')
+    if (log.includes('closed')) break
+    await sleep(25)
+  }
+  assert.equal(log, 'completed,closed')
 })
 
 function fakeServers(root, calls, patch = {}, cold = {}) {
@@ -84,6 +132,10 @@ function fakeServers(root, calls, patch = {}, cold = {}) {
             cwd: root, approvalPolicy: 'never', approvalsReviewer: 'user', reasoningEffort: 'xhigh',
             activePermissionProfile: {id: ':danger-full-access'}, sandbox: {type: 'dangerFullAccess'}, ...patch,
             ...(method === 'thread/resume' ? cold : {})}
+        }
+        // Codex writes a thread to disk with its first item.
+        if (method === 'thread/inject_items') {
+          await writeFile(rolloutFile(root, successor), record('session_meta', meta(successor)))
         }
         if (method === 'thread/settings/update') {
           const thread_settings = {model, model_provider_id: 'magpie', approval_policy: params.approvalPolicy,
@@ -169,7 +221,7 @@ test('one prepared thread per stopped turn, and never a second one after it star
 
 test('cancelled terminal and desktop handoffs withdraw only their own message before reopening', async t => {
   for (const surface of ['cli', 'shared', 'desktop']) {
-    for (const reason of ['activity', 'abort', 'stop', 'timeout']) {
+    for (const reason of ['abort', 'stop']) {
       const root = await home(t)
       const request = await stopped(root, id, surface === 'cli' ? {} : {
         source:'vscode', originator: surface === 'shared' ? 'codex-tui' : 'Codex Desktop'})
@@ -180,14 +232,12 @@ test('cancelled terminal and desktop handoffs withdraw only their own message be
         assert.equal(open.queue.length, 1)
         open.queue.push({id:'manual', clientUserMessageId:'user', input:[{text:'keep'}]})
         if (reason === 'abort') controller.abort()
-        if (reason === 'activity') await appendFile(rolloutFile(root, id), user('停止'))
         if (reason === 'stop') await recordStop(root, {session: uuid(3), category:'safety-violation'})
-        if (reason === 'timeout') return surface === 'desktop' ? 'desktop-not-opened' : 'handoff-text-unconfirmed'
         assert.equal(await args[3].current(), false)
         return 'session-changed'
       }
       const result = await transfer(root, {...request, signal: controller.signal}, launch, prepare, launch)
-      assert.equal(result, reason === 'timeout' ? (surface === 'desktop' ? 'desktop-not-opened' : 'handoff-text-unconfirmed') : 'session-changed')
+      assert.equal(result, 'session-changed')
       assert.deepEqual(open.queue.map(x => x.id), ['manual'])
     }
   }
@@ -335,6 +385,9 @@ test('only explicit supplier restrictions pause other threads, including during 
   const err = 'pirten: 本会话已检测到疑似真实密钥或敏感违规内容，后续请求已自动中止；请清理后新开会话继续（账号未受影响）'
   assert.deepEqual(supplierStop({...row, err}, providers), {session: id, category: 'sensitive-content'})
   assert.equal(supplierStop(rejected({agent: 'pirten_guard'}), providers).category, 'masking-placeholder')
+  for (const kind of agentKinds) {
+    assert.equal(supplierStop(rejected({kind}), providers).category, 'masking-placeholder', kind)
+  }
   assert.equal(candidate(rejected({agent: 'pirten_guard', err: limit}), +time, provider), undefined)
   for (const patch of [{status: 429, upstream_status: 429}, {status: 499, err_type: 'agent_canceled'}, {status: 502},
     {kind: 'memory_consolidation'}, {provider: 'other'}, {agent: 'claude'}, {ep: '/v1/responses/compact'},
@@ -407,7 +460,7 @@ test('retry cannot resume a prepared thread with a manual message waiting', asyn
   calls.length = 0
   await assert.rejects(successorFor(root, input, ['codex'], open), /session-changed/)
   assert.deepEqual(open.queue.map(item => item.id), ['manual'])
-  assert.deepEqual(calls.map(c => c.method), ['thread/queue/list','thread/queue/delete'])
+  assert.deepEqual(calls.map(c => c.method), ['thread/queue/list','thread/queue/list','thread/queue/delete'])
 })
 
 test('desktop cancellation after one link prevents all retries and removes the prepared message', async t => {
@@ -449,4 +502,433 @@ test('a cancellation just after /resume cannot leave a stale queue or claim deli
   }, (home, input) => successorFor(home, input, ['codex'], open))
   assert.equal(status, 'resume-unconfirmed')
   assert.deepEqual(open.queue, [])
+})
+
+
+// The first cold resume verifies permissions with no queued input. Only a
+// subsequent resume by an available server can deliver the queued message.
+function delivery(root, {loseAck = false, daemon = true, standalone = false} = {}) {
+  const calls = []
+  const fake = fakeServers(root, calls)
+  const opened = []
+  const held = []
+  const open = (codex, env, work, shared) => fake(codex, env, server => work({
+    holdForTurn(thread) { held.push(thread) },
+    async call(method, params) {
+      if ((shared && !daemon) || (shared === false && !standalone)) throw new Error('app-server-closed')
+      const result = await server.call(method, params)
+      if (method === 'thread/queue/add' && loseAck) throw new Error('app-server-closed')
+      if (shared !== undefined && method === 'thread/resume') {
+        opened.push(params.threadId)
+        const entry = fake.queue.shift()
+        assert.equal(params.threadId, entry.threadId)
+        await appendFile(rolloutFile(root, params.threadId), user(entry.input[0].text))
+      }
+      return result
+    }
+  }))
+  return {calls, opened, held, queue: fake.queue, prepare: (home, input) => successorFor(home, input, ['codex'], open)}
+}
+
+const forbidden = () => assert.fail('unexpected window or key')
+const instant = async () => {}
+
+test('a draft, a missing Python launcher and lost focus all continue the one queued task', async t => {
+  for (const reason of ['composer-not-empty','waiting-for-focus','python-missing','layout-unrecognized','busy','handoff-text-unconfirmed',
+                        'terminal-unavailable','same-tab-not-ready','composer-not-focused','model-mismatch']) {
+    const root = await home(t)
+    const request = await stopped(root)
+    const mock = delivery(root, {loseAck:true})
+    const status = await transfer(root, request, () => reason, mock.prepare, forbidden, instant)
+    assert.equal(status, 'resumed', reason)
+    assert.deepEqual(mock.opened, [successor])
+    const resume = mock.calls.findLast(x => x.method === 'thread/resume').params
+    assert.equal(resume.approvalPolicy, 'never')
+    assert.equal(resume.sandbox, 'danger-full-access')
+    assert.equal(resume.model, model)
+    assert.equal(mock.calls.filter(x => x.method === 'thread/queue/add').length, 1)
+    assert.equal(await handoffStarted(root, successor, id), true)
+    assert.equal(await transfer(root, request, forbidden, forbidden), 'duplicate')
+  }
+})
+
+test('without py.exe or a shared daemon, the default terminal launcher delivers in the background', async t => {
+  const root = await home(t)
+  const request = await stopped(root)
+  const mock = delivery(root, {daemon:false, standalone:true})
+  const previous = process.env.SystemRoot
+  let launcher
+  try {
+    process.env.SystemRoot = root
+    launcher = await import('../launch.mjs?without-python')
+  } finally {
+    if (previous === undefined) delete process.env.SystemRoot
+    else process.env.SystemRoot = previous
+  }
+  const result = await launcher.transfer(root, request, undefined, mock.prepare, forbidden, instant)
+  assert.equal(result, 'resumed')
+  assert.deepEqual(mock.held, [successor])
+  assert.deepEqual(mock.opened, [successor])
+  assert.equal(mock.calls.filter(c => c.method === 'thread/queue/add').length, 1)
+})
+
+test('a later user turn does not cancel or overwrite a failed turn, even during the delay', async t => {
+  for (const during of [false,true]) {
+    const root = await home(t)
+    const request = await stopped(root)
+    const mock = delivery(root)
+    const later = async () => appendFile(rolloutFile(root, id),
+      record('event_msg', {type:'task_started', turn_id:'later'}) + user('下一条独立要求'))
+    if (!during) await later()
+    const status = await transfer(root, request, async (turn, brief, file, options) => {
+      assert.equal(during, true)
+      await later()
+      assert.equal(await options.current(), false)
+      return 'session-changed'
+    }, mock.prepare, forbidden, instant)
+    assert.equal(status, 'resumed')
+    const {key} = JSON.parse(await readFile(surfaceFile(root, successor), 'utf8'))
+    const file = path.join(root, 'pirten-handoff', id + '.' + key, 'brief.json')
+    const body = JSON.parse(await readFile(file, 'utf8'))
+    assert.deepEqual(body.user.map(x => x.text), ['修复接续'])
+    assert.deepEqual(mock.opened, [successor])
+  }
+})
+
+test('the shared CLI and a desktop after three failed links use the same prepared thread', async t => {
+  for (const originator of ['codex-tui','Codex Desktop']) {
+    const root = await home(t)
+    const request = await stopped(root, id, {source:'vscode',originator})
+    const mock = delivery(root)
+    const links = []
+    const desktop = (...args) => launchDesktop(...args, thread => links.push(thread), instant)
+    assert.equal(await transfer(root, request, () => 'same-tab-not-ready', mock.prepare, desktop, instant), 'resumed')
+    assert.equal(links.length, originator === 'codex-tui' ? 0 : 3)
+    assert.ok(links.every(thread => thread === successor))
+    assert.deepEqual(mock.opened,[successor])
+    assert.equal(mock.calls.filter(x => x.method === 'thread/queue/add').length,1)
+  }
+})
+
+test('retry after an unavailable daemon reopens by id only, with no second queue entry', async t => {
+  const root = await home(t)
+  const request = await stopped(root, id, {source:'vscode', originator:'Codex Desktop'})
+  const mock = delivery(root, {daemon:false})
+  const desktop = (...args) => launchDesktop(...args, instant, instant)
+  assert.equal(await transfer(root, request, forbidden, mock.prepare, desktop, instant), 'resume-unconfirmed')
+  const [recovered] = await recoverPending(root, providers)
+  assert.equal(recovered.turn, 'task')
+  assert.equal(recovered.id, id)
+  assert.deepEqual(await recoverPending(root, providers, request.ended), [])
+  const restarted = delivery(root, {daemon:false, standalone:true})
+  restarted.queue.push(...mock.queue)
+  assert.equal(await transfer(root, recovered, forbidden, restarted.prepare, forbidden, instant), 'resumed')
+  assert.deepEqual(restarted.held, [successor])
+  assert.deepEqual(restarted.opened, [successor])
+  assert.equal(restarted.calls.some(c => c.method === 'thread/start' || c.method === 'thread/queue/add'), false)
+  assert.deepEqual(await recoverPending(root, providers), [])
+  assert.equal(mock.calls.filter(x => x.method === 'thread/start').length, 1)
+  assert.equal(mock.calls.filter(x => x.method === 'thread/queue/add').length, 1)
+})
+
+
+test('a second desktop limit proceeds while the first turn still awaits delivery after three failed opens', async t => {
+  const root = await home(t)
+  const first = await stopped(root, id, {source:'vscode', originator:'Codex Desktop'})
+  const mock = delivery(root, {daemon:false})
+  let links = 0
+  const desktop = (...args) => launchDesktop(...args, () => { links++ }, instant)
+  assert.equal(await transfer(root, first, forbidden, mock.prepare, desktop, instant), 'resume-unconfirmed')
+  assert.equal(links, 3)
+  const [waiting] = await recoverPending(root, providers)
+  const file = rolloutFile(root, id)
+  const original = await readFile(file, 'utf8')
+  const second = {...first, startedAt:+time + 1, ended:+time + 500}
+  await appendFile(file, original.slice(original.indexOf('\n') + 1)
+    .replaceAll('"task"', '"second"').replaceAll(time.toISOString(), new Date(second.ended).toISOString()))
+  const prepare = async (_, input) => {
+    assert.equal(input.turn.turn_id, 'second')
+    return {thread:uuid(3), started:false}
+  }
+  const opened = async (home, brief, thread, controls) => {
+    assert.equal(thread, uuid(3))
+    assert.ok(controls.claim())
+    return 'desktop'
+  }
+  assert.equal(await transfer(root, second, forbidden, prepare, opened, instant), 'desktop')
+  assert.deepEqual(await recoverPending(root, providers), [waiting])
+  assert.equal(mock.queue.length, 1)
+})
+
+test('a stop while waiting for the daemon withdraws the existing queue once', async t => {
+  const root = await home(t)
+  const request = await stopped(root)
+  const mock = delivery(root, {daemon:false})
+  const controller = new AbortController()
+  let checks = 0
+  const pause = async () => {
+    if (++checks === 21) controller.abort()
+    assert.ok(checks <= 21)
+  }
+  const status = await transfer(root, {...request, active: () => !controller.signal.aborted, signal:controller.signal},
+    () => 'composer-not-empty', mock.prepare, forbidden, pause)
+  assert.equal(status,'session-changed')
+  assert.deepEqual(mock.opened, [])
+  assert.deepEqual(mock.queue,[])
+  assert.equal(mock.calls.filter(c => c.method === 'thread/queue/delete').length,1)
+  assert.deepEqual(await recoverPending(root, providers), [])
+})
+
+test('two nearby limits use different snapshots and a background successor reads only its own parent', async t => {
+  const root = await home(t)
+  const first = await stopped(root)
+  const second = {...first,startedAt:+time+1,ended:+time+50}
+  const later = await readFile(rolloutFile(root,id),'utf8')
+  await appendFile(rolloutFile(root,id), later.slice(later.indexOf('\n')+1)
+    .replaceAll('"task"','"task-later"').replaceAll(time.toISOString(),new Date(second.ended).toISOString())
+    .replace('修复接续','第二次要求'))
+  const mock = delivery(root)
+  assert.equal(await transfer(root,first,forbidden,mock.prepare,forbidden,instant),'resumed')
+  const link = JSON.parse(await readFile(surfaceFile(root,successor),'utf8'))
+  const saved = path.join(handoffFolder(root,id,link.key),'brief.json')
+  const body = await readFile(saved,'utf8')
+  let next
+  const prepare = async (_,input) => {
+    next = path.join(handoffFolder(root,id,input.key),'brief.json')
+    return {thread:uuid(3),started:false}
+  }
+  assert.equal(await transfer(root,second,() => 'launched',prepare),'launched')
+  assert.notEqual(saved,next)
+  assert.deepEqual(JSON.parse(await readFile(next,'utf8')).user.map(x=>x.text),['修复接续','第二次要求'])
+  assert.equal(await readFile(saved,'utf8'),body)
+  const file = rolloutFile(root,successor)
+  const metaLine = record('session_meta', meta(successor,{source:'vscode',originator:'pirten_guard',cwd:root}))
+  const turn = {turn_id:'chain',model,cwd:root}
+  const history = metaLine + record('event_msg',{type:'task_started',turn_id:'chain'}) + record('turn_context',turn) +
+    user(promptFor(id,saved)) + record('response_item',{type:'function_call_output',output:body}) + record('token_usage_record',{})
+  const failure = record('event_msg',{type:'task_complete',turn_id:'chain',error:{message:limit}})
+  await writeFile(file, history + failure)
+  assert.equal(await cleanupReadBrief(root,successor),'removed')
+  await assert.rejects(readFile(saved),{code:'ENOENT'})
+  assert.ok(await readFile(next,'utf8'))
+  const usage = path.join(root,'usage.jsonl')
+  const observed = []
+  const read = followUsage(usage,item => observed.push(item),undefined,undefined,root)
+  await writeFile(usage,JSON.stringify({...row,agent:'pirten_guard',session:successor,native_session:successor,err:limit})+'\n')
+  await read(+time,providers)
+  assert.equal(observed.length,1)
+  const continued = await readHandoff(root,file,observed[0])
+  assert.deepEqual(continued.brief.user.map(x => x.text),['修复接续'])
+  assert.equal(continued.earlyLimit,false)
+  await writeFile(file, history + user('review ' + 'a'.repeat(40) + '，仓库「test」。') + failure)
+  assert.equal(await readHandoff(root,file,observed[0]),undefined)
+})
+
+test('an old source-only record is reused after upgrading with one task already queued', async t => {
+  const root = await home(t)
+  const request = await stopped(root)
+  const folder = handoffFolder(root,id)
+  await mkdir(folder,{recursive:true})
+  const mock = delivery(root)
+  await writeFile(path.join(folder,'successor.json'), JSON.stringify({thread:successor,turn:'task'}))
+  mock.queue.push({id:'old',threadId:successor,clientUserMessageId:'pirten-'+id,
+    input:[{type:'text',text:promptFor(id,path.join(folder,'brief.json'))}]})
+  assert.equal(await transfer(root,request,() => 'python-missing',mock.prepare,forbidden,instant),'resumed')
+  assert.equal(mock.calls.some(c => c.method === 'thread/queue/add' || c.method === 'thread/start'),false)
+  assert.deepEqual(mock.opened,[successor])
+})
+
+
+test('upgrading while an old handoff is being dequeued does not enqueue it again', async t => {
+  const root = await home(t)
+  const folder = handoffFolder(root, id)
+  const calls = []
+  const open = fakeServers(root, calls)
+  await mkdir(folder, {recursive: true})
+  await prepareSuccessor(['codex'], root, {turn: original, cwd: root}, open)
+  await writeFile(path.join(folder, 'successor.json'), JSON.stringify({thread: successor, turn: 'task'}))
+  const input = {turn: original, brief: {source: id, cwd: root}, surface: 'cli', prompt: promptFor(id, 'brief.json')}
+  const result = await successorFor(root, input, ['codex'], open)
+  assert.equal(result.confirming, true)
+  assert.equal(open.queue.length, 0)
+  await appendFile(rolloutFile(root, successor), user(input.prompt))
+  assert.deepEqual(await successorFor(root, input, ['codex'], open), {thread: successor, started: true})
+  assert.equal(calls.filter(c => c.method === 'thread/queue/add').length, 0)
+})
+
+test('host exit after a link is reclaimed by one worker, and never repeats the original keyboard action', async t => {
+  const root = await home(t)
+  const request = await stopped(root, id, {source:'vscode', originator:'Codex Desktop'})
+  const mock = delivery(root, {daemon:false})
+  const desktop = (...args) => launchDesktop(...args, instant, instant)
+  assert.equal(await transfer(root,request,forbidden,mock.prepare,desktop,instant),'resume-unconfirmed')
+  const {key} = JSON.parse(await readFile(surfaceFile(root,successor),'utf8'))
+  const folder = handoffFolder(root,id,key)
+  const dead = String(spawnSync(process.execPath, ['-e',''], {windowsHide:true}).pid)
+  await writeFile(path.join(folder,'launch.lock'),dead)
+  const [pending] = await recoverPending(root,providers)
+  const restarted = delivery(root, {daemon:false, standalone:true})
+  restarted.queue.push(...mock.queue)
+  const run = () => transfer(root,pending,forbidden,restarted.prepare,forbidden,instant)
+  assert.deepEqual((await Promise.all([run(),run()])).sort(),['duplicate','resumed'])
+  assert.deepEqual(restarted.opened, [successor])
+  assert.equal(restarted.calls.some(c => c.method === 'thread/queue/add'), false)
+  assert.equal(mock.calls.filter(c => c.method === 'thread/queue/add').length,1)
+  assert.deepEqual(await recoverPending(root,providers),[])
+})
+
+test('an empty queue between dequeue and history flush never authorizes a resend', async t => {
+  const root = await home(t)
+  const request = await stopped(root)
+  const mock = delivery(root,{daemon:false})
+  const first = await transfer(root,request,() => 'python-missing',mock.prepare,forbidden,instant)
+  assert.equal(first,'resume-unconfirmed')
+  const item = mock.queue.shift()
+  const [pending] = await recoverPending(root,providers)
+  let pauses = 0
+  const flush = async () => {
+    if (++pauses === 2) await appendFile(rolloutFile(root,successor),user(item.input[0].text))
+  }
+  assert.equal(await transfer(root,pending,forbidden,mock.prepare,forbidden,flush),'resumed')
+  assert.equal(mock.calls.filter(c => c.method === 'thread/queue/add').length,1)
+  assert.equal(mock.calls.filter(c => c.method === 'thread/queue/delete').length,0)
+})
+
+
+test('a thread that stopped before it was written is replaced, not resumed forever', async t => {
+  const root = await home(t)
+  const calls = [], server = fakeServers(root, calls)
+  let interrupted = false
+  const flaky = (cmd, env, run) => server(cmd, env, rpc => run({
+    async call(method, params) {
+      if (!interrupted && method === 'thread/inject_items') {
+        interrupted = true
+        throw new Error('app-server-closed')
+      }
+      return rpc.call(method, params)
+    }
+  }))
+  const input = {turn: original, brief: {source: id, cwd: root}, surface: 'cli', prompt: promptFor(id, 'brief.json')}
+  await mkdir(handoffFolder(root, id), {recursive: true})
+  await assert.rejects(successorFor(root, input, ['codex'], flaky), /app-server-closed/)
+  assert.equal((await successorFor(root, input, ['codex'], flaky)).thread, successor)
+  assert.equal(calls.filter(call => call.method === 'thread/start').length, 2)
+  assert.equal(calls.filter(call => call.method === 'thread/resume' && !call.params.excludeTurns).length, 0)
+  assert.equal(calls.filter(call => call.method === 'thread/queue/add').length, 1)
+})
+
+test('a reloaded thread may call an unset tier default', async t => {
+  const root = await home(t)
+  const open = fakeServers(root, [], {}, {serviceTier: 'default'})
+  assert.equal(await prepareSuccessor(['codex'], root, {turn: {...original, applied: undefined}, cwd: root}, open), successor)
+  const other = fakeServers(root, [], {}, {serviceTier: 'priority'})
+  await assert.rejects(prepareSuccessor(['codex'], root, {turn: {...original, applied: undefined}, cwd: root}, other),
+    /app-server-profile/)
+})
+
+test('a closed app-server after thread/start reuses the saved target on retry', async t => {
+  for (const failedMethod of ['thread/settings/update', 'thread/resume']) {
+    const root = await home(t)
+    const request = await stopped(root)
+    const calls = []
+    const server = fakeServers(root, calls)
+    let interrupted = false
+    const flaky = (cmd, env, run) => server(cmd, env, rpc => run({
+      async call(method, params) {
+        if (!interrupted && method === failedMethod) {
+          interrupted = true
+          throw new Error('app-server-closed')
+        }
+        return rpc.call(method, params)
+      }
+    }))
+    const prepare = (home, input) => successorFor(home, input, ['codex'], flaky)
+    assert.equal(await transfer(root, request, forbidden, prepare), 'app-server-failed')
+    const [pending] = await recoverPending(root, providers)
+    assert.equal(pending.turn, 'task')
+    const folder = handoffFolder(root, id, await turnKey(root, id, 'task'))
+    const target = JSON.parse(await readFile(path.join(folder, 'successor.json'), 'utf8'))
+    assert.equal(target.thread, successor)
+    const deliver = async () => {
+      const entry = server.queue.shift()
+      assert.equal(entry.threadId, successor)
+      await appendFile(rolloutFile(root, successor), user(entry.input[0].text))
+      return 'resumed'
+    }
+    assert.equal(await transfer(root, request, deliver, prepare, forbidden, instant), 'resumed')
+    assert.equal(calls.filter(c => c.method === 'thread/start').length, 1)
+    assert.equal(calls.filter(c => c.method === 'thread/queue/add').length, 1)
+  }
+})
+
+test('delivery uncertainty after the first key keeps the original queue for a delayed receipt', async t => {
+  const root = await home(t)
+  const request = await stopped(root)
+  const mock = delivery(root, {daemon:false})
+  let attempts = 0
+  const launch = async (turn, brief, file, controls) => {
+    attempts++
+    assert.equal(controls.claim(), true)
+    return 'resume-unconfirmed'
+  }
+  const status = await transfer(root, request, launch, mock.prepare, forbidden, instant)
+  assert.equal(status, 'resume-unconfirmed')
+  assert.equal(mock.queue.length, 1)
+  const [pending] = await recoverPending(root, providers)
+  await appendFile(rolloutFile(root,successor), user(mock.queue.shift().input[0].text))
+  assert.equal(await transfer(root,pending,forbidden,mock.prepare,forbidden,instant),'already-continued')
+  assert.equal(mock.calls.filter(c => c.method === 'thread/queue/delete').length, 0)
+  assert.equal(attempts, 1)
+})
+
+
+test('restart after the launch lock but before the first pending file still delivers once', async t => {
+  const root = await home(t)
+  const request = await stopped(root)
+  const folder = handoffFolder(root,id,await turnKey(root,id,'task'))
+  await mkdir(folder,{recursive:true})
+  const dead = String(spawnSync(process.execPath, ['-e',''], {windowsHide:true}).pid)
+  await writeFile(path.join(folder,'launch.lock'),dead)
+  await writeFile(path.join(folder,'launch.unsent'),'')
+  const mock = delivery(root)
+  const run = () => transfer(root,request,forbidden,mock.prepare,forbidden,instant)
+  assert.equal(await run(),'resumed')
+  assert.equal(await run(),'duplicate')
+  assert.equal(mock.calls.filter(c => c.method === 'thread/start').length, 1)
+  assert.equal(mock.calls.filter(c => c.method === 'thread/queue/add').length, 1)
+})
+
+test('a handoff that never reached the queue is submitted once more, only after the thread stayed idle', async t => {
+  for (const [age, ran, expected] of [[0, false, 0], [130_000, true, 0], [130_000, false, 1]]) {
+    const root = await home(t)
+    const calls = [], open = fakeServers(root, calls)
+    let dropped = false
+    const lossy = (cmd, env, run) => open(cmd, env, rpc => run({
+      async call(method, params) {
+        if (!dropped && method === 'thread/queue/add') {
+          dropped = true
+          throw new Error('app-server-timeout')
+        }
+        return rpc.call(method, params)
+      }
+    }))
+    const input = {turn: original, brief: {source: id, cwd: root}, surface: 'cli', prompt: promptFor(id, 'brief.json')}
+    await mkdir(handoffFolder(root, id), {recursive: true})
+    const made = await successorFor(root, input, ['codex'], lossy)
+    assert.equal(made.confirming, true)
+    const saved = path.join(handoffFolder(root, id), 'successor.json')
+    const record_ = JSON.parse(await readFile(saved, 'utf8'))
+    await writeFile(saved, JSON.stringify({...record_, at: Date.now() - age}))
+    if (ran) await appendFile(rolloutFile(root, successor), record('event_msg', {type: 'task_started', turn_id: 'x'}))
+    await made.activate()
+    await made.activate()
+    assert.equal(calls.filter(call => call.method === 'thread/queue/add').length, expected, age + ' ' + ran)
+    if (!expected) continue
+    // Seen queued, then removed by the user: it must not come back.
+    const after = JSON.parse(await readFile(saved, 'utf8'))
+    await writeFile(saved, JSON.stringify({...after, at: Date.now() - age, resubmitted: false}))
+    open.queue.length = 0
+    await made.activate()
+    assert.equal(calls.filter(call => call.method === 'thread/queue/add').length, expected)
+  }
 })

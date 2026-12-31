@@ -52,11 +52,16 @@ class Target:
     cwd: str
     cli: bool
     permissions: dict | None = None
+    # Codex never accepts direct input for a multi-agent v2 sub-agent.
+    direct: bool = True
+
+    @property
+    def shortfall(self):
+        return self.replies < MIN_REPLIES or self.questions < MIN_QUESTIONS or not self.tools or not self.pair
 
     @property
     def needs_review(self):
-        return self.replies <= 100 - REVIEW_HEADROOM and (
-            self.replies < MIN_REPLIES or self.questions < MIN_QUESTIONS or not self.tools or not self.pair)
+        return self.replies <= 100 - REVIEW_HEADROOM and self.shortfall
 
 
 def records(file):
@@ -236,7 +241,7 @@ def summarize(events, thread, index, observation=None):
         elif workspace and workspace.get("cwd") == cwd and workspace.get("permission_profile"):
             permissions = review_permissions(workspace, restored)
     return Target(thread, session, parent, started, latest[2], latest[1], *counts[latest[1]], finished,
-                  cwd, cli, permissions)
+                  cwd, cli, permissions, not (parent and meta.get("multi_agent_version") == "v2"))
 
 
 def workspace_policy(sandbox):
@@ -400,7 +405,9 @@ def review_status(target, record, settings, now):
     if target.replies >= 100:
         return "limit"
     if not target.needs_review:
-        return "complete"
+        return "near-limit" if target.shortfall else "complete"
+    if not target.direct:
+        return "unsupported"
     return "waiting" if now - target.finished < IDLE else "due"
 
 
@@ -591,14 +598,23 @@ def direct_review(rpc, target, prompt, claim, shared=False, file=None):
     if not target.permissions or not file:
         return "settings-unavailable"
     tid = target.thread
-    rpc.call("initialize", {"clientInfo": {"name": "pirten_guard", "version": "1"},
-                            "capabilities": {"experimentalApi": True, "requestAttestation": False}})
-    rpc.notify("initialized", {})
+    try:
+        rpc.call("initialize", {"clientInfo": {"name": "pirten_guard", "version": "1"},
+                                "capabilities": {"experimentalApi": True, "requestAttestation": False}})
+        rpc.notify("initialized", {})
+    except (OSError, ValueError, queue.Empty):
+        if not shared:
+            raise
+        # The writer has no control socket (--no-daemon, Desktop): os error 10050.
+        return "owner-busy"
     if not can_restore(rpc, target):
         return "settings-unavailable"
     if shared:
         thread = rpc.call("thread/read", {"threadId": tid})["thread"]
     else:
+        # Resuming runs queued messages, and the review would join their turn.
+        if rpc.call("thread/queue/list", {"threadId": tid}).get("data"):
+            return "queued-pending"
         result = rpc.call("thread/resume", {"threadId": tid, "excludeTurns": True})
         thread = result["thread"]
     if (thread.get("id") != tid or thread.get("sessionId") != target.session
@@ -719,20 +735,22 @@ def deliver(home, codex, file, target, prompt, claim, current):
     lock = locks / (target.thread + ".lock")
     pid = same_tab.codex_owner(lock)
     # The visible CLI can only be used for an exclusively owned main thread.
-    if pid and target.cli and not target.parent and surface(home, target.thread) != "desktop" \
+    if pid and target.cli and not target.parent and surface(home, target.thread) not in ("desktop", "shared") \
             and same_tab.codex_owner(file) == pid:
         same_tab.kernel.FreeConsole()
-        if not same_tab.kernel.AttachConsole(pid):
+        if same_tab.kernel.AttachConsole(pid):
+            try:
+                def ready():
+                    return current() and same_tab.codex_owner(file) == pid
+                if same_tab.input_status(pid, locks, lock, target.model, ready) or not claim():
+                    return "busy"
+                sent = same_tab.submit(pid, locks, lock, target.model, prompt, ready)
+                return "submitted" if sent else "unconfirmed"
+            finally:
+                same_tab.kernel.FreeConsole()
+        # A CLI successor may now be owned by the daemon, which has no console.
+        if not surface(home, target.thread):
             return "busy"
-        try:
-            def ready():
-                return current() and same_tab.codex_owner(file) == pid
-            if same_tab.input_status(pid, locks, lock, target.model, ready) or not claim():
-                return "busy"
-            sent = same_tab.submit(pid, locks, lock, target.model, prompt, ready)
-            return "submitted" if sent else "unconfirmed"
-        finally:
-            same_tab.kernel.FreeConsole()
     rpc = AppServer(codex, bool(pid))
     try:
         return direct_review(rpc, target, prompt, claim, bool(pid), file)
@@ -787,7 +805,8 @@ def scan(home, folder, settings, cache, now, send, active):
             if not target:
                 # Magpie can append usage after the rollout has stopped changing.
                 continue
-            if target.provider not in providers or target.finished < since or not target.needs_review:
+            if (target.provider not in providers or target.finished < since
+                    or not target.needs_review or not target.direct):
                 cache[tid] = stamp
                 continue
             if now - target.finished < IDLE:
@@ -821,7 +840,7 @@ def scan(home, folder, settings, cache, now, send, active):
                 updates[tid] = status
             if status in ("submitted", "already-sent", "unconfirmed"):
                 cache[tid] = stamp
-            elif status == "no-commit":
+            elif status in ("no-commit", "owner-busy", "queued-pending"):
                 cache["retry", tid] = now + RETRY
             log(tid, status)
             sent += status in ("submitted", "unconfirmed")

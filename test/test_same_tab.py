@@ -5,6 +5,7 @@ import json
 import sqlite3
 import sys
 import unittest
+from contextlib import closing
 from itertools import product
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -1569,6 +1570,21 @@ class ResumeReplay(unittest.TestCase):
                     patch.object(tab, 'send', side_effect=send), patch.dict(tab.os.environ, env, clear=True):
                 return tab.main(saved, MODEL, '【Pirten 自动接续 ' + sid + '】离线回放')
 
+    def test_shared_status_row_keeps_matching_after_subagents_ran(self):
+        sid = "01a2c000-1111-7222-8333-444455556666"
+        with TemporaryDirectory() as folder:
+            home = Path(folder)
+            with closing(sqlite3.connect(home / "state_5.sqlite")) as db:
+                db.execute("CREATE TABLE threads (id TEXT, name TEXT, cwd TEXT, archived INTEGER)")
+                db.execute("INSERT INTO threads VALUES (?, ?, ?, 0)", (sid, "修复支付", "C:\\work"))
+                db.commit()
+            brief = {"source": sid, "cwd": "C:\\work"}
+            row = "  pirten/example xhigh · C:\\work · 修复支付"
+            for suffix, expected in (("", True), (" · Main [default]", True), (" · Ada [explorer]", False)):
+                with self.subTest(suffix=suffix):
+                    frame = (2, [EMPTY], ["", row + suffix, "  ← for agents · ? for shortcuts"])
+                    self.assertEqual(tab.shared_frame(frame, home, brief), expected)
+
     def test_shared_console_search_uses_only_local_codex_rows(self):
         rows = b'"codex.exe","2500","Console"\r\n"other.exe","42"\r\n"CODEX.EXE","35040"\r\n'
         with patch.object(tab.subprocess, 'run', return_value=SimpleNamespace(stdout=rows)) as run:
@@ -1630,6 +1646,15 @@ class ResumeReplay(unittest.TestCase):
                 self.assertEqual(self.sent, ['/resume ' + SUCCESSOR, '\r'][:after])
                 self.assertNotEqual(result, 0)
 
+    def test_sidebar_focus_after_resume_keeps_enter_out_of_the_sidebar(self):
+        def send(pid, text):
+            self.send(pid, text)
+            _, rows, footer = with_sidebar(self.frame)
+            self.frame = (26, rows, footer)
+        with patch.object(tab, "send", side_effect=send):
+            self.assertEqual(self.resume(), tab.HANDOFF_UNCONFIRMED)
+        self.assertEqual(self.sent, ["/resume " + SUCCESSOR])
+
     def test_types_one_command_and_waits_for_the_thread(self):
         self.assertEqual(self.resume(), 0)
         self.assertEqual(self.sent, ["/resume " + SUCCESSOR, "\r"])
@@ -1688,6 +1713,35 @@ class ResumeReplay(unittest.TestCase):
         self.assertEqual(self.sent, [])
         self.claim.assert_not_called()
 
+    def test_welcome_screen_cannot_stand_in_for_the_source_when_the_error_scrolled_out(self):
+        self.frame = (2, ['>_ OpenAI Codex (v0.180.0)', r'C:\work', '', EMPTY], ['', STATUS, WARNING])
+        result = tab.resume_successor(42, self.locks, MODEL, SUCCESSOR, lambda: True,
+                                      'old', brief={'cwd': r'C:\work'})
+        self.assertNotEqual(result, 0)
+        self.assertEqual(self.sent, [])
+        self.claim.assert_not_called()
+
+    def test_resume_waits_for_a_late_echo_without_retyping(self):
+        def delayed(expected=None):
+            if self.sent and self.time < 8:
+                return 3, ['› /res'], ['', STATUS]
+            return self.frame
+        with patch.object(tab, 'screen', side_effect=delayed):
+            self.assertEqual(self.resume(), 0)
+        self.assertEqual(self.sent, ['/resume ' + SUCCESSOR, '\r'])
+
+    def test_wrapped_picker_requires_the_whole_highlighted_session_path(self):
+        lines = ['  Working directory ·', '  resume', '', '› 1. Use session',
+                 r'   directory (C:\My Project\wo', '   rk)', *PICKER_DIRECTORY[5:-1],
+                 '  enter continue · esc use session ·', '  ctrl+c quit']
+        frame = 0, lines[:1], lines[1:]
+        self.assertTrue(tab.resume_picker(frame))
+        self.assertTrue(tab.picker_directory_matches(frame, r'C:\My Project\work'))
+        self.assertFalse(tab.picker_directory_matches(frame, r'C:\My Project\other'))
+        lines[3] = '  1. Use session'
+        lines[6] = '› 2. Use current directory (C:\\work)'
+        self.assertFalse(tab.resume_picker((0, lines[:1], lines[1:])))
+
     def test_enter_waits_for_an_exact_echo(self):
         def mistyped(pid, text):
             self.sent.append(text)
@@ -1702,6 +1756,12 @@ class ResumeReplay(unittest.TestCase):
             self.loaded = False
         with patch.object(tab, "send", side_effect=never):
             self.assertEqual(self.resume(), tab.RESUME_UNCONFIRMED)
+
+    def test_a_known_route_cannot_hide_a_draft_or_control_below_the_prompt(self):
+        for extra in ('› 草稿', 'enter select · esc back', '  • 对话内容', '→ other/model'):
+            self.frame = (2, [ERROR, '', EMPTY], ['', STATUS, extra, WARNING])
+            self.assertNotEqual(self.resume(), 0, extra)
+            self.assertEqual(self.sent, [])
 
     def test_route_status_row_with_hidden_cursor_keeps_the_composer(self):
         # 0.180 shows "provider/model effort · directory · title", which wraps when narrow.
@@ -1720,6 +1780,13 @@ class ResumeReplay(unittest.TestCase):
         self.assertEqual(tab.composer_status((2, [ERROR, "", EMPTY], footer), MODEL, check_error=True), 0)
         self.assertEqual(tab.composer_status((2, [ERROR, "", EMPTY], ["", "other/model · x · y"]), MODEL), tab.WRONG_MODEL)
         self.assertEqual(tab.composer_status((2, [ERROR, "", EMPTY], footer + ["  草稿"]), MODEL), tab.LAYOUT)
+
+    def test_long_title_keeps_the_controls_at_the_bottom(self):
+        footer = ["", "  pirten/example xhigh · C:/work · 【Pirten", "  自动接续", "  任务编号",
+                  "  读取交接文件", "  会话标题", WARNING]
+        for extra, expected in [([], 0), (["› 正在输入"], tab.LAYOUT), (["  草稿"], tab.LAYOUT)]:
+            frame = (2, [ERROR, "", EMPTY], footer + extra)
+            self.assertEqual(tab.composer_status(frame, MODEL, check_error=True), expected)
 
     def test_status_row_that_wraps_after_the_separator(self):
         footer = ["", "  pirten/example xhigh ·", "  ~\\AppData\\work · PG-SRC", "  [[400]]", WARNING]

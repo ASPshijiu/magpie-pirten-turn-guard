@@ -416,6 +416,18 @@ class IdleReview(unittest.TestCase):
         self.run_scan(send=race)
         self.assertFalse(list(self.ledger.iterdir()))
 
+    def test_queued_message_is_never_run_inside_a_review_turn(self):
+        rpc = Mock()
+        config = {"sandbox_mode": "workspace-write", "sandbox_workspace_write": {
+            "exclude_slash_tmp": True, "exclude_tmpdir_env_var": True}}
+        rpc.call.side_effect = [{}, {"config": config}, {"data": [{"id": "q"}]}]
+        claim = Mock(return_value=True)
+        target = analyze(CHILD, *history(CHILD))
+        result = review.direct_review(rpc, target, "review", claim, False, self.folder / "review.jsonl")
+        self.assertEqual(result, "queued-pending")
+        claim.assert_not_called()
+        self.assertNotIn("thread/resume", [call.args[0] for call in rpc.call.call_args_list])
+
     def test_child_direct_input_validates_identity_status_and_target(self):
         target = analyze(CHILD, *history(CHILD))
         thread = dict(id=CHILD, sessionId=ROOT, parentThreadId=ROOT, modelProvider="magpie",
@@ -426,13 +438,16 @@ class IdleReview(unittest.TestCase):
                 rpc = Mock()
                 config = {"sandbox_mode": "workspace-write", "sandbox_workspace_write": {
                     "exclude_slash_tmp": True, "exclude_tmpdir_env_var": True}}
-                rpc.call.side_effect = [{}, {"config": config}, {"thread": {**thread, **update}},
+                queue = [] if shared else [{"data": []}]
+                rpc.call.side_effect = [{}, {"config": config}, *queue, {"thread": {**thread, **update}},
                                         {"data": [{"id": TURN, "status": "completed"}]}, {"turn": {"id": OTHER}}]
                 claim = Mock(return_value=True)
                 result = review.direct_review(rpc, target, "review", claim, shared, self.folder / "review.jsonl")
                 methods = [c.args[0] for c in rpc.call.call_args_list]
-                self.assertEqual(methods[1:3], ["config/read", "thread/read" if shared else "thread/resume"])
-                self.assertNotIn("model", rpc.call.call_args_list[2].args[1])
+                expected = ["config/read", "thread/read"] if shared else [
+                    "config/read", "thread/queue/list", "thread/resume"]
+                self.assertEqual(methods[1:1 + len(expected)], expected)
+                self.assertNotIn("model", rpc.call.call_args_list[len(expected)].args[1])
                 if update:
                     self.assertNotIn("turn/start", methods)
                     claim.assert_not_called()
@@ -512,6 +527,66 @@ class IdleReview(unittest.TestCase):
             self.assertFalse(target.needs_review)
             usage[-1]['agent'] = 'unknown-client'
             self.assertIsNone(analyze(thread, events, usage))
+
+    def test_background_successors_use_their_own_server_for_review(self):
+        target = analyze(ROOT, *history(ROOT))
+        for surface in ("shared", "desktop", "cli"):
+            with self.subTest(surface=surface), patch.object(review, "surface", return_value=surface), \
+                    patch.object(review.same_tab, "codex_owner", return_value=42), \
+                    patch.object(review.same_tab.kernel, "AttachConsole", return_value=False) as attach, \
+                    patch.object(review, "AppServer") as start, patch.object(review, "direct_review") as direct:
+                review.deliver(self.home, ["fake"], self.folder, target, "review", lambda: True, lambda: True)
+                start.assert_called_once_with(["fake"], True)
+                self.assertEqual(direct.call_args.args[1].thread, ROOT)
+                self.assertEqual(attach.called, surface == "cli")
+
+    def test_writer_without_control_socket_waits_and_retries_later(self):
+        self.add(CHILD)
+        started = []
+
+        def unreachable(codex, shared):
+            started.append(shared)
+            rpc = Mock(owned=True)
+            rpc.call.side_effect = ValueError("codex-unavailable")
+            return rpc
+
+        def send(file, target, prompt, claim, current):
+            return review.deliver(self.home, ["fake"], file, target, prompt, claim, current)
+
+        with patch.object(review.same_tab, "codex_owner", return_value=42), \
+                patch.object(review, "AppServer", side_effect=unreachable):
+            for later in (0, 30000, review.RETRY):
+                self.run_scan(TIME + review.IDLE + later, send=send)
+                self.assertEqual(self.tracked()[CHILD]["review"], "owner-busy")
+        self.assertEqual(started, [True, True])
+        self.assertFalse(list(self.ledger.iterdir()))
+        rpc = Mock()
+        rpc.call.side_effect = OSError(22, "closed pipe")
+        target, file = analyze(CHILD, *history(CHILD)), self.folder / "r.jsonl"
+        self.assertEqual(review.direct_review(rpc, target, "review", Mock(), True, file), "owner-busy")
+        with self.assertRaises(OSError):
+            review.direct_review(rpc, target, "review", Mock(), False, file)
+
+    def test_shortfall_near_the_call_limit_is_not_reported_complete(self):
+        for replies, questions, status in ((90, 1, "due"), (91, 1, "near-limit"), (99, 1, "near-limit"),
+                                           (91, 2, "complete"), (100, 1, "limit")):
+            target = analyze(CHILD, *history(CHILD, replies, questions))
+            self.assertEqual(review.review_status(target, {"state": "completed"}, self.settings, TIME + review.IDLE),
+                             status)
+        self.add(CHILD, n=91)
+        self.run_scan()
+        self.assertEqual(self.tracked()[CHILD]["review"], "near-limit")
+        self.assertFalse(self.sent)
+
+    def test_multi_agent_v2_child_is_recorded_but_never_dispatched(self):
+        path = self.add(CHILD)
+        events = list(review.records(path))
+        events[0]["payload"]["multi_agent_version"] = "v2"
+        path.write_text(lines(events), encoding="utf8")
+        os.utime(path, (TIME / 1000, TIME / 1000))
+        self.run_scan()
+        self.assertEqual(self.tracked()[CHILD]["review"], "unsupported")
+        self.assertFalse(self.sent)
 
     def test_locked_child_never_types_in_its_parent(self):
         target = analyze(CHILD, *history(CHILD))

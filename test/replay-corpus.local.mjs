@@ -66,7 +66,8 @@ function checkAttempts() {
     const match = candidate(row, Date.parse(row.t) + Number(row.ms), row.provider)
     if (match) {
       assert.ok(row.status === 400 && row.upstream_status === 400 && row.agent === 'codex' &&
-        !row.kind && row.ep.split(' → ')[0] === '/v1/responses' && match.id === row.session, 'Unexpected handoff candidate')
+        // A rejected compaction ends the turn and is continued too.
+        (!row.kind || (row.kind === 'compact' && match.compact)) && row.ep.split(' → ')[0] === '/v1/responses' && match.id === row.session, 'Unexpected handoff candidate')
     // The plugin's own review requests (agent pirten_guard) are never continued.
     } else if (!row.kind && row.agent === 'codex' && ['turn_limit','context_limit'].includes(event.category) && row.session?.[14] === '7') {
       assert.fail('Missed local limit candidate on route ' + row.route_id)

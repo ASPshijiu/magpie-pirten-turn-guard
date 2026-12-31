@@ -1,13 +1,15 @@
+import { fresh } from '../usage.mjs'
 import { spawnSync } from 'node:child_process'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { appendFile, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
-import { branchPrompt, candidate, cleanupReadBrief, promptFor } from '../handoff.mjs'
+import { branchPrompt, candidate, cleanupReadBrief, promptFor, readHandoff } from '../handoff.mjs'
 import { followUsage, handoffDelay, rescan } from '../pirten.hooks.mjs'
+import { childCandidate } from '../subagent.mjs'
 import { isStopped } from '../stop.mjs'
-import { helperResult, launchHandoff, launchPending, recoverFocus, recoverWaiting, transfer } from '../launch.mjs'
+import { helperResult, launchHandoff, launchPending, recoverFocus, recoverWaiting, transfer, withdrawPending } from '../launch.mjs'
 
 const time = new Date(2026, 0, 1, 12)
 const stamp = time.getTime().toString(16).padStart(12, '0')
@@ -109,8 +111,11 @@ test('restarting around an unknown 400 recovers only a fresh, unsuperseded failu
     await writeFile(usage, rows.map(item => JSON.stringify(item)).join('\n') + '\n')
     return rescan(usage, item => item.blocked, +time - 600000, undefined, providers, now)
   }
-  assert.deepEqual(await recover([row, row, {...row, kind:'collab_spawn'}]), [event])
+  const spawned = {...row, kind:'collab_spawn'}
+  assert.deepEqual(await recover([row, row, spawned]), [event, childCandidate(spawned, +time, row.provider)])
   assert.deepEqual(await recover([row], +time + 61000), [])
+  const limited = {...row, err:limit}
+  assert.deepEqual(await recover([limited, {...row, status:200}]), [candidate(limited, +time, row.provider)])
   for (const patch of [{status:200}, {status:499}, {blocked:true}, {provider:'other'}, {agent:'pirten_guard'}]) {
     assert.deepEqual(await recover([row, {...row, ...patch}]), [])
   }
@@ -372,7 +377,7 @@ test('Upgrading mid-chain removes copied references and injected rules even afte
   }), 'launched')
 })
 
-test('a limit with fewer than three replies stops only the unattended handoff chain', async t => {
+test('limits continue immediately while repeated ordinary errors stop an unattended chain', async t => {
   const {home, file, log} = await fixture(t)
   let saved
   await transfer(home, request, (turn, brief, path) => { saved = path })
@@ -381,13 +386,13 @@ test('a limit with fewer than three replies stops only the unattended handoff ch
   const start = log.replace(id, reader).replace(user('继续检查，不要推送'),
     user(branchPrompt) + reply + user(promptFor(id, saved)))
   const incoming = {...request, id: reader}
-  await writeFile(file.replace(id, reader), start + reply.repeat(2) + ended(limit))
+  await writeFile(file.replace(id, reader), start + reply.repeat(2) + ended('ordinary failure'))
   assert.equal(await transfer(home, incoming, () => assert.fail('unexpected launch')), 'early-limit')
   await writeFile(file.replace(id, reader), start + reply.repeat(2) + ended('unknown'))
   assert.equal(await transfer(home, {...incoming, stopOnRejection:false}, () => assert.fail('loop')), 'early-limit')
   assert.equal(await isStopped(home), false)
   await assert.rejects(readFile(path.join(home, 'pirten-handoff', reader, 'brief.json')), {code:'ENOENT'})
-  await writeFile(file.replace(id, reader), start + reply.repeat(3) + ended(limit))
+  await writeFile(file.replace(id, reader), start + ended(limit))
   assert.equal(await transfer(home, incoming, () => 'launched'), 'launched')
 })
 
@@ -889,4 +894,127 @@ test('Reload can resume only the original unsent focus wait, never a draft, chan
     if (end === 'ready') assert.deepEqual(await recoverFocus(home, providers), [])
     if (end === 'started') await assert.rejects(readFile(unsent), {code:'ENOENT'})
   }
+})
+
+
+test('cold start reads past a busy 256 KB and refuses unrelated records', async t => {
+  const {home} = await fixture(t)
+  const file = path.join(home, 'usage.jsonl')
+  const filler = JSON.stringify({...row, agent:'other', status:200, padding:'x'.repeat(4096)}) + '\n'
+  await writeFile(file, JSON.stringify(row) + '\n' + filler.repeat(90))
+  assert.deepEqual(await rescan(file, () => false, +time-60000, undefined, new Set([row.provider]), +time), [event])
+})
+
+test('a restart consumes old unread rows and restores delayed work without replaying the rest', async t => {
+  const {home} = await fixture(t)
+  const file = path.join(home, 'usage.jsonl')
+  const line = JSON.stringify({...row, kind:'compact', err:'private content'}) + '\n'
+  const received = []
+  const boot = () => followUsage(file, r => received.push(r), undefined, undefined, home, {durable:true})
+  const providers = new Set([row.provider])
+  await writeFile(file, line)
+  await boot()(+time+61000, providers)
+  assert.equal(received.length, 0, 'a fresh installation cannot replay old failures')
+  const next = line.replace(row.t, new Date(+time+62000).toISOString())
+  await appendFile(file, next.slice(0, 34))
+  await boot()(+time+66000, providers)
+  await appendFile(file, next.slice(34))
+  const now = +time+3600000
+  await boot()(now, providers)
+  assert.deepEqual(received.map(r => [r.ended,r.compact]), [[+time+62000,true]])
+  const restarted = boot()
+  await restarted(now+60000, providers)
+  assert.equal(received.length, 2, 'host exited during the configured delay')
+  restarted.complete(received[1])
+  await restarted(now+61000, providers)
+  await boot()(now+62000, providers)
+  assert.equal(received.length, 2)
+  const saved = await readFile(path.join(home,'pirten-handoff','usage-cursor.json'),'utf8')
+  assert.ok(!saved.includes('private content'))
+})
+
+test('a failed read does not commit an offset, and replacing the log cannot splice partial lines', async t => {
+  const {home} = await fixture(t)
+  const file = path.join(home, 'usage.jsonl')
+  const line = JSON.stringify(row) + '\n'
+  const providers = new Set([row.provider])
+  const found = []
+  let busy = false
+  const poll = followUsage(file, req => found.push(req), undefined, () => {
+    if (busy) throw new Error('busy')
+  }, home, {durable:true})
+  await writeFile(file, 'unrelated\n')
+  await poll(+time,providers)
+  await appendFile(file, line + '{"offset":')
+  busy = true
+  await assert.rejects(poll(+time,providers), /busy/)
+  busy = false
+  await poll(+time,providers)
+  assert.deepEqual(found,[event])
+  poll.complete(event)
+  await writeFile(file, JSON.stringify({...row,ms:1000,padding:'a'.repeat(200)})+'\n')
+  await poll(+time+1500,providers)
+  assert.deepEqual(found.map(r=>r.ended),[+time,+time+1000])
+})
+
+
+test('a transient missing writer retries in the original tab only before a key', async () => {
+  for (const claimed of [false, true]) {
+    let calls = 0
+    const options = {singleAttempt:true, current: () => true, claimed: () => claimed && calls > 0}
+    const run = () => ++calls === 1 ? 'terminal-unavailable' : 'resumed'
+    const result = await launchPending({}, {}, '', options, run, async () => {})
+    assert.equal(result, claimed ? 'terminal-unavailable' : 'resumed')
+    assert.equal(calls, claimed ? 1 : 2)
+  }
+})
+
+test('a compaction after Esc or a settings change inherits the latest settings', async t => {
+  const {home, file, log, turn} = await fixture(t)
+  const compact = candidate({...row, kind: 'compact'}, +time, row.provider)
+  const applied = record('event_msg', {type: 'thread_settings_applied', thread_id: id, thread_settings: {
+    model: request.model, approval_policy: 'never', approvals_reviewer: 'user', disabled_plugin_ids: ['p'],
+    active_permission_profile: {id: ':read-only'}, permission_profile: {type: 'managed'}}})
+  await writeFile(file, log + record('event_msg', {type: 'task_started', turn_id: 'second'}) +
+    record('turn_context', {...turn, turn_id: 'second', approvals_reviewer: 'auto_review'}) +
+    record('event_msg', {type: 'turn_aborted', turn_id: 'second'}) + applied +
+    record('event_msg', {type: 'task_started', turn_id: 'compaction'}) +
+    record('event_msg', {type: 'task_complete', turn_id: 'compaction', error: {message: limit}}))
+  const result = await readHandoff(home, file, compact)
+  assert.equal(result.turn.turn_id, 'compaction')
+  assert.equal(result.turn.approval_policy, 'never')
+  assert.deepEqual(result.turn.sandbox_policy, {type: 'read-only'})
+  assert.equal(result.turn.applied.approvals_reviewer, 'user')
+})
+
+test('an old failure is not repeated once its thread has moved on', async t => {
+  const {home, file, log} = await fixture(t)
+  await writeFile(file, log + ended(limit) + user('我手动继续做完了') +
+    record('event_msg', {type: 'task_started', turn_id: 'next'}))
+  const forbidden = () => assert.fail('no continuation')
+  assert.equal(await transfer(home, {...request, queue: true, late: true}, forbidden, forbidden, forbidden), 'continued')
+  const day = 86_400_000
+  assert.deepEqual(fresh([{ended: 0}, {ended: 6 * day}, {ended: 8 * day}], 8 * day + 60_000),
+    [{ended: 6 * day, late: true}, {ended: 8 * day}])
+})
+
+test('switching off withdraws queued handoffs that have not run', async t => {
+  const {home} = await fixture(t)
+  const folder = path.join(home, 'pirten-handoff', id + '.' + 'a'.repeat(24))
+  await mkdir(folder, {recursive: true})
+  await writeFile(path.join(folder, 'pending.json'), JSON.stringify({provider: 'pirten'}))
+  await writeFile(path.join(folder, 'successor.json'), JSON.stringify({thread: id, turn: 'task'}))
+  const deleted = []
+  const open = async (codex, env, work) => work({async call(method, params) {
+    if (method === 'thread/queue/list') return {data: [{id: 'q', clientUserMessageId: 'pirten-' + id,
+      input: [{text: promptFor(id, 'brief.json')}]}]}
+    deleted.push(params.queuedSubmissionId)
+    return {}
+  }})
+  const codex = async () => ['codex']
+  assert.equal(await withdrawPending(home, codex, provider => provider === 'pirten', open), 0)
+  assert.equal(await withdrawPending(home, codex, () => false, open), 1)
+  assert.deepEqual(deleted, ['q'])
+  await assert.rejects(readFile(path.join(folder, 'pending.json')), {code: 'ENOENT'})
+  assert.equal(JSON.parse(await readFile(path.join(folder, 'successor.json'), 'utf8')).cancelled, true)
 })

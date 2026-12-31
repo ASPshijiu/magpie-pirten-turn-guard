@@ -1,14 +1,16 @@
-import { createReadStream, statSync } from 'node:fs'
-import { open } from 'node:fs/promises'
+import { createReadStream, existsSync, readFileSync, rmSync } from 'node:fs'
 import { spawn } from 'node:child_process'
 import { createInterface } from 'node:readline'
 import { fileURLToPath } from 'node:url'
 import os from 'node:os'
 import path from 'node:path'
-import { candidate, cleanupReadBrief, findRollout, isLocalCodexUsage, selectedProviders, threadSurface } from './handoff.mjs'
-import { findCodex, recoverFocus, transfer } from './launch.mjs'
+import { cleanupReadBrief, findRollout, selectedProviders, threadSurface } from './handoff.mjs'
+import { cursorFile, followUsage, fresh, requestKey } from './usage.mjs'
+export { followUsage, rescan } from './usage.mjs'
+import { findCodex, recoverFocus, recoverPending, transfer, withdrawPending } from './launch.mjs'
 import { findDesktopCodex } from './successor.mjs'
 import { startStatus } from './runtime.mjs'
+import { continueSubagents, withdrawSubagents } from './subagent.mjs'
 import { isStopped, recordStop, supplierStop } from './stop.mjs'
 
 const home = process.env.CODEX_HOME || path.join(os.homedir(), '.codex')
@@ -20,55 +22,6 @@ function logError(error) {
   console.warn('[pirten-handoff]', /^[a-zA-Z_-]+$/.test(code) ? code : 'read-error')
 }
 
-// Start at EOF on the first live request. The usage file is appended at response time.
-// No request or response is modified. The watcher stops when traffic goes idle.
-export function followUsage(file, consume, onSuccess, onFailure) {
-  let offset = 0
-  try { offset = statSync(file).size } catch (error) {
-    if (error.code !== 'ENOENT') throw error
-  }
-  let fragment = Buffer.alloc(0)
-  return async function readNew(now, provider) {
-    let handle
-    try { handle = await open(file, 'r') } catch (error) {
-      if (error.code === 'ENOENT') return
-      throw error
-    }
-    try {
-      const { size } = await handle.stat()
-      if (size < offset) {
-        offset = 0
-        fragment = Buffer.alloc(0)
-      }
-      if (size === offset) return
-      const chunk = Buffer.alloc(Math.min(size - offset, 1024 * 1024))
-      const { bytesRead } = await handle.read(chunk, 0, chunk.length, offset)
-      offset += bytesRead
-      const data = Buffer.concat([fragment, chunk.subarray(0, bytesRead)])
-      const boundary = data.lastIndexOf(10) + 1
-      fragment = Buffer.from(data.subarray(boundary))
-      for (const line of data.subarray(0, boundary).toString('utf8').split('\n')) {
-        if (!line.trim()) continue
-        let row
-        try { row = JSON.parse(line) } catch { continue }
-        const selected = provider instanceof Set ? (provider.has(row?.provider) && row.provider) : provider
-        // Judge a rejection before this row can schedule another continuation.
-        if (row?.status >= 400 && await onFailure?.(row)) continue
-        const request = candidate(row, now, selected)
-        if (request) consume(request)
-        // A routed handoff can finish reading its brief on a different provider.
-        if (row?.status === 200 && !row.kind && isLocalCodexUsage(row)) {
-          onSuccess?.(row.session)
-        }
-      }
-    } finally {
-      await handle.close()
-    }
-  }
-}
-
-// Separate lifetime: the limit watcher goes idle after 20 minutes, before
-// the first 30-minute review would ever be due.
 export function reviewScheduler(start, every = setInterval, cancel = clearInterval) {
   let timer, since, child, ready
   function tick() {
@@ -167,12 +120,21 @@ export function reviewLauncher(launch, lookup = findCodex, bundled = findDesktop
   }
 }
 
-const review = reviewScheduler(reviewLauncher(codex =>
+const startReview = reviewLauncher(codex =>
   spawn(python, ['-3', '-I', '-B', idleHelper, ...codex],
     {windowsHide: true, shell: false, stdio: ['pipe', 'pipe', 'ignore']}), findCodex, findDesktopCodex,
-  found => { observed.reviewAvailable = found; refreshStatus?.() }))
+  found => { observed.reviewAvailable = found; refreshStatus?.() })
 
-let timer, until, settings, recovering
+const review = reviewScheduler(() => {
+  if (!existsSync(python)) {
+    observed.reviewAvailable = 'python-missing'
+    return
+  }
+  if (observed.reviewAvailable === 'python-missing') delete observed.reviewAvailable
+  return startReview()
+})
+
+let timer, settings, watcher
 const pending = new Map()
 const running = new Map()
 const checked = new Set()
@@ -209,28 +171,36 @@ export function handoffDelay(ended, seconds, now = Date.now()) {
 
 function schedule(request) {
   if (!settings.enabled || !settings.providers.has(request.provider)) return
-  const prior = running.get(request.id)
-  if (prior && prior.ended >= request.ended) return
-  if (prior) prior.controller.abort()
-  clearTimeout(pending.get(request.id))
+  // A different turn in the same source session can fail while this one is
+  // still opening. The on-disk turn lock also deduplicates across hosts.
+  const key = requestKey(request)
+  const origin = watcher
+  if (pending.has(key) || running.has(key)) return
+  const delay = request.retry ? Math.min(60000, 5000 * request.retry) : handoffDelay(request.ended, settings.delaySeconds)
   const task = setTimeout(async () => {
-    // Wait for the previous turn to release its launch.lock. A second 400
-    // from a real follow-up must not be lost as a duplicate.
-    if (prior?.done) await prior.done.catch(() => {}) // logged by the original job
-    if (pending.get(request.id) !== task) return
-    pending.delete(request.id)
-    if (!settings.enabled || !settings.providers.has(request.provider)) return
-    const job = { ended: request.ended, controller: new AbortController(), provider: request.provider }
-    running.set(request.id, job)
+    if (pending.get(key) !== task) return
+    pending.delete(key)
+    if (!settings.enabled || !settings.providers.has(request.provider)) {
+      origin?.complete(request)
+      return
+    }
+    const job = {controller: new AbortController(), provider: request.provider}
+    running.set(key, job)
+    let retry = false
     try {
       if (settings.stopOnRejection && await isStopped(home, settings.resumeAfterStop)) {
         console.info('[pirten-handoff]', request.id.slice(0, 8), 'stopped-after-rejection')
         return
       }
-      job.done = transfer(home, { ...request, signal: job.controller.signal,
-        resumeAfterStop: settings.resumeAfterStop, stopOnRejection: settings.stopOnRejection,
-        active: () => !job.controller.signal.aborted && settings.enabled && settings.providers.has(request.provider) })
-      const status = await job.done
+      const status = request.child
+        ? await continueSubagents(home, request, {signal: job.controller.signal,
+          codex: findCodex() || await findDesktopCodex(),
+          allowed: async () => settings.enabled && settings.providers.has(request.provider) &&
+            !(settings.stopOnRejection && await isStopped(home, settings.resumeAfterStop))})
+        : await transfer(home, { ...request, signal: job.controller.signal,
+          resumeAfterStop: settings.resumeAfterStop, stopOnRejection: settings.stopOnRejection,
+          active: () => !job.controller.signal.aborted && settings.enabled && settings.providers.has(request.provider) })
+      retry = status === 'app-server-failed' || status === 'subagent-waiting'
       if (request.id === recentSession && ['app-server-profile', 'app-server-failed', 'resumed', 'desktop', 'desktop-not-opened',
         'early-limit', 'resume-unconfirmed', 'same-tab-not-ready'].includes(status)) {
         observed.delivery = status
@@ -239,11 +209,15 @@ function schedule(request) {
       console.info('[pirten-handoff]', request.id.slice(0, 8), status)
     } catch (error) {
       logError(error)
+      // A passing I/O error must not drop the failure from the cursor.
+      retry = (request.retry || 0) < 5
     } finally {
-      if (running.get(request.id) === job) running.delete(request.id)
+      running.delete(key)
+      if (retry && !job.controller.signal.aborted) schedule({...request, retry: (request.retry || 0) + 1})
+      else origin?.complete(request)
     }
-  }, handoffDelay(request.ended, settings.delaySeconds))
-  pending.set(request.id, task)
+  }, delay)
+  pending.set(key, task)
 }
 
 async function judge(row) {
@@ -257,48 +231,32 @@ async function judge(row) {
   try {
     if (await isStopped(home, settings.resumeAfterStop)) return true
     await recordStop(home, rejection)
+    cancelQueued()
     refreshStatus?.()
     console.warn('[pirten-handoff]', rejection.session.slice(0, 8), 'stopped-after-rejection', rejection.category)
   } catch (error) { logError(error) }
   return true
 }
 
-// On restart, recover a recent upstream failure only when it is still the
-// latest request in that thread. A success or cancellation supersedes it.
-export async function rescan(file, judgeRow, since, limit = 256 * 1024, providers = new Set(), now = Date.now()) {
-  const recent = new Map()
-  let handle
-  try { handle = await open(file, 'r') } catch (error) {
-    if (error.code === 'ENOENT') return []
-    throw error
-  }
-  try {
-    const { size } = await handle.stat()
-    const chunk = Buffer.alloc(Math.min(size, limit))
-    await handle.read(chunk, 0, chunk.length, size - chunk.length)
-    for (const line of chunk.toString('utf8').split('\n')) {
-      let row
-      try { row = JSON.parse(line) } catch { continue }
-      if (!(Date.parse(row?.t) + Number(row?.ms) > since)) continue
-      const blocked = row.status >= 400 && await judgeRow(row)
-      if (row.kind || !isLocalCodexUsage(row, {includeGuard:true})) continue
-      recent.delete(row.session)
-      if (blocked || !providers.has(row.provider)) continue
-      const request = candidate(row, now, row.provider)
-      if (request) recent.set(row.session, request)
-    }
-    return [...recent.values()]
-  } finally {
-    await handle.close()
-  }
+// Messages already queued on a root must not run after a pause or a switch-off.
+// `keep` says which suppliers' queued messages may still run.
+let swept = false
+function cancelQueued(keep = () => false) {
+  let found
+  const codex = () => found ??= Promise.resolve(findCodex() || findDesktopCodex())
+  void (async () => {
+    await withdrawPending(home, codex, keep)
+    await withdrawSubagents(home, codex, keep)
+  })().catch(logError)
 }
 
 function stop() {
   const wasRunning = Boolean(timer)
-  recovering = undefined
+  watcher = undefined
   clearInterval(timer)
   timer = undefined
   if (wasRunning) refreshStatus?.()
+  try { rmSync(cursorFile(home), {force:true}) } catch (error) { logError(error) }
   for (const task of pending.values()) clearTimeout(task)
   pending.clear()
   for (const job of running.values()) job.controller.abort()
@@ -313,62 +271,72 @@ export function onRequest(_body, ctx) {
     review(ctx.options)
     if (ctx.session && !ctx.kind) void observe(ctx.session).catch(logError)
   }
-  // A new turn takes priority over a delayed transfer, even if the new turn
-  // goes to a different model and hasn't appeared in the usage log yet.
-  if (ctx.session && !ctx.kind) {
-    recovering?.add(ctx.session)
-    clearTimeout(pending.get(ctx.session))
-    pending.delete(ctx.session)
-    const job = running.get(ctx.session)
-    if (job) job.controller.abort()
-  }
-  const providers = selectedProviders(ctx.options)
+  configure(ctx.options)
+}
+
+function configure(options) {
+  const providers = selectedProviders(options)
   settings = {
     providers,
-    delaySeconds: ctx.options?.delaySeconds,
-    enabled: ctx.options?.enabled !== false,
-    stopOnRejection: ctx.options?.stopOnRejection !== false,
-    resumeAfterStop: ctx.options?.resumeAfterStop
+    delaySeconds: options?.delaySeconds,
+    enabled: options?.enabled !== false,
+    stopOnRejection: options?.stopOnRejection !== false,
+    resumeAfterStop: options?.resumeAfterStop
   }
   for (const job of running.values()) if (!providers.has(job.provider)) job.controller.abort()
-  if (!providers.size || !settings.enabled) {
+  const off = !providers.size || !settings.enabled
+  // Magpie restarts the host on a settings change, so this process may have
+  // never watched. Sweep once at its first configuration as well.
+  if (off ? !swept || timer : !swept) cancelQueued(off ? undefined : provider => providers.has(provider))
+  swept = true
+  if (off) {
     stop()
     return
   }
-  until = Date.now() + 1200000
-  // Adding or removing a supplier must not cancel another supplier's wait;
-  // each job checks the current selection itself.
   if (timer) return
-  try {
-    const readNew = followUsage(usage, schedule, scheduleCleanup, judge)
-    const active = new Set(ctx.kind ? [] : [ctx.session])
-    recovering = active
-    const since = Math.max(Date.now() - 600_000, Number(settings.resumeAfterStop) || 0)
-    void rescan(usage, judge, since, undefined, providers).catch(logError).then(async (recent = []) => {
-      // The saved focus wait pins the original writer. Prefer it over a
-      // simultaneous discovery of the same failure in the usage log.
-      const requests = [...await recoverFocus(home, providers), ...recent]
-      if (recovering !== active) return
-      for (const request of requests) {
-        if (!active.has(request.id) && !pending.has(request.id) && !running.has(request.id)) schedule(request)
+  // A response is appended on completion. Stopping this timer based on the
+  // request's start time drops long-running turns with no intervening request.
+  const read = followUsage(usage, schedule, scheduleCleanup, judge, home, {durable:true})
+  watcher = read
+  let busy = false, restored = false
+  async function tick() {
+    if (busy || watcher !== read) return
+    busy = true
+    try {
+      if (!restored) {
+        const requests = [...await recoverFocus(home, settings.providers),
+          ...fresh(await recoverPending(home, settings.providers, settings.resumeAfterStop))]
+        if (watcher !== read) return
+        for (const request of requests) schedule(request)
+        restored = true
       }
-    }).catch(logError).finally(() => {
-      if (recovering === active) recovering = undefined
-    })
-    let busy = false
-    timer = setInterval(async () => {
-      if (busy) return
-      busy = true
-      try {
-        // Read once more before going idle: the machine may have slept past the deadline.
-        await readNew(Date.now(), settings.providers)
-        if (Date.now() > until && !pending.size && !running.size) stop()
-      } catch (error) { logError(error) }
-      finally { busy = false }
-    }, 1000)
-    timer.unref()
-    refreshStatus?.()
-  } catch (error) {
-    logError(error)
+      await read(Date.now(), settings.providers, Number(settings.resumeAfterStop) || 0)
+    } catch (error) { logError(error) }
+    finally { busy = false }
   }
+  timer = setInterval(tick, 1000)
+  timer.unref()
+  refreshStatus?.()
+  void tick()
+}
+
+// When Magpie reloads its Bun host there may be no next request. Use the
+// installed plugin's own saved options, never defaults from another plugin.
+export function installedOptions(plugins, folder) {
+  const name = 'github:jliushi/magpie-pirten-turn-guard'
+  const plugin = plugins?.find(item => {
+    if (typeof item?.spec !== 'string') return false
+    const spec = item.spec.toLowerCase()
+    return spec === name || (path.isAbsolute(spec) && path.resolve(spec) === path.resolve(folder.toLowerCase()))
+  })
+  if (plugin && !plugin.off && !plugin.disabled) return plugin.options
+}
+
+if (refreshStatus) {
+  try {
+    const config = path.join(path.dirname(usage), 'plugins.json')
+    const {plugins} = JSON.parse(readFileSync(config, 'utf8').replace(/^\uFEFF/, ''))
+    const options = installedOptions(plugins, fileURLToPath(new URL('.', import.meta.url)))
+    if (options) configure(options)
+  } catch (error) { logError(error) }
 }

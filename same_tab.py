@@ -301,6 +301,8 @@ def status_rows(lines):
     wrapped = False
     for line in lines:
         text = line.strip()
+        if text.startswith(("›", "■", "•", "enter ")):
+            return False
         if MODEL_STATUS.fullmatch(text):
             wrapped = True
         elif not text:
@@ -335,8 +337,18 @@ def wrapped_status(footer):
         if not line.strip():
             break
         block.append(line)
-    return (len(block) == sum(bool(line.strip()) for line in footer) and len(block) <= 4
-            and len(list(status_heads(block))) < len(block) and status_rows(block))
+    if not block or len(block) != sum(bool(line.strip()) for line in footer):
+        return False
+    # Long titles may wrap over any number of lines. The shortcut or warning
+    # closes that title. Text after those controls is outside the footer.
+    if not MODEL_STATUS.fullmatch(block[0].strip()):
+        return False
+    for index, line in enumerate(block[1:], 1):
+        if line.lstrip().startswith(("›", "■", "→", "enter ")):
+            return False
+        if "? for shortcuts" in line or "f2 to view" in line or line.strip() == "← for agents":
+            return index > 1 and all(known_status_row(row) for row in block[index:])
+    return False
 
 
 def parked_composer(x, rows, footer, expected=None):
@@ -494,6 +506,8 @@ def composer_status(frame, model, expected=None, check_error=False, *, verified=
     if x < 0:
         return NOT_FOCUSED
     if expected is None:
+        if check_error and any(line.lstrip().startswith(("›", "■", "•", "enter ")) for line in footer):
+            return LAYOUT
         prompt = rows[-1]
         if prompt.strip() != "› Ask Codex to do anything":
             # A blank row during repaint is not a draft. The preflight also
@@ -506,6 +520,9 @@ def composer_status(frame, model, expected=None, check_error=False, *, verified=
         if check_error and not error_visible(rows):
             # A long error may scroll entirely out of view. Only a verified
             # source writer with an idle Codex footer can use this fallback.
+            # /new can leave the previous writer alive on the welcome page.
+            if any(line.lstrip().startswith(">_ OpenAI Codex") for line in rows):
+                return NO_LIMIT
             if not verified or not any(line.strip() for line in footer) or not status_rows(footer):
                 return NO_LIMIT
         return 0
@@ -1010,7 +1027,9 @@ def finish_replacement(pid, locks, new_lock, model, prompt, question, marker=Non
 
 def resume_echoed(frame, command):
     """The composer holds exactly the command, with only status rows below it."""
-    _, rows, footer = conversation(frame)
+    x, rows, footer = conversation(frame)
+    if x < 0 or not rows:
+        return False
     lines = rows + footer
     start = next((i for i in reversed(range(len(lines))) if lines[i].lstrip().startswith("› ")), None)
     if start is None:
@@ -1019,15 +1038,33 @@ def resume_echoed(frame, command):
     while end < len(lines) and lines[end].strip():
         end += 1
     typed = lines[start].lstrip()[2:] + "".join(lines[start + 1:end])
-    return "".join(typed.split()) == "".join(command.split()) and status_rows(lines[end:])
+    return start < len(rows) <= end and "".join(typed.split()) == "".join(command.split()) and status_rows(lines[end:])
+
+
+def picker_path(frame):
+    """Read just the highlighted session directory, including narrow pane wraps."""
+    x, rows, footer = conversation(frame)
+    if x < 0:
+        return None
+    lines = [row.strip() for row in rows + footer if row.strip()]
+    if sum(line.startswith("›") for line in lines) != 1:
+        return None
+    text = " ".join(lines)
+    if "Working directory · resume" not in text or not re.search(
+            r"enter continue · esc use session · ctrl\+c quit$", text):
+        return None
+    start = next(i for i, line in enumerate(lines) if line.startswith("›"))
+    end = next((i for i in range(start + 1, len(lines)) if lines[i].startswith("2. ")), None)
+    if end is None:
+        return None
+    # Join path fragments without inserting whitespace in a split component.
+    option = "\n".join(lines[start:end])
+    selected = re.fullmatch(r"›\s+1\.\s+Use\s+session\s+directory\s+\((.+)\)", option, re.S)
+    return selected[1].replace("\n", "") if selected else None
 
 
 def resume_picker(frame):
-    """Only confirm /resume's directory question with the session directory highlighted."""
-    _, rows, footer = conversation(frame)
-    lines = [" ".join(row.split()) for row in rows + footer if row.strip()]
-    return (bool(lines) and lines[-1].startswith("enter continue") and "Working directory · resume" in lines
-            and any(line.startswith("› 1. Use session directory (") for line in lines))
+    return picker_path(frame) is not None
 
 
 def codex_pids():
@@ -1071,6 +1108,10 @@ def shared_frame(frame, home, brief):
             parts.append(text)
     # A wrapped status field can lose a space or be split in the middle of a word.
     fields = [field.strip() for field in "".join(parts).split("·")]
+    # After subagents ran, the main view ends with its agent label. Another
+    # label means a subagent is on screen, which stays a mismatch.
+    if len(fields) > 1 and re.fullmatch(r"Main ?\[[\w-]+\]", fields[-1]):
+        fields.pop()
     sid = brief["source"]
     cwd = status_path(brief["cwd"])
     paths = [field for field in fields
@@ -1130,12 +1171,8 @@ def shared_console(home, brief):
 
 
 def picker_directory_matches(frame, cwd):
-    _, rows, footer = conversation(frame)
-    for line in rows + footer:
-        entry = re.fullmatch(r"› 1\. Use session directory \((.+)\)", line.strip())
-        if entry:
-            return status_path(entry[1]) == status_path(cwd)
-    return False
+    shown = picker_path(frame)
+    return bool(shown) and status_path(shown) == status_path(cwd)
 
 
 def resume_successor(pid, locks, model, successor, current, source=None, *, daemon=None, brief=None):
@@ -1166,11 +1203,16 @@ def resume_successor(pid, locks, model, successor, current, source=None, *, daem
     status = composer_status(frame, model, check_error=True, verified=bool(source))
     if status:
         return status
-    if not claim_typing():
+    if delivery_cancelled() or not claim_typing():
         return CHANGED
     command = "/resume " + successor
     send(pid, command)
-    if not wait_for(lambda: resume_echoed(screen(command), command), 6):
+    def echoed():
+        if delivery_cancelled() or not attached(pid):
+            return CHANGED
+        return resume_echoed(screen(command), command)
+
+    if wait_for(echoed, 30) is not True:
         return HANDOFF_UNCONFIRMED
     time.sleep(0.25)
     if not current():
@@ -1189,7 +1231,7 @@ def resume_successor(pid, locks, model, successor, current, source=None, *, daem
             return CHANGED
         if not confirmed and attached(pid) and resume_picker(screen()):
             time.sleep(0.15)
-            needs_directory = daemon or (source and shared_process(pid, locks, source))
+            needs_directory = source or daemon
             if not current():
                 return CHANGED
             choice = screen()
@@ -1329,7 +1371,9 @@ def report_frame(pid, model, reason):
 
 
 def main(saved, model, prompt, question=None):
-    sid = saved.parent.name
+    sid, separator, key = saved.parent.name.partition(".")
+    if separator and not re.fullmatch(r"[0-9a-f]{24}", key):
+        return BUSY
     if not UUID.fullmatch(sid) or saved.name != "brief.json" or saved.parents[1].name != "pirten-handoff":
         return BUSY
     if not prompt.startswith("【Pirten 自动接续 " + sid + "】") or any(c in prompt for c in "\r\n\x00"):

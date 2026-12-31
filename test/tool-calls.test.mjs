@@ -118,3 +118,18 @@ test('long numbers and decimals survive without JSON.rawJSON, which the Magpie e
     JSON.rawJSON = rawJSON
   }
 })
+
+test('opted-in call and reply rewriting also masks inline keys in new sessions', () => {
+  const key = ['sk', 'Qm9x7Kp2Lr8Vt4Nw6Zb3'].join('-')
+  const current = {...context, session:'01b00000-0000-7000-8000-000000000001'}
+  const asked = {...current, options:{...context.options, rewriteToolCalls:true, rewriteReplies:true}}
+  const input = () => [{type:'function_call', call_id:'a', arguments:JSON.stringify({cmd:'login --key ' + key})},
+    {type:'custom_tool_call', input:'echo ' + key}, {role:'assistant', content:'use ' + key}]
+  const kept = {input:input()}
+  assert.equal(onProvider(kept, current), undefined)
+  const body = {input:input()}
+  assert.ok(onProvider(body, asked))
+  assert.ok(!JSON.stringify(body).includes(key))
+  assert.equal(typeof JSON.parse(body.input[0].arguments).cmd, 'string')
+  assert.equal(onProvider(body, asked), undefined)
+})
