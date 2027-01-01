@@ -33,7 +33,7 @@ export function isLocalCodexUsage(row, target, desktop = false) {
 }
 
 export function isCli(meta, id) {
-  return meta?.id === id && meta.source === 'cli' && meta.originator === 'codex-tui' &&
+  return meta?.id === id && meta.source === 'cli' && ['codex-tui', 'codex_cli_rs'].includes(meta.originator) &&
     meta.model_provider === 'magpie' && (!meta.thread_source || meta.thread_source === 'user')
 }
 
@@ -42,7 +42,7 @@ export function isCli(meta, id) {
 export function sessionSurface(meta, id, mac = false) {
   if (meta?.id !== id || (meta.model_provider !== 'magpie' && !(mac && meta.model_provider === 'openai' && meta.source === 'vscode')) ||
       (meta.thread_source && meta.thread_source !== 'user')) return
-  if (meta.source === 'cli' && meta.originator === 'codex-tui') return 'cli'
+  if (isCli(meta, id)) return 'cli'
   if (meta.source !== 'vscode') return
   if (!mac && meta.originator === 'codex-tui') return 'shared'
   if (meta.originator === 'Codex Desktop' || meta.originator === 'codex_work_desktop') return 'desktop'
@@ -293,7 +293,7 @@ function messageText(item) {
 // Codex supplies fresh project instructions and environment for the new thread.
 // Filter individual parts so a real request in the same record survives.
 // Also this plugin's own note after restarting a cut-off background turn.
-const context = /^(?:# AGENTS\.md instructions(?: for |\s*<INSTRUCTIONS>)|<environment_context>|<turn_aborted>|<subagent_notification>|<external_browser_tabs|<codex_internal_context\b|【Pirten 接续恢复】)/
+const context = /^(?:# AGENTS\.md instructions(?: for |\s*<INSTRUCTIONS>)|<environment_context>|<turn_aborted>|<subagent_notification>|<external_browser_tabs|<in-app-browser-context\b|<codex_internal_context\b|【Pirten 接续恢复】)/
 export function userText(item) {
   return messageText({ content: item.content.filter(part => !context.test(part.text?.trimStart() || '')) })
 }
@@ -459,6 +459,7 @@ export async function cleanupReadBrief(home, reader, target, onReceipt) {
     const p = record.payload
     if (record.type === 'session_meta') {
       meta = p
+      if (target === 'codexhost' && isCli(meta, reader)) target = 'cli'
       if (target === 'desktop') {
         if (meta.originator !== 'pirten_guard' || await threadSurface(home,meta,reader,true) !== 'desktop') return 'unrelated'
       } else if (!matchesSession(meta, reader, target)) return 'unrelated'
@@ -667,7 +668,7 @@ export async function readHandoff(home, file, request) {
   const version = await stat(file)
   const mac = request.target === 'codexhost' || request.target === 'belay'
   const hash = mac ? createHash('sha256') : undefined
-  const desktopQuestions = new Set()
+  const pendingQuestions = new Set()
   const goal = { triggered: false, updated: false }
   // A Host may still list unanswered async questions from earlier turns.
   // Keep only their call IDs in memory, never the tool arguments or answers.
@@ -775,7 +776,11 @@ export async function readHandoff(home, file, request) {
           surface = request.target
         } else {
           surface = await threadSurface(home, meta, request.id, mac)
-          if (mac && !(request.target === 'codexhost' && request.desktop && surface === 'desktop')) return
+          if (mac) {
+            if (request.target !== 'codexhost') return
+            const supported = (surface === 'desktop' && request.desktop) || (surface === 'cli' && request.cli)
+            if (!supported) return
+          }
         }
         if (!surface || (request.desktopOnly && surface !== 'desktop')) return
         continue
@@ -886,7 +891,7 @@ export async function readHandoff(home, file, request) {
       }
       if (record.type === 'token_usage_record' && p.turn_id === started &&
           (goal.triggered || goal.updated)) goalResponse = true
-      if ((!mac || surface==='desktop') && record.type === 'event_msg' && bookkeeping.has(p.type)) continue
+      if ((!mac || surface === 'desktop' || surface === 'cli') && record.type === 'event_msg' && bookkeeping.has(p.type)) continue
       end = record.type === 'event_msg' && p.type === 'task_complete' ? record : undefined
       if (record.type !== 'response_item') continue
       if (mac && p.type === 'message' && p.role === 'developer') {
@@ -905,12 +910,12 @@ export async function readHandoff(home, file, request) {
       if (p.type === 'message' && p.role === 'user') {
         const text = userText(p)
         if (text) idleReview = idleReviewPrompt.test(text)
-        if (mac && surface==='desktop' && text.startsWith('<send_user_message_question_reply>')) {
+        if (mac && (surface === 'desktop' || surface === 'cli') && text.startsWith('<send_user_message_question_reply>')) {
           try {
             const replies=JSON.parse(text.slice(text.indexOf('>')+1,text.lastIndexOf('</')))
             for (const answer of replies) {
               const [name,id]=JSON.parse(answer.questionItemId)
-              if(name==='request_user_input_async' && answer.answer) desktopQuestions.delete(id)
+              if(name==='request_user_input_async' && answer.answer) pendingQuestions.delete(id)
             }
           } catch { /* 无法核对的问题继续保留。 */ }
         }
@@ -954,7 +959,7 @@ export async function readHandoff(home, file, request) {
       }
       if (['custom_tool_call', 'function_call'].includes(p.type)) {
         if (request.target === 'codexhost' && p.name === 'request_user_input_async') {
-          if (surface==='desktop') desktopQuestions.add(p.call_id)
+          if (surface === 'desktop' || surface === 'cli') pendingQuestions.add(p.call_id)
           if (typeof p.call_id === 'string' && p.call_id) questionCalls.push(p.call_id)
           continue
         }
@@ -976,6 +981,7 @@ export async function readHandoff(home, file, request) {
   if (mac) {
     if (unreadable) return
     if (inherited()) turn = {...latestChoice(), turn_id: started}
+    if (surface === 'cli' && !isModelRoute(turn?.model)) return
     if (request.kind==='other400' && (!end?.payload.error || !Number.isFinite(request.startedAt) ||
         !(turnStart<=request.ended) || Date.parse(end.timestamp)<request.startedAt || unsafeFailure(error))) return
     const expectedError = handoffError(error,request.kind)
@@ -1047,9 +1053,12 @@ export async function readHandoff(home, file, request) {
       reasoning_effort: turn.effort === undefined ? applied.reasoning_effort : turn.effort}
   }
   if (!mac) return { brief, turn, version, surface, earlyLimit, advanced }
-  if (turn.sandbox_policy?.type !== 'danger-full-access' || turn.approval_policy !== 'never') return
+  if (surface === 'cli') {
+    if (!['read-only', 'workspace-write', 'danger-full-access'].includes(turn.sandbox_policy?.type) ||
+        !['never', 'on-request'].includes(turn.approval_policy)) return
+  } else if (turn.sandbox_policy?.type !== 'danger-full-access' || turn.approval_policy !== 'never') return
   if (prior?.pendingQuestions?.length) brief.pendingQuestions = prior.pendingQuestions
-  if (surface==='desktop' && (desktopQuestions.size || brief.pendingQuestions?.length)) return
+  if ((surface === 'desktop' || surface === 'cli') && (pendingQuestions.size || brief.pendingQuestions?.length)) return
   const earlier = [...commandOwners].filter(([,owner])=>owner!==started)
   if (request.kind==='other400' && (goal.triggered || goal.updated || earlyLimit && !compactRefusal.test(error))) return
   return { brief, turn, version, surface, goal, runningCommands: [...runningCommands], sourceDigest: hash?.digest('hex'),

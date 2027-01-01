@@ -4,7 +4,7 @@ import { open, readdir, rename, unlink, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { cleanupReadBrief, digest, selectedProviders, sessionId } from './handoff.mjs'
-import { transfer } from './launch.mjs'
+import { recoverMacWaiting, transfer } from './launch.mjs'
 import { finishHandoff } from './codexhost.mjs'
 import { finishBelayDeletion } from './belay.mjs'
 import { createBelaySync } from './belay-sync.mjs'
@@ -438,7 +438,7 @@ export function createGuard({ home, usage, platform, launch, finish = finishHand
           console.info('[pirten-handoff]', request.id.slice(0, 8), 'stopped-after-rejection')
           return
         }
-        job.done = transfer(home, { ...request, belayConnect, desktop:settings.desktop,macDesktop,onSurface:client=>observe(client), askBranch: settings.askBranch,
+        job.done = transfer(home, { ...request, cli: durable, belayConnect, desktop:settings.desktop,macDesktop,onSurface:client=>observe(client), askBranch: settings.askBranch,
           continueGoal: job.goal, deleteBelayOriginal: job.deleteBelayOriginal,
           onHandoff: ticket => {
             const archive = job.archive && settings.archiveOriginal
@@ -644,10 +644,14 @@ export function createGuard({ home, usage, platform, launch, finish = finishHand
     return inFlight=scan
   }
 
-  function start(options) {
+  async function start(options) {
     refreshStatus??=statusPublisher(home,()=>Boolean(timer),observed)
     onRequest(null,{protocol:'responses',kind:'startup',options})
     refreshStatus()
+    if (durable && platform === 'darwin' && process.platform === 'darwin' && watcher &&
+        (!settings.stopOnRejection || !await isStopped(home, settings.resumeAfterStop))) {
+      void recoverMacWaiting(home, settings.providers).catch(logError)
+    }
     return poll()
   }
   return {onRequest,poll,start,dispose:stop}

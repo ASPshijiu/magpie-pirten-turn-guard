@@ -4,7 +4,7 @@
   "private": true,
   "license": "MIT",
   "type": "module",
-  "description": "Pirten百轮守护 · Windows 和 macOS 上 Codex 遇到上游 HTTP 400 时自动接续，Mac 支持 CodexHost 和 Belay。",
+  "description": "Pirten百轮守护 · 在 Windows 和 macOS 上接续因上游 HTTP 400 中断的 Codex CLI 和桌面端任务，Mac 另支持 CodexHost 和 Belay。",
   "keywords": [
     "magpie-plugin",
     "magpie",
@@ -29,6 +29,9 @@
     "subagent.mjs",
     "stop.mjs",
     "runtime.mjs",
+    "mac-terminal.mjs",
+    "same_tab_macos.py",
+    "bin/codex-guard",
     "same_tab.py",
     "idle_review.py",
     "codexhost.mjs",
@@ -47,7 +50,7 @@
   "magpie": {
     "name": "Pirten百轮守护",
     "summary": {
-      "zh": "百次调用、250K 上限及其他上游 HTTP 400 中断时自动接续一次，支持空闲审查与脱敏。",
+      "zh": "在 Windows 和 macOS 上接续因上游 HTTP 400 中断的 Codex 任务，支持百次调用、250K 上限等。",
       "en": "Continue a failed Codex turn once after an upstream HTTP 400, regardless of the error message."
     },
     "hooks": "./pirten.hooks.mjs",
@@ -96,6 +99,10 @@
     "corpus:record": "py -3 -X utf8 -B test/record-history.local.py",
     "test:corpus": "node --experimental-sqlite test/replay-corpus.local.mjs",
     "test:all": "npm test",
-    "test:history:mac": "node --test test/codexhost-replay.local.mjs"
+    "test:history:mac": "node --test test/codexhost-replay.local.mjs",
+    "test:terminal:macos": "python3 -B test/test_same_tab_macos.py"
+  },
+  "bin": {
+    "codex-guard": "./bin/codex-guard"
   }
 }

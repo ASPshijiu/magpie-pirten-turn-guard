@@ -434,7 +434,7 @@ if (process.versions.bun && (refreshStatus || macGuard)) {
   try {
     const {plugins} = JSON.parse(readFileSync(config, 'utf8').replace(/^\uFEFF/, ''))
     const options = installedOptions(plugins, folder)
-    if (options && macGuard) void Promise.resolve(macGuard.start(options)).catch(logError)
+    if (options && macGuard) void macGuard.start(options).catch(logError)
     else if (options) configure(options)
   } catch (error) { logError(error) }
 }
