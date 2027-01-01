@@ -535,3 +535,28 @@ test('Mac 逐条区分接续、等待删除与同步归档，隐藏通知不修�
   list.children[0].children[2].handlers.click()
   assert.equal(list.children.length,2);assert.equal(page.saved.length,0)
 })
+
+test('Mac 面板显示 100 轮预警、上下文峰值和静默分钟数，关闭后保留群聊接续',async t=>{
+  const {css}=await statusFiles(t)
+  const readings=[{surface:'codexhost',provider:'pirten',member:'reviewer',suffix:'abc123',rounds:78,peak:186200,
+    level:'warning',quiet:5,closed:false,text:'不应写入状态页'},
+    {surface:'codexhost',provider:'other',suffix:'aabbcc',rounds:2,peak:150,level:'normal',quiet:0}]
+  const value=await css({watching:true,meters:readings})
+  const data=JSON.parse(Buffer.from(value.match(/--pirten-runtime:([^}]+)/)[1],'base64'))
+  assert.equal(data.meters[0].text,undefined)
+  const page=await settingsPage({enabled:true,providers:['pirten'],groupHandoff:true},[{id:'pirten'}],value,'MacIntel')
+  assert.equal(page.element('#meter-panel').hidden,false)
+  assert.equal(page.element('#meter-rows').children.length,1)
+  const cells=page.element('#meter-rows').children[0].children
+  assert.match(cells[0].textContent,/@reviewer.*abc123/)
+  assert.match(cells[1].textContent,/78.*100.*186\.2K/)
+  assert.match(cells[2].textContent,/5 分钟/)
+  assert.equal(page.element('#usageMonitor').checked,true)
+  page.element('#usageMonitor').checked=false;page.element('fieldset').handlers.change()
+  assert.equal(page.saved.at(-1).usageMonitor,false)
+  assert.equal(page.saved.at(-1).groupHandoff,true)
+  const off=await settingsPage(page.saved.at(-1),[{id:'pirten'}],value,'MacIntel')
+  assert.equal(off.element('#meter-panel').hidden,true)
+  page.update(await css({watching:true,meters:readings,at:Date.now()-90000}))
+  assert.equal(page.element('#meter-panel').hidden,true)
+})

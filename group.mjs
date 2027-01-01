@@ -46,6 +46,22 @@ export async function localGroupList(result,store){
   return result
 }
 
+// 仅供设置页标明当前角色。相同会话在多个群出现时不猜测归属。
+export async function memberHandles(store,ids){
+  const handles=new Map()
+  const files=(await readdir(store)).filter(name=>name.endsWith('.json') && uuid.test(name.slice(0,-5)))
+  if (files.length>32) return handles
+  for (const name of files) {
+    const room=await read(path.join(store,name),4*1024*1024)
+    for(const m of room.members || []){
+      if (!ids.has(m.threadId) || m.hostId || m.harnessId!=='codex' || m.status!=='active') continue
+      const known=typeof m.handle==='string' && /^[a-zA-Z0-9_-]{1,48}$/.test(m.handle)
+      handles.set(m.threadId,!handles.has(m.threadId) && known?m.handle:undefined)
+    }
+  }
+  return handles
+}
+
 export async function membership(run,id){
   const {rooms}=await run(['group','list','--thread',id])
   if (!Array.isArray(rooms)) throw Error('group-list')

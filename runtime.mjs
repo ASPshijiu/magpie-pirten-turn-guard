@@ -75,11 +75,13 @@ export async function readNotices(home, now = Date.now()) {
   return found.sort((a, b) => b.at - a.at)
 }
 
-export async function publish({watching, stop, client, delivery, reviewAvailable, manual, notices, requestAt, responseAt,
+export async function publish({watching, stop, client, delivery, reviewAvailable, manual, notices, meters, requestAt, responseAt,
     history, at = Date.now()}, folder = page) {
   const shown = notices?.length ? notices.slice(0, 8)
     .map(({status, thread, surface, done, at}) => ({status, thread, surface, done, at})) : undefined
-  const data = Buffer.from(JSON.stringify({at, watching, stop, client, delivery, reviewAvailable, manual, notices: shown,
+  const readings=meters?.slice(0,6).map(({suffix,provider,member,surface,rounds,peak,quiet,closed,level})=>
+    ({suffix,provider,member,surface,rounds,peak,quiet,closed,level}))
+  const data = Buffer.from(JSON.stringify({at, watching, stop, client, delivery, reviewAvailable, manual, notices: shown, meters:readings,
     requestAt, responseAt, history}))
     .toString('base64')
   const tmp = path.join(folder, 'runtime.' + randomUUID() + '.tmp')

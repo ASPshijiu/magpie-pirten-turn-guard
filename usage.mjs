@@ -164,6 +164,26 @@ async function signature(handle, offset) {
   return digestOf(bytes)
 }
 
+// 设置页独立读取用量。绝不推进自动接续的游标，也不从历史回放请求。
+export async function readMeterRows(file, cursor, reset, visit) {
+  const handle=await open(file,'r')
+  try {
+    const {size,ino,dev}=await handle.stat()
+    let pos=cursor?.offset
+    if (cursor?.ino!==ino || cursor.dev!==dev || pos>size || cursor.digest!==await signature(handle,pos)) {
+      reset()
+      pos=Math.max(0,size-32*1024*1024)
+      if (pos) {
+        const line=(await readBlock(handle,pos,Math.min(pos+blockSize,size))).indexOf(10)
+        if (line<0) throw Error('meter-line')
+        pos+=line+1
+      }
+    }
+    const offset=await scan(handle,pos,size,visit)
+    return {ino,dev,offset,digest:await signature(handle,offset)}
+  } finally { await handle.close() }
+}
+
 async function recoverRotation(file, prior, visit) {
   if (!prior?.offset || !prior.digest) return false
   const archives = await usageArchives(file)

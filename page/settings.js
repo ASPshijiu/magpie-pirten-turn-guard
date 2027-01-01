@@ -11,6 +11,7 @@ const belayIdleMinutes = document.querySelector('#belayIdleMinutes')
 const continueGoal = document.querySelector('#continueGoal')
 const followCodexHost = document.querySelector('#followCodexHost')
 const groupHandoff = document.querySelector('#groupHandoff')
+const usageMonitor = document.querySelector('#usageMonitor')
 const archiveOriginal = document.querySelector('#archiveOriginal')
 const fields = document.querySelector('fieldset')
 const enabled = document.querySelector('#enabled')
@@ -152,6 +153,37 @@ function dismiss(item) {
   renderNotices()
 }
 
+function renderMeters(live, ids) {
+  const box=document.querySelector('#meter-panel')
+  if (!box) return
+  const items=onMac && options.usageMonitor!==false && live && runtime?.watching && Array.isArray(runtime.meters)
+    ? runtime.meters.filter(m=>m && ids.has(m.provider) && Object.hasOwn(clients,m.surface) && /^[a-f0-9]{6}$/.test(m.suffix) &&
+        [m.rounds,m.peak,m.quiet].every(n=>Number.isSafeInteger(n) && n>=0)) : []
+  box.hidden=!items.length
+  if (!items.length) return
+  const warning=items.filter(m=>m.level==='warning' || m.level==='limit').length
+  const quiet=items.filter(m=>m.quiet).length
+  box.dataset.alert=String(!!(warning || quiet))
+  document.querySelector('#meter-summary').textContent='近期会话 '+items.length+
+    (warning?' · '+warning+' 条用量预警':'')+(quiet?' · '+quiet+' 条暂无进展':'')
+  document.querySelector('#meter-rows').replaceChildren(...items.map(m=>{
+    const row=document.createElement('div'),name=document.createElement('strong')
+    const usage=document.createElement('span'),note=document.createElement('small')
+    name.textContent=(m.member && options.groupHandoff?'@'+m.member:clients[m.surface][0])+' · '+m.suffix+' · '+m.provider
+    usage.textContent=m.rounds+' / 100 轮 · 峰值 '+Number((m.peak/1000).toFixed(1))+'K / 250K'
+    const messages=[]
+    if (m.level==='limit') messages.push('估算已达上限')
+    else if (m.level==='warning') messages.push('接近上限')
+    if (m.quiet) messages.push(m.quiet+' 分钟未见进展')
+    row.dataset.alert=String(!!messages.length)
+    if (m.closed) messages.push('本轮已结束')
+    note.textContent=messages.join(' · ')
+    note.hidden=!messages.length
+    row.replaceChildren(name,usage,note)
+    return row
+  }))
+}
+
 function renderNotices() {
   const list = (Array.isArray(runtime?.notices) ? runtime.notices : []).filter(item =>
     Object.hasOwn(outcomes, item?.status) && Date.now() - item.at < 3 * 86400000 && !dismissed.has(noticeKey(item)))
@@ -256,6 +288,7 @@ function renderStatus() {
     runtime?.stop?.at > (Number(options.resumeAfterStop) || 0)
   pause.hidden = !paused
   renderManual(current, paused)
+  renderMeters(current && active && !paused,ids)
   resumeStopped.disabled = !paused || fields.disabled
   reason.textContent = paused ? reasons[runtime.stop.category] || reasons.rejected : ''
   document.querySelector('#pause-time').textContent = paused
@@ -371,6 +404,8 @@ function render() {
   followCodexHost.disabled = !enabled.checked
   groupHandoff.checked = options.groupHandoff === true
   groupHandoff.disabled = !enabled.checked
+  usageMonitor.checked = options.usageMonitor !== false
+  usageMonitor.disabled = !enabled.checked
   archiveOriginal.checked = options.archiveOriginal === true
   archiveOriginal.disabled = !enabled.checked
   const tools = options.protectTools !== false
@@ -505,6 +540,7 @@ fields.addEventListener('change', event => {
   const next = { ...options, enabled: enabled.checked,
     protectTools: protectTools ? protectTools.checked : options.protectTools !== false,
     ...(onMac ? {askBranch:askBranch.checked, continueSubagents:continueSubagents.checked,
+      usageMonitor: usageMonitor.checked,
       followCodexHost: followCodexHost.checked, groupHandoff: groupHandoff.checked, desktop: desktop.checked, archiveOriginal: archiveOriginal.checked, continueGoal: continueGoal.checked,
       belay: belay.checked, deleteBelayOriginal: belay.checked && deleteBelayOriginal.checked,
       archiveClosedBelay: belay.checked && archiveClosedBelay.checked,

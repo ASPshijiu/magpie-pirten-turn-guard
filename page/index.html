@@ -27,6 +27,11 @@
       </div>
       <p id="client-detail" hidden></p>
     </div>
+    <details class="mac" id="meter-panel" hidden>
+      <summary id="meter-summary">近期会话</summary>
+      <div id="meter-rows"></div>
+      <small>本机估算，75 轮或 180K 时提醒。预警不会发消息或切换会话。长命令也可能暂时没有输出，请先核对再操作。</small>
+    </details>
     <div id="notices" aria-live="polite" hidden></div>
     <div id="pause" hidden>
       <div><strong id="pause-reason"></strong><span id="pause-time"></span></div>
@@ -81,6 +86,10 @@
         <input id="groupHandoff" type="checkbox" role="switch" aria-describedby="group-note">
       </label>
       <p class="mac" id="group-note">按角色接续所选供应商的群任务，先读摘要，再由群聊补投消息。确认接手后按归档开关处理旧会话。需要使用模型额度。</p>
+      <label class="mac">
+        <span>显示轮数、上下文和进展提醒</span>
+        <input id="usageMonitor" type="checkbox" role="switch" checked>
+      </label>
       <label class="mac">
         <span>CodexHost 接续后自动跳到新对话</span>
         <input id="followCodexHost" type="checkbox" role="switch" aria-describedby="follow-note">

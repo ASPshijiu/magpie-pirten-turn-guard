@@ -9,6 +9,7 @@ import { macBinaries, recoverMacWaiting, recoverPending, transfer, watchMacRuns,
 import { continuation, inScope } from './config.mjs'
 import { archiveChannel, archiveOriginal, finishHandoff, followHandoff, runHost } from './codexhost.mjs'
 import { watchGroups } from './group.mjs'
+import { createMonitor } from './monitor.mjs'
 import { finishBelayDeletion } from './belay.mjs'
 import { createBelaySync } from './belay-sync.mjs'
 import { createMacDesktop,macCodex,openMacThread } from './desktop.mjs'
@@ -54,7 +55,7 @@ export function archiveQueue(home, config = path.join(os.homedir(), '.config', '
       const plugin = configuredPlugin(config)
       if (plugin) {
         // 查看历史、窗口跳转和单次手动补接都不改变已确认的归档权限。
-        const {manualHandoff,followCodexHost,historyViewer,groupHandoff,...options}=plugin.options||{}
+        const {manualHandoff,followCodexHost,historyViewer,groupHandoff,usageMonitor,...options}=plugin.options||{}
         return digest(JSON.stringify([!!plugin.off,!!plugin.disabled,Object.entries(options).sort(([a],[b])=>a.localeCompare(b))]))
       }
     }
@@ -221,6 +222,21 @@ export function createGuard({ home, usage, platform, launch, finish = finishHand
     refreshStatus?.()
   }
   const desktopClient=macDesktop || createMacDesktop(home)
+  let monitor, sampling, nextSample=0
+  function checkMeters(){
+    if (!settings.usageMonitor || sampling || Date.now()<nextSample) return
+    const owner=watcher
+    nextSample=Date.now()+15000
+    monitor??=createMonitor(home,usage)
+    sampling=monitor(settings).then(items=>{
+      if (owner!==watcher || !settings.usageMonitor) return
+      if (JSON.stringify(observed.meters)===JSON.stringify(items)) return
+      observed.meters=items
+      refreshStatus?.()
+    }).catch(error=>{
+      if (owner===watcher) {delete observed.meters;logError(error)}
+    }).finally(()=>{sampling=undefined})
+  }
   async function report(source,status,surface,thread=source,event,kind) {
     if (!durable || !noticeStatuses.has(status)) return
     try {
@@ -564,6 +580,9 @@ export function createGuard({ home, usage, platform, launch, finish = finishHand
 
   function stop() {
     watcher=undefined
+    monitor=undefined
+    nextSample=0
+    delete observed.meters
     nextManual=0
     delete observed.manual
     for (const child of children.values()) child.abort()
@@ -628,6 +647,7 @@ export function createGuard({ home, usage, platform, launch, finish = finishHand
       continueGoal: target === 'codexhost' && ctx.options?.continueGoal === true,
       followCodexHost: ctx.options?.followCodexHost === true,
       groupHandoff: durable && ctx.options?.groupHandoff === true,
+      usageMonitor: durable && ctx.options?.usageMonitor !== false,
       archiveOriginal: target === 'codexhost' && ctx.options?.archiveOriginal === true
     }
     for (const [id,ticket] of handoffs) {
@@ -662,7 +682,7 @@ export function createGuard({ home, usage, platform, launch, finish = finishHand
     }
     paused=false
     const archiveClosed=belay && ctx.options.archiveClosedBelay===true
-    const key = JSON.stringify([belay,archiveClosed,settings.desktop,settings.children,settings.groupHandoff,settings.preferences.targets,
+    const key = JSON.stringify([belay,archiveClosed,settings.desktop,settings.children,settings.groupHandoff,settings.usageMonitor,settings.preferences.targets,
       settings.preferences.triggers,settings.preferences.compact,...providers])
     if (timer && current === key) return
     stop()
@@ -732,6 +752,7 @@ export function createGuard({ home, usage, platform, launch, finish = finishHand
     if (!read || inFlight) return inFlight
     checkBackground()
     checkGroups()
+    checkMeters()
     if (durable && process.platform === 'darwin' && !following && Date.now() >= nextCliRuns) {
       nextCliRuns = Date.now() + 5000
       following = true

@@ -1,0 +1,77 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import {appendFile,mkdir,mkdtemp,rm,writeFile} from 'node:fs/promises'
+import os from 'node:os'
+import path from 'node:path'
+import {createMonitor} from '../monitor.mjs'
+
+const at=Date.now(),stamp=at.toString(16).padStart(12,'0')
+const id=stamp.slice(0,8)+'-'+stamp.slice(8)+'-7000-8000-00000001abcd'
+const settings={providers:new Set(['pirten']),desktop:true,belay:true,groupHandoff:true}
+const iso=n=>new Date(n).toISOString()
+const line=r=>JSON.stringify(r)+'\n'
+const sample=(i,patch={})=>line({session:id,provider:'pirten',agent:'codex',status:200,upstream_status:200,
+  ep:'/backend-api/codex/responses',response_id:'resp-'+i,t:iso(at-100+i),ms:0,in:700,out:200,cache_read:9000,...patch})
+const event=(n,type,payload={})=>line({timestamp:iso(at+n),type:'event_msg',payload:{type,turn_id:'work',...payload}})
+const reply=i=>line({timestamp:iso(at),type:'token_usage_record',payload:{thread_id:id,turn_id:'work',response_id:'resp-'+i}})
+async function fixture(t){
+  const home=await mkdtemp(path.join(os.tmpdir(),'pirten-meter-'))
+  t.after(()=>rm(home,{recursive:true,force:true}))
+  const dir=path.join(home,'sessions',...iso(at).slice(0,10).split('-'))
+  await mkdir(dir,{recursive:true})
+  const usage=path.join(home,'usage.jsonl'),file=path.join(dir,'rollout-demo-'+id+'.jsonl')
+  const header=line({type:'session_meta',payload:{id,source:'vscode',originator:'codexhost_identity_reader',model_provider:'openai',cwd:'/never-display/project'}})
+  await writeFile(file,header+event(-200,'task_started')+reply(1));await writeFile(usage,sample(1))
+  const groups=path.join(home,'rooms')
+  const monitor=createMonitor(home,usage,groups)
+  return {file,usage,groups,read:(now=at,patch={})=>monitor({...settings,...patch},now)}
+}
+
+test('轮数按同一会话和供应商的响应去重，预警不依赖本地轮数触发接续',async t=>{
+  const {usage,read}=await fixture(t)
+  await appendFile(usage,Array.from({length:74},(_,i)=>sample(i+1)).join('')+sample(76,{kind:'compact'})+
+    sample(77,{provider:'other'})+sample(78,{status:503})+sample(79,{client_ip:'192.0.2.1'})+sample(80,{out:0}))
+  const [normal]=await read();assert.equal(normal.rounds,74);assert.equal(normal.peak,9900);assert.equal(normal.level,'normal')
+  await appendFile(usage,sample(75).trimEnd());assert.equal((await read())[0].rounds,74)
+  await appendFile(usage,'\n');assert.equal((await read())[0].level,'warning')
+  await appendFile(usage,Array.from({length:25},(_,i)=>sample(i+76)).join(''))
+  const [limit]=await read();assert.equal(limit.rounds,100);assert.equal(limit.level,'limit')
+  assert.doesNotMatch(JSON.stringify(limit),/resp-|never-display|project|7000-8000/)
+  assert.deepEqual(await read(at,{providers:new Set()}),[])
+})
+
+test('上下文按每次真实用量取峰值，日志轮转和供应商隔离正确',async t=>{
+  const {usage,read}=await fixture(t)
+  await appendFile(usage,sample(2,{cache_read:179100})+sample(3,{cache_read:130000}))
+  const [first]=await read();assert.equal(first.peak,180000);assert.equal(first.level,'warning')
+  await writeFile(usage,sample(4,{in:240800,cache_read:9000})+sample(5,{provider:'other'}))
+  const [second]=await read();assert.equal(second.peak,250000);assert.equal(second.rounds,1);assert.equal(second.level,'limit')
+  assert.equal((await read(at,{providers:new Set(['other'])}))[0].peak,9900)
+})
+
+test('连接重试和重复用量不算进展，工具返回清除静默提示，结束后移出',async t=>{
+  const {file,read}=await fixture(t)
+  await appendFile(file,event(280000,'warning',{message:'reconnecting'})+event(299000,'token_count'))
+  assert.equal((await read(at+300001))[0].quiet,5)
+  await appendFile(file,event(310000,'item_completed',{item:{type:'CommandExecution',exit_code:0}}))
+  assert.equal((await read(at+315000))[0].quiet,0)
+  await appendFile(file,event(316000,'task_complete'))
+  assert.equal((await read(at+320000))[0].closed,true)
+  assert.deepEqual(await read(at+600000),[])
+})
+
+test('日志残行、身份不符及没有运行证据时不误报停滞',async t=>{
+  const {file,read}=await fixture(t)
+  await appendFile(file,'{"type":"event_msg"');assert.equal((await read(at+310000))[0].quiet,0)
+  await writeFile(file,line({type:'session_meta',payload:{id:'other'}}));assert.deepEqual(await read(),[])
+})
+
+test('两个同名席位只显示当前绑定的角色，跨群或停用后隐藏',async t=>{
+  const {read,groups}=await fixture(t)
+  await mkdir(groups)
+  const seat={threadId:id,handle:'reviewer',harnessId:'codex',status:'active'}
+  const group=i=>writeFile(path.join(groups,id.slice(0,-1)+i+'.json'),JSON.stringify({members:[seat,{...seat,status:'removed'}]}),{mode:0o600})
+  await group(1);assert.equal((await read())[0].member,'reviewer')
+  assert.equal((await read(at,{groupHandoff:false}))[0].member,undefined)
+  await group(2);assert.equal((await read())[0].member,undefined)
+})
