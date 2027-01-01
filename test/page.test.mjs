@@ -204,9 +204,29 @@ async function statusFiles(t) {
   }
 }
 
+test('fresh installs monitor pirten, and mode changes survive reload and failed saves', async () => {
+  const {magpie} = JSON.parse(await read('package.json'))
+  assert.deepEqual(magpie.options.providers, ['pirten'])
+  const page = await settingsPage(magpie.options, [{id:'pirten'}])
+  const mode = page.element('#delivery-mode')
+  assert.equal(mode.value, 'auto')
+  assert.match(page.element('#delivery-help').textContent, /后台/)
+  mode.value = 'background'
+  page.element('fieldset').handlers.change()
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(page.saved.at(-1).deliveryMode, 'background')
+  const again = await settingsPage(page.saved.at(-1), [{id:'pirten'}])
+  assert.equal(again.element('#delivery-mode').value, 'background')
+  again.failSaving()
+  again.element('#delivery-mode').value = 'window'
+  again.element('fieldset').handlers.change()
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(again.element('#delivery-mode').value, 'background')
+})
+
 test('the first provider selection needs no setup step and stays quiet until a stop', async t => {
   const {css} = await statusFiles(t)
-  const page = await settingsPage({}, [{id:'p2'}, {id:'pirten'}], await css({}))
+  const page = await settingsPage({providers:[]}, [{id:'p2'}, {id:'pirten'}], await css({}))
   const state = page.element('#runtime-state')
   const choices = page.element('#provider-choices')
   assert.equal(state.textContent, '未选择供应商')
@@ -476,8 +496,8 @@ test('the last observed client determines the method and stale data loses its li
   const {css} = await statusFiles(t)
   const page = await settingsPage({providers:['p2'], idleReview:true}, [{id:'p2'}], await css({watching:true}))
   assert.equal(page.element('#client').hidden, true)
-  for (const [client, name, method] of [['cli','独立终端','优先原标签页接续'],
-      ['shared','终端 · 共用后台','优先原标签页接续'], ['desktop','Codex 桌面端','新会话接续']]) {
+  for (const [client, name, method] of [['cli','独立终端','优先后台接续'],
+      ['shared','终端 · 共用后台','优先后台接续'], ['desktop','Codex 桌面端','新会话接续']]) {
     page.update(await css({client, watching:true, reviewAvailable:false}))
     assert.equal(page.element('#client-name').textContent, name)
     assert.equal(page.element('#client-method').textContent, method)
@@ -485,9 +505,9 @@ test('the last observed client determines the method and stale data loses its li
     assert.equal(page.element('#client-detail').hidden, true)
     assert.equal(page.element('#runtime-state').textContent, '正在监控')
   }
-  page.update(await css({watching:true, client:'cli', reviewAvailable:'python-missing'}))
+  page.update(await css({watching:true, client:'cli', reviewAvailable:'unavailable'}))
   assert.equal(page.element('#review-unavailable').hidden, false)
-  assert.match(page.element('#review-unavailable').textContent, /空闲审查需要 Python 3/)
+  assert.match(page.element('#review-unavailable').textContent, /线程索引/)
   assert.equal(page.element('#runtime-state').textContent, '正在监控')
   page.update(await css({watching:true, client:'cli', delivery:'app-server-profile'}))
   assert.match(page.element('#client-detail').textContent, /设置与原会话不一致/)

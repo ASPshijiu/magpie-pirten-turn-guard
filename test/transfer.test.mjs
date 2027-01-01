@@ -1,4 +1,5 @@
 import { fresh } from '../usage.mjs'
+import { gzipSync } from 'node:zlib'
 import { spawnSync } from 'node:child_process'
 import test from 'node:test'
 import assert from 'node:assert/strict'
@@ -932,6 +933,32 @@ test('a restart consumes old unread rows and restores delayed work without repla
   assert.equal(received.length, 2)
   const saved = await readFile(path.join(home,'pirten-handoff','usage-cursor.json'),'utf8')
   assert.ok(!saved.includes('private content'))
+})
+
+test('rotation catches up from the exact archived byte offset, across gzip and a second rotation', async t => {
+  const {home} = await fixture(t)
+  const file = path.join(home, 'usage.jsonl')
+  const archive = path.join(home, 'usage-archive')
+  await mkdir(archive)
+  const line = (ms, extra) => JSON.stringify({...row, ms, ...extra}) + '\r\n'
+  const found = []
+  const boot = () => followUsage(file, r => found.push(r), undefined, undefined, home, {durable:true})
+  const prefix = line(0, {padding: '测试'.repeat(14000)})
+  const selected = new Set(['pirten'])
+  await writeFile(file, prefix)
+  await boot()(+time + 61000, selected)
+  await writeFile(path.join(archive, 'usage-000001.jsonl.gz'), gzipSync(prefix + line(62000)))
+  await writeFile(path.join(archive, 'usage-000002.jsonl'), line(63000, {kind:'collab_spawn'}) + line(64000, {provider:'p2'}))
+  await writeFile(file, line(65000, {kind:'compact'}))
+  const later = new Set(['pirten', 'p2'])
+  const read = boot()
+  await read(+time + 600000, later)
+  assert.deepEqual(found.map(r => [r.ended - time, r.child, r.compact, r.late]),
+    [[62000, undefined, undefined, true], [63000, true, undefined, true], [65000, undefined, true, true]])
+  for (const item of found) read.complete(item)
+  await read(+time + 601000, later)
+  await boot()(+time + 602000, later)
+  assert.equal(found.length, 3)
 })
 
 test('a failed read does not commit an offset, and replacing the log cannot splice partial lines', async t => {

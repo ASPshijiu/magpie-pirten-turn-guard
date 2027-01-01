@@ -31,12 +31,28 @@ const providerChoices = document.querySelector('#provider-choices')
 const providerStatus = document.querySelector('#provider-status')
 const retryProviders = document.querySelector('#retry-providers')
 const delay = document.querySelector('#delay')
+const deliveryMode = document.querySelector('#delivery-mode')
+const modeHelp = {
+  auto: '终端优先后台接续，需要审批时尝试打开 Windows Terminal 或系统控制台。桌面端优先打开接续会话，未送达时改用后台。',
+  background: '不切换窗口，不操作输入框。需要审批或子代理的主会话已关闭时，消息排队等你打开。',
+  window: '桌面端打开接续会话。终端有 Python 时尝试原标签页，稳定 20 秒的普通草稿会随接续发送。失败时转用后台或新标签页。'
+}
+if (onMac) {
+  modeHelp.auto = '桌面端优先打开接续会话，未送达时尝试后台。终端使用 App Server，需要审批时尝试打开 Terminal.app。开启分支提问时使用 Python 原窗口助手。'
+  modeHelp.background = '不切换窗口，暂停 CodexHost 自动跳转。桌面端和终端使用 App Server，需要审批时排队等你打开。终端跳过额外的分支提问。'
+  modeHelp.window = '桌面端优先打开接续会话。终端有 Python 3 时优先原标签页，否则尝试新终端。分支提问需要 Python 3。'
+}
 const status = document.querySelector('output')
 const tabs = [...document.querySelector('.settings-tabs').querySelectorAll('[role="tab"]')].filter(tab => !tab.hidden)
 const state = document.querySelector('#runtime-state')
 const pause = document.querySelector('#pause')
 const reason = document.querySelector('#pause-reason')
 const notices = document.querySelector('#notices')
+const customPanel = document.querySelector('#continuation-settings')
+const editor = customPanel && typeof createContinuationEditor === 'function'
+  ? createContinuationEditor(customPanel, patch => save({...options, ...patch})) : undefined
+const historyView = typeof createHistoryPanel === 'function' && document.querySelector('#history-panel')
+  ? createHistoryPanel(enabled => save({...options, historyViewer: enabled})) : undefined
 let options = {}
 let runtime, providerIds, loadingStatus = false
 
@@ -54,6 +70,7 @@ const clients = {
   codexhost: ['CodexHost', '原项目接续'],
   belay: ['Belay', '原工作区接续'],
   cli: ['独立终端', '优先原标签页接续'],
+  exec: ['codex exec', '仅后台接续'],
   shared: ['终端 · 共用后台', '优先原标签页接续'],
   desktop: ['Codex 桌面端', '新会话接续']
 }
@@ -144,7 +161,7 @@ function renderNotices() {
     const text = document.createElement('p')
     text.textContent = outcomes[item.status](item)
     const where = document.createElement('small')
-    const terminal = openable.has(item.status) && (item.surface === 'cli' || item.surface === 'shared')
+    const terminal = openable.has(item.status) && ['cli', 'shared', 'exec'].includes(item.surface)
     const desktop = openable.has(item.status) && item.surface === 'desktop'
     where.textContent = new Date(item.at).toLocaleString('zh-CN', {hour12: false}) +
       (terminal ? ' · 终端：codex resume ' + item.thread : ' · 会话 ' + item.thread) +
@@ -163,13 +180,17 @@ function renderClient(current, paused) {
   const box = document.querySelector('#client')
   box.hidden = !client
   const reviewIssue = document.querySelector('#review-unavailable')
-  const missingPython = runtime?.reviewAvailable === 'python-missing'
-  reviewIssue.hidden = !current || !options.idleReview || (!missingPython && runtime?.reviewAvailable !== false)
-  reviewIssue.textContent = missingPython ? '空闲审查需要 Python 3 启动器。' : '暂时找不到 Codex，仅记录回复次数。'
+  reviewIssue.hidden = !current || !options.idleReview || ![false, 'unavailable'].includes(runtime?.reviewAvailable)
+  reviewIssue.textContent = runtime?.reviewAvailable === 'unavailable'
+    ? '暂时无法读取 Codex 线程索引，稍后自动重试。' : '暂时找不到 Codex，仅记录回复次数。'
   if (!client) return
   box.dataset.mode = paused ? 'paused' : runtime.client
   document.querySelector('#client-name').textContent = client[0]
-  document.querySelector('#client-method').textContent = paused ? '等待恢复' : client[1]
+  let method = client[1]
+  if (deliveryMode?.value === 'background') method = '仅后台接续'
+  else if (deliveryMode?.value === 'auto' && ['cli', 'shared'].includes(runtime.client)) method = '优先后台接续'
+  if (Array.isArray(options.targets) && !options.targets.includes(runtime.client)) method = '不在接续范围内'
+  document.querySelector('#client-method').textContent = paused ? '等待恢复' : method
   const detail = document.querySelector('#client-detail')
   const issue = deliveryIssues[runtime.delivery]
   detail.hidden = paused || !issue
@@ -233,10 +254,12 @@ function renderStatus() {
   document.querySelector('#pause-time').textContent = paused
     ? new Date(runtime.stop.at).toLocaleString('zh-CN', {hour12: false}) : ''
   renderClient(current && active && ids.size > 0, paused)
+  historyView?.update(runtime, current, options, fields.disabled)
   renderNotices()
   let label = '正在监控'
   if (!active) label = '已关闭'
   else if (paused) label = current ? '已暂停' : '上次记录为暂停'
+  else if (options.targets?.length === 0 || options.triggers?.length === 0) label = '未选择接续范围'
   else if (!ids.size) label = '未选择供应商'
   else if (providerIds && ![...ids].some(id => providerIds.has(id))) label = '供应商不可用'
   else if (runtime === undefined) label = ''
@@ -272,6 +295,7 @@ function refreshStatus() {
 }
 
 function selectTab(next) {
+  fields.hidden = next.id === 'history-tab'
   for (const tab of tabs) {
     const active = tab === next
     tab.setAttribute('aria-selected', String(active))
@@ -311,6 +335,7 @@ function selected() {
 }
 
 function render() {
+  editor?.render(options)
   enabled.checked = options.enabled !== false
   askBranch.checked = options.askBranch === true
   askBranch.disabled = !enabled.checked
@@ -351,6 +376,11 @@ function render() {
   if (reviewRepo) reviewRepo.value = options.reviewRepo || ''
   delay.value = String(options.delaySeconds || 1)
   delay.disabled = !enabled.checked
+  if (deliveryMode) {
+    deliveryMode.value = Object.hasOwn(modeHelp, options.deliveryMode) ? options.deliveryMode : 'auto'
+    deliveryMode.disabled = !enabled.checked
+    document.querySelector('#delivery-help').textContent = modeHelp[deliveryMode.value]
+  }
   const ids = selected()
   for (const button of [...providers.querySelectorAll('button'), ...availableProviders.querySelectorAll('button')]) {
     const active = ids.has(button.dataset.provider)
@@ -420,6 +450,7 @@ async function init() {
   try {
     await magpie.ready
     options = { ...await magpie.options.get() }
+    if (options.providers === undefined && options.provider === undefined) options.providers = ['pirten']
     delete options.alerts
     delete options.quality
     if (!onMac) delete options.askBranch
@@ -443,6 +474,7 @@ async function init() {
 async function save(next) {
   if (fields.disabled) return
   fields.disabled = true
+  if (historyView) document.querySelector('#historyViewer').disabled = true
   resumeStopped.disabled = true
   try {
     await magpie.options.set(next)
@@ -460,6 +492,7 @@ async function save(next) {
 
 fields.addEventListener('change', event => {
   if (event?.target === manualSource) return
+  if (editor && customPanel.contains(event.target)) return
   const next = { ...options, enabled: enabled.checked,
     protectTools: protectTools ? protectTools.checked : options.protectTools !== false,
     ...(onMac ? {askBranch:askBranch.checked, continueSubagents:continueSubagents.checked,
@@ -470,6 +503,7 @@ fields.addEventListener('change', event => {
     delaySeconds: Number(delay.value), stopOnRejection: stopOnRejection.checked }
   if (!onMac) delete next.tabMode
   if (rewriteToolCalls) next.rewriteToolCalls = rewriteToolCalls.checked
+  if (deliveryMode && (options.deliveryMode || deliveryMode.value !== 'auto')) next.deliveryMode = deliveryMode.value
   if (rewriteReplies) next.rewriteReplies = rewriteReplies.checked
   if (protectSubagents) next.protectSubagents = protectSubagents.checked
   if (protectMagpie) next.protectMagpie = protectMagpie.checked

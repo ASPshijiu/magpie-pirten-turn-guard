@@ -1,15 +1,19 @@
-import { createHash } from 'node:crypto'
-import { existsSync, statSync } from 'node:fs'
+import { digestOf, scanLog, usageArchives } from './logs.mjs'
+import { existsSync, readFileSync, statSync } from 'node:fs'
 import { mkdir, open, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { candidate, isLocalCodexUsage, isModelRoute, surfaceFile } from './handoff.mjs'
 import { childCandidate } from './subagent.mjs'
 import { supplierStop } from './stop.mjs'
+import { childHint } from './threads.mjs'
+import { threadId } from './successor.mjs'
 
 const defaultHome = process.env.CODEX_HOME || path.join(os.homedir(), '.codex')
 const blockSize = 256 * 1024
-export const requestKey = request => (request.child ? 'child:' : '') + request.id + ':' + request.ended
+export const requestKey = request => request.child
+  ? ['child', request.id, request.ended, request.provider, request.model].join(':')
+  : request.id + ':' + request.ended
 // A failure older than this was not seen as it happened.
 export const staleAfter = 5 * 60_000
 // Rows first read long after the fact are history. A handoff already accepted
@@ -33,8 +37,22 @@ function requestsFor(root,row,now,mac,tracked=false) {
     childCandidate(row,now,row.provider,tracked ? Infinity : undefined,background)]
   const target = row.agent==='belay' && mac.belay ? 'belay' : 'codexhost'
   if (row.agent==='pirten_guard' && !background) return []
-  const main=candidate(row,now,row.provider,target,mac.desktop,{extended:!mac.strict,unread:tracked})
-  const child=mac.children && childCandidate(row,now,row.provider,tracked ? Infinity : undefined,background,{target,desktop:mac.desktop})
+  let cli = false
+  if (background && row.status === 400) {
+    try {
+      const saved = JSON.parse(readFileSync(surfaceFile(root,row.session), 'utf8'))
+      cli = saved.surface === 'cli' && threadId.test(saved.source) && saved.source !== row.session
+    } catch (error) {
+      if (error.code === 'ENOENT' || error instanceof SyntaxError) return []
+      throw error
+    }
+  }
+  const desktop = mac.desktop || cli
+  const main=candidate(row,now,row.provider,target,desktop,{extended:!mac.strict,unread:tracked})
+  const child=mac.children && childCandidate(row,now,row.provider,tracked ? Infinity : undefined,background,{target,desktop})
+  if (cli) for (const request of [main,child]) {
+    if (request) Object.assign(request, {desktopOnly:false,background:true})
+  }
   return [main,child]
 }
 
@@ -143,7 +161,27 @@ export async function rescan(file, judge, since, block = blockSize, providers = 
 async function signature(handle, offset) {
   if (!offset) return ''
   const bytes = await readBlock(handle, Math.max(0, offset - 256), offset)
-  return createHash('sha256').update(bytes).digest('hex')
+  return digestOf(bytes)
+}
+
+async function recoverRotation(file, prior, visit) {
+  if (!prior?.offset || !prior.digest) return false
+  const archives = await usageArchives(file)
+  async function check(archive, cursor) {
+    try {
+      return await scanLog(archive, visit, cursor)
+    } catch (error) {
+      // A missing or corrupt archive must not block the live log.
+      if (!['ENOENT', 'Z_DATA_ERROR', 'Z_BUF_ERROR'].includes(error.code)) throw error
+      return false
+    }
+  }
+  for (let i = archives.length - 1; i >= 0; i--) {
+    if (!await check(archives[i], prior)) continue
+    for (const later of archives.slice(i + 1)) await check(later)
+    return true
+  }
+  return false
 }
 
 async function restore(file) {
@@ -183,6 +221,10 @@ export function followUsage(file, consume, onSuccess, onFailure, root = defaultH
       if (!request || !providers.has(request.provider) || !(request.ended > resumedAt) ||
           now - request.ended > oldest) return
       const key = requestKey(request)
+      if (!request.hint) {
+        const hint = childHint(request)
+        if (hint) request = {...request, hint}
+      }
       if (!outstanding.has(key)) found.set(key, now - request.ended > staleAfter ? {...request, late: true} : request)
     }
     let prior = position
@@ -191,12 +233,15 @@ export function followUsage(file, consume, onSuccess, onFailure, root = defaultH
       for (const item of prior?.pending || []) {
         if (!item || !isLocalCodexUsage({agent:'codex',session:item.id}) || (!isModelRoute(item.model) && !(mac?.desktop && item.desktopOnly && typeof item.model==='string' && /^[\w.-]+$/.test(item.model))) ||
             !Number.isFinite(item.startedAt) || !Number.isFinite(item.ended) || item.ended < item.startedAt) continue
-        const {id, model, provider, startedAt, ended, compact, background, limit, child} = item
+        const {id, model, provider, startedAt, ended, compact, background, limit, child, trigger} = item
         if (mac && (item.target!=='codexhost' && !(mac.belay && item.target==='belay') ||
             item.desktopOnly && !mac.desktop || child && !mac.children || item.kind && !['compact','other400'].includes(item.kind))) continue
         if (!mac && item.target) continue
-        collect({id, model, provider, startedAt, ended, compact, background, limit, child,
-          ...(mac ? {target:item.target,desktopOnly:item.desktopOnly,kind:item.kind} : {})},oldHandoff)
+        const hint = item.hint
+        const saved = {id, model, provider, startedAt, ended, compact, background, limit, child, trigger}
+        if (threadId.test(hint?.thread) && threadId.test(hint?.turn)) saved.hint = {thread: hint.thread, turn: hint.turn}
+        if (mac) Object.assign(saved, {target:item.target, desktopOnly:item.desktopOnly, kind:item.kind})
+        collect(saved, oldHandoff)
       }
     }
     let handle
@@ -209,30 +254,31 @@ export function followUsage(file, consume, onSuccess, onFailure, root = defaultH
       if (!handle && prior?.offset) return
       const valid = prior && size >= prior.offset && (!durable || prior.digest === await signature(handle, prior.offset))
       let offset = valid ? prior.offset : 0
+      const visit = async row => {
+        const ended = Date.parse(row.t) + Number(row.ms)
+        if (!(ended > resumedAt) || now - ended > oldRow) return
+        const tracked = durable && prior.providers.includes(row.provider)
+        if (!tracked && now - ended > 60_000 && durable) return
+        if (row.status >= 400 && await onFailure?.(row)) return
+        const background = isSuccessor(root, row)
+        if (providers.has(row.provider)) {
+          for (const req of requestsFor(root, row, now, mac, tracked)) collect(req)
+        }
+        if (row.status === 200 && !row.kind && onSuccess) {
+          if (mac?.belay && isLocalCodexUsage(row, 'belay')) onSuccess(row.session, 'belay')
+          else if (background || isLocalCodexUsage(row)) mac ? onSuccess(row.session, 'codexhost') : onSuccess(row.session)
+        }
+      }
+      const rotated = durable && !valid && !prior?.paused && await recoverRotation(file, prior, visit)
       if (durable && prior?.paused) {
         offset = size
-      } else if (durable && !valid && size) {
+      } else if (durable && !valid && !rotated && size) {
         const recent = await scanRecent(handle, size, onFailure, Math.max(now - 60000, resumedAt),
           blockSize, providers, now, root, mac)
         offset = recent.offset
         for (const request of recent.requests) collect(request)
       } else if (offset < size) {
-        offset = await scan(handle, offset, size, async row => {
-          const ended = Date.parse(row.t) + Number(row.ms)
-          if (!(ended > resumedAt)) return
-          if (row.status >= 400 && await onFailure?.(row)) return
-          const background = isSuccessor(root, row)
-          // Only a tracked, previously selected provider may cross the 60 s
-          // freshness boundary. A new selection cannot adopt old failures.
-          const tracked = durable && valid && prior.providers.includes(row.provider)
-          if (providers.has(row.provider)) {
-            for (const req of requestsFor(root,row,now,mac,tracked)) collect(req)
-          }
-          if (row.status === 200 && !row.kind && onSuccess) {
-            if (mac?.belay && isLocalCodexUsage(row,'belay')) onSuccess(row.session,'belay')
-            else if (background || isLocalCodexUsage(row)) mac ? onSuccess(row.session,'codexhost') : onSuccess(row.session)
-          }
-        })
+        offset = await scan(handle, offset, size, visit)
       }
       const ids = [...providers].sort()
       if (durable && (!loaded || !valid || dirty || offset !== prior.offset || ids.join() !== prior.providers.join())) {

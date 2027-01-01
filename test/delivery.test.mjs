@@ -18,6 +18,10 @@ import { codexBinaries, findCodex, launchDesktop, ownerAlive, recoverDrafts, rec
 import { appServer, queueMessage, resumeThread, successorFor, withdrawHandoff } from '../successor.mjs'
 import { clearNotice, notify, publish, readNotices } from '../runtime.mjs'
 import { retries, retryDelay, savedSwitch } from '../pirten.hooks.mjs'
+import { openTerminalThread } from '../launch.mjs'
+import { EventEmitter } from 'node:events'
+import { continuation } from '../config.mjs'
+import { handoffIndex } from '../history.mjs'
 
 const time = new Date(2026, 0, 1, 12)
 const uuid = n => {
@@ -165,6 +169,177 @@ const go = (root, request, server, launch = forbidden, desktop = forbidden, tool
   transfer(root, request, launch, server.prepare, desktop, instant, {...server.tools, ...tools})
 
 const notices = async root => (await readNotices(root)).map(({status, thread, kind, done}) => ({status, thread, kind, done}))
+
+test('excluded clients, failure types and compaction do not even create an empty successor', async t => {
+  for (const [originator, options, extra] of [
+    ['codex-tui', {targets:['desktop']}, {}], ['Codex Desktop', {targets:['cli','shared']}, {}],
+    ['shared', {targets:['cli']}, {}], ['codex-tui', {triggers:['context','other']}, {}],
+    ['codex-tui', {includeCompaction:false}, {compact:true}], ['Codex Desktop', {triggers:[]}, {}]
+  ]) {
+    const root = await home(t)
+    const request = await stopped(root, {originator})
+    const server = codex(root)
+    const result = await go(root, {...request, ...extra, preferences:continuation(options)}, server)
+    assert.equal(result, 'out-of-scope')
+    assert.equal(server.calls.length, 0)
+  }
+})
+
+test('the configured multiline command reaches the checked queue and the scope can withdraw it', async t => {
+  const root = await home(t)
+  const request = await stopped(root, {approval:'on-request'})
+  const server = codex(root, {approval:'on-request'})
+  const preferences = continuation({targets:['cli'], triggers:['turn'],
+    handoffPrompt:'核对 {brief}\n{turn} · {source} · {cwd} · {provider} · {model}'})
+  assert.equal(await go(root, {...request, preferences, deliveryMode:'background'}, server), 'needs-open')
+  const brief = path.join(await folderOf(root), 'brief.json')
+  assert.equal(server.queue[0].input[0].text, '【Pirten 自动接续 ' + source + '】核对 ' + brief +
+    '\ntask · ' + source + ' · ' + root + ' · pirten · ' + model)
+  const keep = savedSwitch([{spec:root, options:{providers:['pirten'], targets:['desktop']}}], root)
+  const {withdrawPending} = await import('../launch.mjs')
+  assert.equal(await withdrawPending(root, async () => ['codex'], keep, server.open), 1)
+  assert.equal(server.queue.length, 0)
+})
+
+test('auto dispatches CLI through the daemon or stdio without touching the composer', async t => {
+  for (const daemon of [true, false]) {
+    const root = await home(t)
+    const request = await stopped(root, {originator: daemon ? 'shared' : 'codex-tui'})
+    const server = codex(root, {daemon})
+    let keys = 0
+    const status = await go(root, {...request, deliveryMode:'auto'}, server, () => { keys++ }, forbidden,
+      {terminal: forbidden})
+    assert.equal(status, 'resumed-background')
+    assert.equal(keys, 0)
+    assert.deepEqual(server.calls.filter(c => c.method === 'thread/resume' && c.shared !== undefined)
+      .map(c => c.shared), [daemon])
+    assert.equal(server.started, 1)
+    assert.equal(server.queue.length, 0)
+    const [link] = await handoffIndex(root)
+    assert.equal(link.via, daemon ? 'proxy' : 'stdio')
+    assert.equal(link.confirmed, true)
+    assert.equal(link.thread, uuid(2))
+  }
+})
+
+test('Mac CLI auto uses the same verified server, configured template and delivery receipt', async t => {
+  const root = await home(t)
+  const request = await stopped(root)
+  const server = codex(root)
+  const job = {...request, target:'codexhost', cli:true, deliveryMode:'auto',
+    preferences:continuation({handoffPrompt:'从 {brief} 接着做 {turn}'})}
+  const calls = []
+  const touch = () => { calls.push('typed'); return 'same-tab' }
+  assert.equal(await go(root, job, server, touch, forbidden, {prepare:server.prepare}), 'resumed-background')
+  assert.deepEqual(calls, [])
+  assert.equal(server.started, 1)
+  const record = server.calls.find(r => r.method === 'thread/queue/add')
+  assert.match(record.params.input[0].text, /brief\.json 接着做 task/)
+  assert.equal((await handoffIndex(root))[0].via, 'stdio')
+  assert.equal(await go(root, job, server, touch, forbidden, {prepare:server.prepare}), 'duplicate')
+})
+
+test('an interactive terminal is only opened for the checked ID and stays out of the command text', async t => {
+  const root = await home(t)
+  const command = [path.join(root, 'node.exe'), path.join(root, 'codex cli', 'codex.js')]
+  let calls = 0
+  function start(exe, args, opts) {
+    calls++
+    assert.equal(path.basename(exe), 'wt.exe')
+    assert.deepEqual(args, ['-w', '0', 'new-tab', '-d', root, ...command, 'resume', uuid(2)])
+    assert.equal(opts.shell, false)
+    const child = Object.assign(new EventEmitter(), {unref() {}})
+    queueMicrotask(() => child.emit('spawn'))
+    return child
+  }
+  const local = process.env.LOCALAPPDATA
+  try {
+    process.env.LOCALAPPDATA = root
+    assert.equal(await openTerminalThread(command, root, uuid(2), start), true)
+    assert.equal(await openTerminalThread(command, root + '; exit', uuid(2), start), false)
+    assert.equal(await openTerminalThread(command, root, 'invalid', start), false)
+    assert.equal(calls, 1)
+    const fallback = (exe, args, opts) => {
+      const child = Object.assign(new EventEmitter(), {unref() {}})
+      if (path.basename(exe) === 'wt.exe') queueMicrotask(() => child.emit('error', new Error('ENOENT')))
+      else {
+        assert.equal(path.basename(exe), 'powershell.exe')
+        assert.equal(opts.env.PIRTEN_THREAD, uuid(2))
+        assert.equal(opts.env.PIRTEN_SCRIPT, command[1])
+        assert.equal(opts.env.PIRTEN_DIRECTORY, root)
+        assert.ok(!Buffer.from(args.at(-1), 'base64').toString('utf16le').includes(root))
+        queueMicrotask(() => child.emit('spawn'))
+      }
+      return child
+    }
+    assert.equal(await openTerminalThread(command, root, uuid(2), fallback), true)
+  } finally {
+    if (local === undefined) delete process.env.LOCALAPPDATA
+    else process.env.LOCALAPPDATA = local
+  }
+})
+
+test('auto opens the same queued CLI target for approval or unavailable servers, once', async t => {
+  for (const approval of ['on-request', 'never']) {
+    const root = await home(t)
+    const request = await stopped(root, {approval})
+    const server = codex(root, {approval, standalone:false})
+    const opened = []
+    const terminal = async (command, cwd, thread) => {
+      opened.push([command, cwd, thread])
+      await server.run(thread, server.queue.shift().input[0].text)
+      return true
+    }
+    const job = {...request, deliveryMode:'auto', active: () => true}
+    assert.equal(await go(root, job, server, forbidden, forbidden, {terminal}), 'resumed')
+    assert.equal(await go(root, job, server, forbidden, forbidden, {terminal}), 'duplicate')
+    assert.deepEqual(opened, [[['codex'], root, uuid(2)]])
+    assert.equal(server.calls.filter(c => c.method === 'thread/queue/add').length, 1)
+    assert.equal(server.calls.some(c => c.method === 'turn/start'), false)
+  }
+})
+
+test('background mode keeps desktop links and approval windows closed, including at completion', async t => {
+  for (const approval of ['on-request', 'never']) {
+    const root = await home(t)
+    const request = await stopped(root, {approval, originator:'Codex Desktop'})
+    const server = codex(root, {approval})
+    let shown = 0
+    const window = async () => { shown++; return 'desktop-not-opened' }
+    const deliveryMode = 'background'
+    const status = await go(root, {...request, deliveryMode}, server, window, window, {terminal:window})
+    assert.equal(status, approval === 'never' ? 'resumed-background' : 'needs-open')
+    await watchRuns(root, new Set([provider]), {...server.tools, deliveryMode, open:window})
+    assert.equal(shown, 0)
+    assert.equal(server.queue.length, approval === 'never' ? 0 : 1)
+  }
+})
+
+test('noninteractive codex exec stays in the background even with original window selected', async t => {
+  const root = await home(t)
+  const request = await stopped(root)
+  const file = rollout(root, source)
+  await writeFile(file, (await readFile(file, 'utf8')).replace('"source":"cli"', '"source":"exec"')
+    .replace('"codex-tui"', '"codex_exec"'))
+  const server = codex(root)
+  let windows = 0
+  const open = async () => { windows++; return 'terminal-unavailable' }
+  assert.equal(await go(root, {...request, deliveryMode:'window'}, server, open, open, {terminal:open}), 'resumed-background')
+  assert.equal(windows, 0)
+  assert.equal((await json(surfaceFile(root, uuid(2)))).surface, 'exec')
+})
+
+test('window mode prefers the original tab and switches to native background on helper failure', async t => {
+  const root = await home(t)
+  const request = await stopped(root)
+  const server = codex(root)
+  const calls = []
+  const status = await go(root, {...request, deliveryMode:'window'}, server,
+    (turn, brief, file, options) => { calls.push(options.successor); return 'python-missing' })
+  assert.deepEqual(calls, [uuid(2)])
+  assert.equal(status, 'resumed-background')
+  assert.equal(server.started, 1)
+})
 
 // ---- D4: one live successor per source ----
 

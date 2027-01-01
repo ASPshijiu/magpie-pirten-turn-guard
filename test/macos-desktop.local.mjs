@@ -16,7 +16,8 @@ const bin=macCodex()
 assert.ok(bin,'请先安装 Mac 版 Codex 桌面端')
 let root,home,cwd,env
 const manual=process.argv.includes('--manual')
-const background=process.argv.includes('--background')
+const onlyBackground=process.argv.includes('--background-only')
+const background=onlyBackground || process.argv.includes('--background')
 let opens=0
 const model='gpt-6.3-astra', failure='pirten: 当前会话已达 '+(manual?80:100)+' 轮上限，请新开会话继续'
 let source,reader,guard,original,successor
@@ -107,6 +108,7 @@ try {
   }})
   const log=path.join(root,'usage.jsonl'),config=path.join(root,'plugins.json')
   const options={desktop:true,enabled:true,providers:['pirten'],delaySeconds:1,askBranch:true,archiveOriginal:true}
+  if (onlyBackground) Object.assign(options,{deliveryMode:'background',handoffPrompt:'按最新要求继续 {provider}，读 {brief}'})
   await writeFile(config,JSON.stringify(options));await writeFile(log,'')
   const queue=archiveQueue(home,config)
   let published
@@ -131,9 +133,11 @@ try {
   guard.dispose()
   guard=boot()
   await guard.start(options)
+  if (onlyBackground) reader=await until(async()=> (await queue.awaiting())[0]?.reader)
   await until(async()=> reader && (await records(reader)).filter(r=>r.payload.type==='task_complete').length>=2)
   assert.equal(requests[1],branchPrompt)
-  assert.equal(opens,background?3:1)
+  assert.equal(opens,onlyBackground?0:background?3:1)
+  if (onlyBackground) assert.ok(requests[2]?.includes('按最新要求继续 pirten，读 '))
   if(background){
     assert.equal(pictures[0].length,1)
     assert.deepEqual(pictures[1],[])
@@ -156,7 +160,7 @@ try {
   assert.deepEqual(await queue.awaiting(),[])
   assert.equal((await lookupThread(home,reader)).archived,0)
   assert.equal(requests.length,4)
-  console.info('Mac 本机 Codex 验证通过，'+(background?'链接未打开时后台接续':manual?'手动补接 80 轮错误':'自动接续 100 轮错误')+'，重载后交接仅执行一次，释放写入锁后原对话已归档。')
+  console.info('Mac 本机 Codex 验证通过，'+(onlyBackground?'仅后台接续和自定义文案':background?'链接未打开时后台接续':manual?'手动补接 80 轮错误':'自动接续 100 轮错误')+'，重载后交接仅执行一次，释放写入锁后原对话已归档。')
 } finally {
   guard?.dispose()
   await Promise.allSettled([original?.close(),successor?.close()])

@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>对话回看 · Pirten 百轮守护</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: light-dark(#f8f9f7,#171919);
+      --fg: light-dark(#182423,#e2ebe9);
+      --muted: light-dark(#566362,#b1c0bf);
+      --line: light-dark(#dce3df,#3a4544);
+      --accent: light-dark(#00685b,#74dacc);
+      font: 16px/1.7 Inter,"Microsoft YaHei UI",sans-serif;
+    }
+    * {box-sizing:border-box}
+    body {margin:0; background:var(--bg); color:var(--fg)}
+    header {position:sticky; top:0; z-index:1; background:var(--bg); border-bottom:1px solid var(--line)}
+    .wrap,main {max-width:880px; margin:auto; padding:16px 24px}
+    h1 {margin:0; font-size:21px}
+    #where,small,#feedback {font-size:13px; color:var(--muted); overflow-wrap:anywhere}
+    .tools {display:flex; gap:8px; margin:12px 0 5px; flex-wrap:wrap}
+    input,button,select {background:transparent; font:inherit; font-size:14px; padding:6px 12px; border:1px solid var(--line); border-radius:8px; color:inherit}
+    option {background:Canvas}
+    h2 {font-size:14px; font-weight:500; text-align:center; color:var(--muted); overflow-wrap:anywhere; margin:20px 0}
+    input {flex:1; min-width:150px}
+    button {cursor:pointer}
+    button:hover,button[aria-pressed=true] {border-color:var(--accent); color:var(--accent)}
+    article {margin:0 0 20px; padding:8px 18px 16px; border-bottom:1px solid var(--line)}
+    article.user {background:color-mix(in srgb,var(--accent) 8%,var(--bg)); border:0; border-radius:14px; padding-top:16px}
+    strong {font-size:14px; color:var(--accent); margin-right:12px}
+    p {white-space:pre-wrap; overflow-wrap:anywhere; margin:8px 0 0}
+    @media (max-width:540px) { .wrap,main {padding:12px} input {flex-basis:100%} article {padding-inline:12px} }
+  </style>
+  <script src="/reader.js" defer></script>
+</head>
+<body>
+  <header><div class="wrap">
+    <h1>对话回看</h1>
+    <div id="where">本机只读 · 仅展示用户与助手消息</div>
+    <div class="tools">
+      <select id="segment" aria-label="选择接续段落" hidden><option value="">全部会话</option></select>
+      <input type="search" id="query" aria-label="搜索对话" placeholder="搜索这段对话">
+      <button id="questions" aria-pressed="false">只看提问</button>
+      <button id="first">开头</button>
+      <button id="last">末尾</button>
+    </div>
+    <div role="status" id="feedback">正在读取本机记录…</div>
+  </div></header>
+  <main></main>
+</body>
+</html>

@@ -830,7 +830,7 @@ test('升级后只恢复配置文件仍原样保留的旧版等待记录', {skip
   assert.deepEqual(await queue.pending(),[])
 })
 
-test('手动接续另一条对话不影响已确认的归档等待，关闭自动归档时撤销等待', {skip: process.platform === 'win32' && 'requires POSIX owner and mode checks'}, async t=>{
+test('切换只读回看、跳转或手动补接不影响已确认的归档等待，关闭自动归档时撤销等待', {skip: process.platform === 'win32' && 'requires POSIX owner and mode checks'}, async t=>{
   const {archiveQueue}=await import('../pirten.hooks.mjs')
   const {home,ticket,receiver,prefix,read,usage}=await accepted(t,true,commandSessions('running 17'))
   await writeFile(receiver,prefix+read+usage)
@@ -842,6 +842,8 @@ test('手动接续另一条对话不影响已确认的归档等待，关闭自�
   const queue=archiveQueue(home,config)
   await queue.save({...ticket,archive:true})
   await put({archiveOriginal:true,followCodexHost:true})
+  assert.equal((await queue.pending()).length,1)
+  await put({archiveOriginal:true,historyViewer:true})
   assert.equal((await queue.pending()).length,1)
   await put({archiveOriginal:true,manualHandoff:{key:'b'.repeat(64),at:Date.now()}})
   assert.equal((await queue.pending()).length,1)

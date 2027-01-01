@@ -35,6 +35,7 @@ function list() {
 // Only replace byte-for-byte, unmodified Mac builds. Keep custom
 // installations untouched. Each rename is atomic, with the manifest last.
 const knownBuilds = new Set([
+  '28d254b515e65ce4c862f8e0b67f7d3b36e1cbce8b9c1ca29fcf7ce4a0da0dc6',
   '49ff822146303efcc3a378f517f4b569cafdc526c30e488f64dc55fa1b00949b',
   'be06f3d42a1eb0c7b3de8c3b0df1bc355bf34b6103d838f0c3e7d77a4613bd57',
   '8e244cbed760b16992776a2bfc8d38aec4e7a0e05c11e0111cff50c28e062d6b',
@@ -68,6 +69,16 @@ async function ensureDirectory(file) {
   if (!(await lstat(dir)).isDirectory()) throw new Error('安装子目录异常')
 }
 
+const addedModules = new Set([
+  'belay.mjs', 'belay-sync.mjs', 'successor.mjs', 'stop.mjs',
+  'idle_review.py', 'desktop.mjs', 'runtime.mjs', 'usage.mjs',
+  'subagent.mjs', 'mac-guard.mjs', 'manual.mjs', 'LICENSE',
+  'mac-terminal.mjs', 'same_tab_macos.py', 'bin/codex-guard', 'codexhost-follow/manifest.json',
+  'codexhost-follow/follow.mjs', 'config.mjs', 'logs.mjs', 'threads.mjs',
+  'review.mjs', 'review.worker.mjs', 'history.mjs', 'reader.html',
+  'reader.js', 'page/customize.js', 'page/history.js',
+])
+
 async function upgradeKnownBuild(pkg) {
   const files = ['package.json', ...pkg.files]
   const hash = createHash('sha256')
@@ -79,7 +90,7 @@ async function upgradeKnownBuild(pkg) {
       if (error.code !== 'ENOENT') throw error
     })
     // 旧版清单不含新增模块，校验原有全部文件后才添加新模块。
-    if (!info && ['belay.mjs','belay-sync.mjs','successor.mjs','stop.mjs','idle_review.py','desktop.mjs','runtime.mjs','usage.mjs','subagent.mjs','mac-guard.mjs','manual.mjs','LICENSE','mac-terminal.mjs','same_tab_macos.py','bin/codex-guard','codexhost-follow/manifest.json','codexhost-follow/follow.mjs'].includes(name) && updates.length) {
+    if (!info && addedModules.has(name) && updates.length) {
       updates.unshift({file,next:await readFile(path.join(source,name))})
       continue
     }

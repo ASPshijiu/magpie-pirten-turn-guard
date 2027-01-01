@@ -1,10 +1,10 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
+import { scanLog, usageArchives } from '../logs.mjs'
 import { appendFile, copyFile, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
-import { gunzipSync } from 'node:zlib'
 import { candidate, findRollout, handoffFolder, readHandoff, surfaceFile } from '../handoff.mjs'
 import { onProvider } from '../privacy.middleware.mjs'
 import { helperResult, launchHandoff, launchPending, transfer } from '../launch.mjs'
@@ -25,23 +25,14 @@ async function requireLocalFile(file, label) {
 }
 
 async function usageRows() {
-  const parse = text => text.split('\n').map(line => line.replace(/^\0+/, '')).filter(Boolean).map(line => JSON.parse(line))
-  const active = parse(await requireLocalFile(usageFile, 'Magpie usage.jsonl'))
-  // The earliest fixed replay is Dec 25. Magpie rotates the whole log, including
-  // those requests, so walk backwards until the recording covers that date.
-  const parts = [active]
-  const archive = path.join(path.dirname(usageFile), 'usage-archive')
-  const names = await readdir(archive).catch(error => {
-    if (error.code === 'ENOENT') return []
-    throw error
-  })
-  for (const name of names.filter(name => /\.jsonl(?:\.gz)?$/.test(name)).sort().reverse()) {
-    if (parts[0][0]?.t?.slice(0, 10) < '2026-12-25') break
-    const bytes = await readFile(path.join(archive, name))
-    const rows = parse((name.endsWith('.gz') ? gunzipSync(bytes) : bytes).toString('utf8'))
-    if (rows.length) parts.unshift(rows)
+  const rows = []
+  for (const file of [...await usageArchives(usageFile), usageFile]) {
+    await scanLog(file, row => {
+      if (['codex', 'pirten_guard'].includes(row.agent) &&
+          (row.status >= 400 || row.ms > 1200000)) rows.push(row)
+    })
   }
-  return parts.flat()
+  return rows
 }
 
 // Classify expected outcomes from the gateway, before invoking plugin code.
@@ -636,12 +627,14 @@ test('the loaded host watches past both recorded 20-minute requests and recovers
       import assert from 'node:assert/strict'
       import os from 'node:os'
       import cp from 'node:child_process'
+      import fs from 'node:fs'
       import { syncBuiltinESMExports } from 'node:module'
       import { readFileSync, appendFileSync, writeFileSync } from 'node:fs'
       import { setTimeout as wait } from 'node:timers/promises'
       os.homedir = () => process.cwd()
       process.env.CODEX_HOME = process.cwd()
       cp.spawn = cp.execFile = () => assert.fail('unexpected subprocess')
+      fs.watch = () => { throw Error('no file events in this replay') }
       syncBuiltinESMExports()
       Object.defineProperty(process.versions, 'bun', {value:'offline'})
       const file = '.config/magpie/usage.jsonl'
@@ -656,7 +649,7 @@ test('the loaded host watches past both recorded 20-minute requests and recovers
       }
       globalThis.clearInterval = () => { tick = undefined }
       globalThis.setTimeout = () => { scheduled++ }
-      await import('./pirten.hooks.mjs')
+      const {onRequest, onResponse} = await import('./pirten.hooks.mjs')
       assert.equal(typeof tick, 'function')
       for (let i=0; i<200; ++i) {
         try { if (cursor().offset === 0) break } catch {}
@@ -668,10 +661,16 @@ test('the loaded host watches past both recorded 20-minute requests and recovers
         await tick()
         assert.equal(typeof tick, 'function')
         now = Date.parse(row.t) + row.ms
+        const ctx = {protocol:'responses', agent:'pirten_guard', session:row.session, state:{}, success:false}
+        onRequest({},ctx)
+        assert.equal(ctx.state.guardSession, row.session)
         appendFileSync(file, JSON.stringify(row) + String.fromCharCode(10))
+        // First row: the response hook alone wakes the reader. Second
+        // row: a dropped hook is recovered by the ordinary polling tick.
+        if (!index) onResponse(null,ctx)
         // A previous poll may still be closing the file after saving the cursor.
         for (let i=0; i<200 && scheduled<=index; ++i) {
-          await tick()
+          if (index) await tick()
           await wait(5)
         }
         assert.equal(scheduled, index+1)

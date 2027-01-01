@@ -190,3 +190,13 @@ test('终端遇到草稿、原会话新活动或首个按键已被认领时不�
   assert.equal(await attempt(28, false, true), 'session-changed')
   assert.equal(await attempt(28, true, false), 'duplicate')
 })
+
+test('Mac terminal without Python can still open a checked new tab, except for opt-in branch questions', async () => {
+  const opened = []
+  const run = askBranch => launchMacHandoff({}, {}, 'brief.json',
+    {askBranch, backgroundCurrent:async () => true, claimTab:() => true},
+    async () => ({code:26}), async () => opened.push('open'))
+  assert.equal(await run(false), 'background-tab')
+  assert.equal(await run(true), 'python-missing')
+  assert.deepEqual(opened, ['open'])
+})

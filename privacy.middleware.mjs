@@ -500,7 +500,7 @@ export function onProvider(body, ctx) {
   const handoff = options.enabled !== false
   const cleanHistory = maskTools || maskCalls || maskReplies || maskSubagents || handoff
   if (!cleanHistory && !magpie) return
-  const ids = Array.isArray(options.providers) ? options.providers : [options.provider]
+  const ids = Array.isArray(options.providers) ? options.providers : [options.provider ?? 'pirten']
   const id = ctx.provider && ctx.provider.id
   if (!id || !ids.includes(id) || !body || typeof body !== 'object') return
   const input = Array.isArray(body.input) ? body.input : []

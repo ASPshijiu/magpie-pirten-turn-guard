@@ -46,7 +46,17 @@
     "same_tab_macos.py",
     "bin/codex-guard",
     "codexhost-follow/manifest.json",
-    "codexhost-follow/follow.mjs"
+    "codexhost-follow/follow.mjs",
+    "config.mjs",
+    "logs.mjs",
+    "threads.mjs",
+    "review.mjs",
+    "review.worker.mjs",
+    "history.mjs",
+    "reader.html",
+    "reader.js",
+    "page/customize.js",
+    "page/history.js"
   ],
   "magpie": {
     "name": "Pirten百轮守护 · CodexHost",
@@ -61,20 +71,13 @@
     ],
     "options": {
       "enabled": true,
-      "providers": [],
+      "providers": [
+        "pirten"
+      ],
       "delaySeconds": 1,
-      "askBranch": false,
-      "continueGoal": false,
-      "desktop": false,
-      "archiveOriginal": false,
-      "followCodexHost": false,
-      "protectTools": true,
-      "belay": false,
-      "deleteBelayOriginal": false,
-      "archiveClosedBelay": false,
-      "belayIdleMinutes": 0,
       "stopOnRejection": true,
       "resumeAfterStop": 0,
+      "protectTools": true,
       "rewriteToolCalls": false,
       "rewriteReplies": false,
       "protectSubagents": true,
@@ -82,7 +85,41 @@
       "idleReview": false,
       "reviewRepo": "",
       "reviewSince": 0,
-      "continueSubagents": false
+      "askBranch": false,
+      "continueGoal": false,
+      "desktop": false,
+      "archiveOriginal": false,
+      "belay": false,
+      "deleteBelayOriginal": false,
+      "archiveClosedBelay": false,
+      "belayIdleMinutes": 0,
+      "continueSubagents": false,
+      "deliveryMode": "auto",
+      "historyViewer": false,
+      "targets": [
+        "cli",
+        "shared",
+        "desktop",
+        "subagent",
+        "exec",
+        "codexhost",
+        "belay"
+      ],
+      "triggers": [
+        "turn",
+        "context",
+        "other"
+      ],
+      "includeCompaction": true,
+      "handoffPrompt": "",
+      "subagentPrompt": "",
+      "userMessages": 24,
+      "childMessages": 6,
+      "progressMessages": 12,
+      "fileCount": 80,
+      "imageCount": 6,
+      "includeTools": true,
+      "followCodexHost": false
     },
     "page": {
       "title": "Pirten百轮守护 · CodexHost",
@@ -102,8 +139,12 @@
     "test:all": "npm test && node test/history.mjs",
     "corpus:record": "py -3 -X utf8 -B test/record-history.local.py",
     "test:corpus": "node --experimental-sqlite test/replay-corpus.local.mjs",
-    "test:idle-history": "python3 -B test/idle-history.local.py"
+    "test:idle-history": "python3 -B test/idle-history.local.py",
+    "test:terminal:macos": "python3 -B test/test_same_tab_macos.py"
   },
-  "upstreamVersion": "1.13.0",
-  "license": "MIT"
+  "upstreamVersion": "1.14.0",
+  "license": "MIT",
+  "bin": {
+    "codex-guard": "./bin/codex-guard"
+  }
 }

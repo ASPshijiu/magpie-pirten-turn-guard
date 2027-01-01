@@ -5,7 +5,7 @@ import {request} from 'node:https'
 import os from 'node:os'
 import path from 'node:path'
 import {setTimeout as sleep} from 'node:timers/promises'
-import {branchPrompt, findRollout, handoffError, promptFor, sessionId, sourceSnapshot} from './handoff.mjs'
+import {branchPrompt, briefPrompt, findRollout, handoffError, promptFor, sessionId, sourceSnapshot} from './handoff.mjs'
 
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i
 
@@ -220,7 +220,7 @@ export async function launchBelay(turn,brief,saved,options) {
       branch=await send(branchPrompt)
       if (!branch || !await branchReady(client,ws,created.id,branch,options.current)) return 'belay-branch-stopped'
     }
-    const sent=await send(promptFor(brief.source,saved,false,brief.pendingQuestions),branch)
+    const sent=await send(briefPrompt(brief,saved),branch)
     // 发送回执只有 Belay 消息编号。Codex 轮次要在读完摘要后通过这条消息核对。
     if (sent) options.onHandoff?.(reader,undefined,{ws,sourceId:session.id,readerId:created.id,
       entryId:sent.id,entryTurn:sent.turn,settings:session.settings,endpoint:session.endpoint})

@@ -5,11 +5,14 @@ import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { cleanupReadBrief, digest, selectedProviders, sessionId } from './handoff.mjs'
-import { recoverMacWaiting, transfer, watchMacRuns } from './launch.mjs'
+import { macBinaries, recoverMacWaiting, recoverPending, transfer, watchMacRuns, watchRuns, withdrawPending } from './launch.mjs'
+import { continuation, inScope } from './config.mjs'
 import { finishHandoff, followHandoff } from './codexhost.mjs'
 import { finishBelayDeletion } from './belay.mjs'
 import { createBelaySync } from './belay-sync.mjs'
 import { createMacDesktop,macCodex,openMacThread } from './desktop.mjs'
+import { findCodex as findMacCli } from './mac-terminal.mjs'
+import { resumeThread } from './successor.mjs'
 import { isStopped,recordStop,supplierStop } from './stop.mjs'
 import { followUsage,pauseUsage,requestKey } from './usage.mjs'
 import { continueSubagents,withdrawSubagents } from './subagent.mjs'
@@ -49,8 +52,8 @@ export function archiveQueue(home, config = path.join(os.homedir(), '.config', '
     if (info && !previous?.includes?.('/')) {
       const plugin = configuredPlugin(config)
       if (plugin) {
-        // Saving a single manual action must not revoke unrelated archive waits.
-        const {manualHandoff,followCodexHost,...options}=plugin.options||{}
+        // 查看历史、窗口跳转和单次手动补接都不改变已确认的归档权限。
+        const {manualHandoff,followCodexHost,historyViewer,...options}=plugin.options||{}
         return digest(JSON.stringify([!!plugin.off,!!plugin.disabled,Object.entries(options).sort(([a],[b])=>a.localeCompare(b))]))
       }
     }
@@ -205,12 +208,11 @@ function belayDeleteEnabled(provider) {
   return options?.deleteBelayOriginal===true && selectedProviders(options).has(provider)
 }
 
-export function createGuard({ home, usage, platform, launch, finish = finishHandoff, connect, queue, belayConnect, macDesktop, statusPublisher=startStatus,
+export function createGuard({ home, usage, platform, launch, finish = finishHandoff, connect, queue, belayConnect, macDesktop, statusPublisher=startStatus, observed={},
   durable=false, childLaunch=continueSubagents, verifyDelete = belayDeleteEnabled, startSync = createBelaySync,
   verifyIdle = minutes => liveBelayOptions()?.belayIdleMinutes===minutes }) {
   const target = platform==='darwin' ? 'codexhost' : undefined
   let timer, current, settings, read, inFlight, watcher, refreshStatus
-  const observed={}
   const children = new Map()
   function observe(client,delivery) {
     if (client) observed.client=client
@@ -398,7 +400,11 @@ export function createGuard({ home, usage, platform, launch, finish = finishHand
     const task = setTimeout(async () => {
       try {
         // 不让长时间运行的构建或模拟器占住接手对话的文件流。
-        if (client==='codexhost' && settings.desktop && statSync(path.join(home,'pirten-handoff','successors',reader+'.json'),{throwIfNoEntry:false})?.isFile()) client='desktop'
+        const link = path.join(home,'pirten-handoff','successors',reader+'.json')
+        if (client==='codexhost' && statSync(link,{throwIfNoEntry:false})?.isFile()) {
+          if (JSON.parse(readFileSync(link, 'utf8')).surface === 'cli') client = 'cli'
+          else if (settings.desktop) client = 'desktop'
+        }
         const result = await cleanupReadBrief(home, reader, client, receipt => {
           void received(receipt).catch(logError)
         })
@@ -427,8 +433,10 @@ export function createGuard({ home, usage, platform, launch, finish = finishHand
       try {
         if (!await allowed()) return
         const codex=macCodex()
-        const status=await childLaunch(home,request,{codex,allowed,signal:controller.signal,
-          desktop:thread=>openMacThread(thread,codex),mac:settings,belayConnect,connect})
+        const status=await childLaunch(home,{...request,preferences:settings.preferences},{
+          codex:surface => surface==='cli' ? [findMacCli,macCodex] : [macCodex,findMacCli],
+          wake:(dir,input) => resumeThread(findMacCli() || codex,dir,input,false),allowed,signal:controller.signal,
+          deliveryMode:settings.deliveryMode,desktop:thread=>openMacThread(thread,codex),mac:settings,belayConnect,connect})
         console.info('[pirten-handoff]',request.id.slice(0,8),status)
         await report(request.id,status,request.target,request.id,request.ended,'child')
         retry=status==='subagent-waiting' || status==='app-server-failed'
@@ -477,10 +485,12 @@ export function createGuard({ home, usage, platform, launch, finish = finishHand
           return
         }
         job.done = transfer(home, { ...request, cli: durable && !request.manualTurn, belayConnect, desktop:settings.desktop,macDesktop:desktopClient,onSurface:client=>{job.client=client;observe(client)}, askBranch: settings.askBranch,
+          preferences:settings.preferences, deliveryMode:settings.deliveryMode,
+          resumeAfterStop: settings.resumeAfterStop, stopOnRejection: settings.stopOnRejection,
           continueGoal: job.goal, deleteBelayOriginal: job.deleteBelayOriginal,
-          followHost: durable && !belay && settings.followCodexHost ? (source, reader) =>
+          followHost: durable && !belay && settings.deliveryMode !== 'background' && settings.followCodexHost ? (source, reader) =>
             followHandoff(home, source, reader, () => !job.cancelled && origin === watcher &&
-              settings.enabled && settings.followCodexHost && settings.providers.has(request.provider)) : undefined,
+              settings.enabled && settings.followCodexHost && settings.deliveryMode!=='background' && settings.providers.has(request.provider)) : undefined,
           onReader:reader=>{job.reader=reader},
           onHandoff: ticket => {
             job.reader=ticket.reader
@@ -498,7 +508,8 @@ export function createGuard({ home, usage, platform, launch, finish = finishHand
             settings.enabled && settings.providers.has(request.provider) }, launch, connect)
         const status = await job.done
         job.status=status
-        retry = ['codexhost-unavailable','belay-unavailable','desktop-unconfirmed'].includes(status)
+        retry = ['codexhost-unavailable','belay-unavailable','desktop-unconfirmed','app-server-failed',
+          'resume-unconfirmed','claimed','codex-missing'].includes(status)
         observe(undefined,status)
         await report(request.id,deliveryStatus(status),job.client,job.reader,request.ended)
         console.info('[pirten-handoff]', request.id.slice(0, 8), status)
@@ -518,10 +529,17 @@ export function createGuard({ home, usage, platform, launch, finish = finishHand
     pending.set(request.id, job)
   }
 
-  function cancelQueued(keep=()=>false,keepDesktop=keep) {
+  function cancelQueued(keep=()=>false,keepDesktop=keep,keepCli=keep) {
     for (const child of children.values()) child.abort()
     if (!durable) return
-    void withdrawSubagents(home,macCodex,keep).catch(logError)
+    void withdrawSubagents(home,()=>macCodex() || findMacCli(),keep).catch(logError)
+    if (process.platform === 'darwin') {
+      const commands = []
+      void withdrawPending(home, async index => {
+        if (!commands.length) for await (const command of macBinaries('cli')) commands.push(command)
+        return commands[index || 0]
+      }, keepCli).catch(logError)
+    }
     void desktopClient.withdraw?.(keepDesktop).catch(logError)
   }
 
@@ -565,7 +583,7 @@ export function createGuard({ home, usage, platform, launch, finish = finishHand
     const belay = target === 'codexhost' && ctx.options?.belay === true
     if (!target || ctx.protocol !== 'responses') return
     if (durable) refreshStatus ??= statusPublisher(home, () => Boolean(timer), observed)
-    const prepared = target==='codexhost' && ctx.options?.desktop===true && ctx.agent==='pirten_guard'
+    const prepared = target==='codexhost' && ctx.agent==='pirten_guard'
     if (ctx.agent && ctx.agent !== 'codex' && !prepared && !(ctx.agent === 'belay' && target === 'codexhost' && (belay || timer))) return
     if (!belay) seenBelay=false
     if (belay && !seenBelay && ctx.agent === 'belay' && sessionId.test(ctx.session) && ctx.options?.enabled !== false) {
@@ -592,6 +610,8 @@ export function createGuard({ home, usage, platform, launch, finish = finishHand
     const providers = selectedProviders(ctx.options)
     settings = {
       providers,
+      preferences: continuation(ctx.options),
+      deliveryMode: ['window', 'background'].includes(ctx.options?.deliveryMode) ? ctx.options.deliveryMode : 'auto',
       enabled: ctx.options?.enabled !== false,
       desktop: target==='codexhost' && ctx.options?.desktop===true,
       delaySeconds: ctx.options?.delaySeconds,
@@ -638,11 +658,14 @@ export function createGuard({ home, usage, platform, launch, finish = finishHand
     }
     paused=false
     const archiveClosed=belay && ctx.options.archiveClosedBelay===true
-    const key = JSON.stringify([belay,archiveClosed,settings.desktop,settings.children,...providers])
+    const key = JSON.stringify([belay,archiveClosed,settings.desktop,settings.children,settings.preferences.targets,
+      settings.preferences.triggers,settings.preferences.compact,...providers])
     if (timer && current === key) return
     stop()
     current = key
-    cancelQueued(provider=>providers.has(provider) && settings.children,provider=>providers.has(provider) && settings.desktop)
+    cancelQueued((provider, request)=>providers.has(provider) && settings.children && inScope(settings.preferences,request),
+      provider=>providers.has(provider) && settings.desktop && settings.preferences.targets.includes('desktop'),
+      (provider, request)=>providers.has(provider) && inScope(settings.preferences,request))
 
     try {
       if (archiveClosed) {
@@ -668,7 +691,7 @@ export function createGuard({ home, usage, platform, launch, finish = finishHand
         settings.deleteBelayOriginal ? 'belay-delete-on' : 'belay-delete-off',
         settings.continueGoal ? 'goal-on' : 'goal-off',
         settings.archiveOriginal ? 'archive-on' : 'archive-off',
-        settings.followCodexHost ? 'follow-on' : 'follow-off',
+        settings.followCodexHost && settings.deliveryMode!=='background' ? 'follow-on' : 'follow-off',
         settings.children ? 'subagent-on' : 'subagent-off')
       timer = setInterval(poll, 1000)
       timer.unref?.()
@@ -678,6 +701,7 @@ export function createGuard({ home, usage, platform, launch, finish = finishHand
     }
   }
 
+  let nextCliRuns = 0, following = false
   function poll() {
     if (sync && Date.now()>=nextSync) {
       nextSync=Date.now()+5000
@@ -685,6 +709,18 @@ export function createGuard({ home, usage, platform, launch, finish = finishHand
     }
     if (!read || inFlight) return inFlight
     checkBackground()
+    if (durable && process.platform === 'darwin' && !following && Date.now() >= nextCliRuns) {
+      nextCliRuns = Date.now() + 5000
+      following = true
+      const owner = watcher
+      void watchRuns(home, settings.providers, {
+        binaries: macBinaries, deliveryMode: settings.deliveryMode,
+        open: thread => openMacThread(thread, macCodex()),
+        active: (provider, request) => watcher === owner && settings.enabled && settings.providers.has(provider) &&
+          inScope(settings.preferences, request),
+        stopped: async () => settings.stopOnRejection && await isStopped(home, settings.resumeAfterStop)
+      }).then(changed => { if (changed) refreshStatus?.() }).catch(logError).finally(() => { following = false })
+    }
     for (const [id,ticket] of handoffs) {
       if (Date.now()>=ticket.expires) { cancelHandoff(id); void archiveStatus(ticket,'receipt-expired') }
       else if (durable && !ticket.checking && Date.now()>=(ticket.nextCheck||0)) {
@@ -703,6 +739,13 @@ export function createGuard({ home, usage, platform, launch, finish = finishHand
     if (durable && platform === 'darwin' && process.platform === 'darwin' && watcher &&
         (!settings.stopOnRejection || !await isStopped(home, settings.resumeAfterStop))) {
       void recoverMacWaiting(home, settings.providers).catch(logError)
+      const owner = watcher
+      for (const request of await recoverPending(home, settings.providers, settings.resumeAfterStop)) {
+        if (watcher === owner && request.surface === 'cli' && inScope(settings.preferences,request)) {
+          schedule({...request, target:'codexhost', kind:request.limit ? undefined : 'other400', nativePending:true,
+            late:Date.now()-request.ended > 300_000})
+        }
+      }
     }
     return poll()
   }

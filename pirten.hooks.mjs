@@ -1,11 +1,11 @@
-import { createReadStream, existsSync, readFileSync, rmSync } from 'node:fs'
+import { createReadStream, existsSync, readFileSync, watch } from 'node:fs'
 import { spawn } from 'node:child_process'
 import { createInterface } from 'node:readline'
 import { fileURLToPath } from 'node:url'
 import os from 'node:os'
 import path from 'node:path'
 import { cleanupReadBrief, findRollout, selectedProviders, threadSurface } from './handoff.mjs'
-import { cursorFile, followUsage as readUsage, fresh, requestKey, staleAfter } from './usage.mjs'
+import { pauseUsage, followUsage as readUsage, fresh, requestKey, staleAfter } from './usage.mjs'
 export { rescan } from './usage.mjs'
 import { archiveQueue, createGuard, handoffDelay } from './mac-guard.mjs'
 export { archiveQueue, createGuard, handoffDelay }
@@ -18,9 +18,13 @@ export function followUsage(file,consume,success,...args) {
 }
 import { childThread, codexBinaries, findCodex, recoverDrafts, recoverFocus, recoverPending, transfer, watchRuns,
   withdrawPending } from './launch.mjs'
-import { findDesktopCodex } from './successor.mjs'
-import { clearNotice, installedPlugin, notify, startStatus } from './runtime.mjs'
-import { continueSubagents, withdrawSubagents } from './subagent.mjs'
+import { findDesktopCodex, resumeThread, threadId } from './successor.mjs'
+import { clearNotice, notify, startStatus } from './runtime.mjs'
+import { continueSubagents, recoverSubagents, withdrawSubagents } from './subagent.mjs'
+import { observeChild } from './threads.mjs'
+import { continuation, inScope, installedPlugin } from './config.mjs'
+import { historyPanel } from './history.mjs'
+export { installedPlugin } from './config.mjs'
 import { isStopped, recordStop, supplierStop } from './stop.mjs'
 
 const home = process.env.CODEX_HOME || path.join(os.homedir(), '.codex')
@@ -137,22 +141,94 @@ const startReview = reviewLauncher(codex =>
     {windowsHide: true, shell: false, stdio: ['pipe', 'pipe', 'ignore']}), findCodex, findDesktopCodex,
   found => { observed.reviewAvailable = found; refreshStatus?.() })
 
-const review = reviewScheduler(() => {
-  if (!existsSync(python)) {
-    observed.reviewAvailable = 'python-missing'
-    return
+// Only the optional original-window mode needs console access. A py.exe
+// launcher can be installed without a working interpreter.
+let pythonFailed = false
+const consoleReview = reviewScheduler(() => {
+  const child = startReview()
+  if (child) {
+    const fallback = () => {
+      pythonFailed = true
+      review(reviewOptions)
+    }
+    child.once('error', fallback)
+    child.once('close', code => { if (code && !pythonFailed) fallback() })
   }
-  if (observed.reviewAvailable === 'python-missing') delete observed.reviewAvailable
-  return startReview()
+  return child
 })
 
-let timer, settings, watcher
+let reviewOptions, reviewTimer, worker, scanning = false
+async function scanReviews() {
+  if (scanning || !reviewTimer) return
+  scanning = true
+  try {
+    const commands = []
+    for await (const command of codexBinaries('cli')) commands.push(command)
+    if (!reviewTimer) return
+    if (!worker) {
+      const next = new Worker(new URL('./review.worker.mjs', import.meta.url), {smol: true})
+      worker = next
+      next.unref?.()
+      next.onmessage = ({data}) => {
+        if (worker !== next) return
+        scanning = false
+        observed.reviewAvailable = data.available
+        refreshStatus?.()
+        if (data.stopped) review(undefined)
+      }
+      next.onerror = () => {
+        if (worker !== next) return
+        next.terminate()
+        worker = undefined
+        scanning = false
+        observed.reviewAvailable = 'unavailable'
+        refreshStatus?.()
+      }
+    }
+    worker.postMessage({home, usage, config, folder, commands, since: reviewOptions.reviewSince})
+  } catch (error) {
+    scanning = false
+    observed.reviewAvailable = 'unavailable'
+    logError(error)
+    refreshStatus?.()
+  }
+}
+
+function review(options) {
+  reviewOptions = options
+  const enabled = options?.idleReview === true && Number.isSafeInteger(options.reviewSince) && options.reviewSince > 0
+  const useConsole = enabled && deliveryMode(options) === 'window' && !pythonFailed && existsSync(python)
+  consoleReview(useConsole ? options : undefined)
+  if (!enabled || useConsole) {
+    clearInterval(reviewTimer)
+    reviewTimer = undefined
+    scanning = false
+    worker?.postMessage({stop: true})
+    worker = undefined
+  } else if (!reviewTimer) {
+    reviewTimer = setInterval(scanReviews, 30_000)
+    reviewTimer.unref()
+    void scanReviews()
+  }
+}
+
+let timer, settings, watcher, events, wake
+let cursorTask = Promise.resolve()
 const pending = new Map()
 const running = new Map()
 const checked = new Set()
 const cleaning = new Map()
+function viewerEnabled() {
+  if (process.platform !== 'darwin' && !settings?.historyViewer) return false
+  try {
+    const {plugins} = JSON.parse(readFileSync(config, 'utf8').replace(/^\uFEFF/, ''))
+    return installedOptions(plugins, folder)?.historyViewer === true
+  } catch { return false }
+}
+
+const panel = historyPanel(home, {allowed: viewerEnabled})
 const refreshStatus = process.platform === 'win32' && process.versions.bun
-  ? startStatus(home, () => Boolean(timer), observed)
+  ? startStatus(home, () => Boolean(timer), observed, () => panel.read(viewerEnabled(), recentSession))
   : undefined
 
 function scheduleCleanup(reader) {
@@ -183,23 +259,21 @@ export function retryDelay(retry, reason) {
     ? Math.min(10 * 60_000, 30_000 * 2 ** (retry - 1)) : Math.min(60_000, 5000 * retry)
 }
 
-export { installedPlugin }
-
 // A retired host gets no more requests, yet may still hold delayed work. The
 // saved options say whether the user has since switched it off for a supplier.
 export function savedSwitch(plugins, folder) {
   const plugin = installedPlugin(plugins, folder)
   if (plugin?.off || plugin?.disabled) return () => false
-  const options = plugin?.options
-  if (!options) return () => true
-  const listed = Array.isArray(options.providers) || typeof options.provider === 'string'
+  if (!plugin) return () => true
+  const options = plugin.options || {}
   const providers = selectedProviders(options)
-  return provider => options.enabled !== false && (!listed || providers.has(provider))
+  const preferences = continuation(options)
+  return (provider, request) => options.enabled !== false && providers.has(provider) && inScope(preferences, request)
 }
 
-function savedOn(provider) {
+function savedOn(provider, request) {
   try {
-    return savedSwitch(JSON.parse(readFileSync(config, 'utf8').replace(/^\uFEFF/, '')).plugins, folder)(provider)
+    return savedSwitch(JSON.parse(readFileSync(config, 'utf8').replace(/^\uFEFF/, '')).plugins, folder)(provider, request)
   } catch {
     return true // Missing or being rewritten: keep what this host was told.
   }
@@ -210,6 +284,7 @@ const childUnfinished = new Set(['app-server-failed', 'codex-missing', 'subagent
   'subagent-interrupted'])
 // Whether a request stays in the cursor for another attempt.
 export function retries(request, status, now = Date.now()) {
+  if (!request.child && status === 'missing') return now - request.ended < 60_000
   return request.child ? childUnfinished.has(status)
     : unfinished.has(status) && now - request.ended < 7 * 24 * 60 * 60_000 &&
       !(status === 'resume-unconfirmed' && (request.retry || 0) >= 3)
@@ -227,8 +302,12 @@ async function reportSubagents(request, status) {
     kind: 'child', event: request.ended})
 }
 
+function selected(provider, request) {
+  return settings.enabled && settings.providers.has(provider) && inScope(settings.preferences, request)
+}
+
 function schedule(request) {
-  if (!settings.enabled || !settings.providers.has(request.provider)) return
+  if (!selected(request.provider, request)) return watcher?.complete(request)
   // A different turn in the same source session can fail while this one is
   // still opening. The on-disk turn lock also deduplicates across hosts.
   const key = requestKey(request)
@@ -238,39 +317,54 @@ function schedule(request) {
   const task = setTimeout(async () => {
     if (pending.get(key) !== task) return
     pending.delete(key)
-    if (!settings.enabled || !settings.providers.has(request.provider)) {
+    if (!selected(request.provider, request)) {
       origin?.complete(request)
       return
     }
-    if (!savedOn(request.provider)) {
+    if (!savedOn(request.provider, request)) {
       cancelQueued(savedOn)
       origin?.complete(request)
       return
     }
-    const job = {controller: new AbortController(), provider: request.provider}
+    const job = {controller: new AbortController(), provider: request.provider, scope: request}
     running.set(key, job)
     let retry = false, reason
     // A retry long after the failure must not repeat what the user has done since.
-    const attempt = Date.now() - request.ended > staleAfter && request.retry ? {...request, late: true} : request
+    const attempt = {...request, preferences: settings.preferences}
+    if (Date.now() - request.ended > staleAfter && request.retry) attempt.late = true
     // A retired host hears no more requests: watch the saved switch itself.
-    const watch = setInterval(() => { if (!savedOn(request.provider)) job.controller.abort() }, 1000)
+    const watch = setInterval(() => { if (!savedOn(request.provider, job.scope)) job.controller.abort() }, 1000)
     try {
       if (settings.stopOnRejection && await isStopped(home, settings.resumeAfterStop)) {
         console.info('[pirten-handoff]', request.id.slice(0, 8), 'stopped-after-rejection')
         return
       }
-      const status = request.child
-        ? await continueSubagents(home, request, {signal: job.controller.signal,
+      let status
+      if (!request.child && !request.followChild) {
+        status = await transfer(home, {...attempt, signal: job.controller.signal, deliveryMode: settings.deliveryMode,
+          resumeAfterStop: settings.resumeAfterStop, stopOnRejection: settings.stopOnRejection,
+          onScope: scope => { job.scope = scope },
+          active: () => !job.controller.signal.aborted && selected(request.provider, job.scope) &&
+            savedOn(request.provider, job.scope)})
+      }
+      if (request.child || request.followChild || (status === 'skipped' && request.hint)) {
+        // Keep the original usage cursor key throughout this retry.
+        if (!request.child) request = {...request, followChild: true}
+        job.scope = {...attempt, child: true}
+        status = await continueSubagents(home, job.scope, {signal: job.controller.signal, deliveryMode: settings.deliveryMode,
+          wake: async (dir, input) => {
+            const command = findCodex() || await findDesktopCodex()
+            return resumeThread(command, dir, input, false)
+          },
           // The window's own Codex first, the other one as a fallback.
           codex: surface => surface === 'desktop' ? [findDesktopCodex, findCodex] : [findCodex, findDesktopCodex],
-          allowed: async () => settings.enabled && settings.providers.has(request.provider) &&
+          allowed: async () => selected(request.provider, job.scope) && savedOn(request.provider, job.scope) &&
             !(settings.stopOnRejection && await isStopped(home, settings.resumeAfterStop))})
-        : await transfer(home, { ...attempt, signal: job.controller.signal,
-          resumeAfterStop: settings.resumeAfterStop, stopOnRejection: settings.stopOnRejection,
-          active: () => !job.controller.signal.aborted && settings.enabled && settings.providers.has(request.provider) })
-      retry = retries(request, status)
+      }
+      retry = retries(job.scope.child ? job.scope : request, status)
       reason = status
-      if (request.child) await reportSubagents(request, status)
+      panel.invalidate()
+      if (job.scope.child) await reportSubagents(request, status)
       if (request.id === recentSession) {
         if (['app-server-failed', 'resumed', 'desktop', 'desktop-not-opened', 'same-tab-not-ready'].includes(status)) {
           observed.delivery = status
@@ -279,13 +373,13 @@ function schedule(request) {
       }
       refreshStatus?.()
       // A queued subagent message is checked every minute: log only changes.
-      if (!request.child || status !== request.last) console.info('[pirten-handoff]', request.id.slice(0, 8), status)
+      if (!job.scope.child || status !== request.last) console.info('[pirten-handoff]', request.id.slice(0, 8), status)
       request = {...request, last: status}
     } catch (error) {
       logError(error)
       // A passing I/O error must not drop the failure from the cursor. Nothing
       // else records a subagent request, so that one is never given up.
-      retry = Boolean(request.child) || (request.retry || 0) < 5
+      retry = Boolean(job.scope.child) || (request.retry || 0) < 5
     } finally {
       clearInterval(watch)
       running.delete(key)
@@ -316,7 +410,6 @@ async function judge(row) {
 
 // Messages already queued on a root must not run after a pause or a switch-off.
 // `keep` says which suppliers' queued messages may still run.
-let swept = false
 function cancelQueued(keep = () => false) {
   let found
   // The desktop app's Codex first: an older CLI on PATH may not edit the queue.
@@ -336,11 +429,16 @@ function cancelQueued(keep = () => false) {
 
 function stop() {
   const wasRunning = Boolean(timer)
+  events?.close()
+  events = undefined
+  wake = undefined
   watcher = undefined
   clearInterval(timer)
   timer = undefined
   if (wasRunning) refreshStatus?.()
-  try { rmSync(cursorFile(home), {force:true}) } catch (error) { logError(error) }
+  // Wait for an earlier append before discarding the pending queue. A
+  // re-enable must not rescan failures from the disabled interval.
+  cursorTask = cursorTask.catch(logError).then(() => pauseUsage(home)).catch(logError)
   for (const task of pending.values()) clearTimeout(task)
   pending.clear()
   for (const job of running.values()) job.controller.abort()
@@ -348,34 +446,65 @@ function stop() {
   cleaning.clear()
 }
 
-export function onRequest(_body, ctx) {
-  if (macGuard) return macGuard.onRequest(_body, ctx)
-  if (process.platform !== 'win32' || ctx.protocol !== 'responses' ||
-      (ctx.agent && ctx.agent !== 'codex' && ctx.agent !== 'pirten_guard')) return
+export function onRequest(body, ctx) {
+  if ((!macGuard && process.platform !== 'win32') || ctx.protocol !== 'responses' || ctx.signal?.aborted) return
+  if (ctx.agent && !['codex', 'pirten_guard'].includes(ctx.agent) && !(macGuard && ctx.agent === 'belay')) return
+  const session = typeof ctx.session === 'string' ? ctx.session : ctx.session?.id
+  const child = observeChild(body, {session, kind: ctx.kind, state: ctx.state})
+  if (ctx.state && threadId.test(session)) ctx.state.guardSession = session
+  observed.requestAt = Date.now()
+  if (macGuard) {
+    if (threadId.test(session) && !ctx.kind && !child) recentSession = session
+    return macGuard.onRequest(body, {...ctx, session})
+  }
   if (ctx.agent !== 'pirten_guard') {
     review(ctx.options)
-    if (ctx.session && !ctx.kind) void observe(ctx.session).catch(logError)
+    if (threadId.test(session) && !ctx.kind && !child) void observe(session).catch(logError)
   }
-  configure(ctx.options)
+  if (ctx.options || !settings) configure(ctx.options || {})
+  ctx.report?.(timer ? 'ready' : 'skipped', 0)
+}
+
+// A failed capture can also mean a cancelled stream or a very large reply.
+// Wake the durable reader immediately, but only an actual upstream 400 and
+// the matching Codex task_complete authorize a transfer.
+export function onResponse(reply, ctx) {
+  if ((!wake && !macGuard) || ctx.signal?.aborted || !threadId.test(ctx.state?.guardSession)) return
+  const first = !observed.responseAt
+  observed.responseAt = Date.now()
+  if (ctx.success === false || reply?.status === 'failed' || reply?.error) {
+    if (ctx.state.guardChild) ctx.state.guardChild.failedAt = observed.responseAt
+    if (macGuard) void macGuard.poll()
+    else wake()
+  }
+  if (first) refreshStatus?.()
+}
+
+export function deliveryMode(options) {
+  return ['window', 'background'].includes(options?.deliveryMode) ? options.deliveryMode : 'auto'
 }
 
 function configure(options) {
   const providers = selectedProviders(options)
+  const preferences = continuation(options)
+  const scope = [preferences.targets.join(), preferences.triggers.join(), preferences.compact, ...providers].join('|')
+  const changed = settings?.scope !== scope
   settings = {
-    providers,
+    providers, preferences, scope,
+    historyViewer: options?.historyViewer === true,
+    deliveryMode: deliveryMode(options),
     delaySeconds: options?.delaySeconds,
     enabled: options?.enabled !== false,
     stopOnRejection: options?.stopOnRejection !== false,
     resumeAfterStop: options?.resumeAfterStop
   }
-  for (const job of running.values()) if (!providers.has(job.provider)) job.controller.abort()
+  for (const job of running.values()) if (!selected(job.provider, job.scope)) job.controller.abort()
   const off = !providers.size || !settings.enabled
   // Magpie restarts the host on a settings change, so this process may have
   // never watched. Sweep once at its first configuration as well.
-  if (off ? !swept || timer : !swept) cancelQueued(off ? undefined : provider => providers.has(provider))
-  swept = true
+  if (changed || (off && timer)) cancelQueued(off ? undefined : selected)
   if (off) {
-    stop()
+    if (changed || timer) stop()
     return
   }
   if (timer) return
@@ -383,36 +512,68 @@ function configure(options) {
   // request's start time drops long-running turns with no intervening request.
   const read = followUsage(usage, schedule, scheduleCleanup, judge, home, {durable:true})
   watcher = read
-  let busy = false, restored = false, following = false, ticks = 0
+  let busy = false, restored = false, following = false, ticks = 0, requested = false
   // Background turns run for a long time, apart from the usage log.
   async function follow() {
     if (following) return
     following = true
     try {
       if (await watchRuns(home, settings.providers, {
-        active: provider => watcher === read && savedOn(provider),
+        deliveryMode: settings.deliveryMode,
+        active: (provider, request) => watcher === read && selected(provider, request) && savedOn(provider, request),
         stopped: async () => settings.stopOnRejection && await isStopped(home, settings.resumeAfterStop)
       })) refreshStatus?.()
     } catch (error) { logError(error) }
     finally { following = false }
   }
-  async function tick() {
-    if (busy || watcher !== read) return
+  // React to local appends without holding a gateway request open. Directory
+  // notifications survive log replacement. Polling also covers missed events.
+  function listen() {
+    if (events || watcher !== read) return
+    try {
+      const changes = watch(path.dirname(usage), {persistent: false}, (_, name) => {
+        if (!name || name === path.basename(usage)) void tick(true)
+      })
+      events = changes
+      changes.on('error', () => {
+        changes.close()
+        if (events === changes) events = undefined
+      })
+    } catch { /* The interval covers unavailable directory notifications. */ }
+  }
+  async function tick(changed = false) {
+    if (watcher !== read) return
+    if (busy) {
+      requested ||= changed
+      return
+    }
     busy = true
     try {
       if (!restored) {
         await recoverDrafts(home)
         const requests = [...await recoverFocus(home, settings.providers),
+          ...await recoverSubagents(home, settings.providers, settings.resumeAfterStop),
           ...fresh(await recoverPending(home, settings.providers, settings.resumeAfterStop))]
         if (watcher !== read) return
         for (const request of requests) schedule(request)
         restored = true
       }
-      await read(Date.now(), settings.providers, Number(settings.resumeAfterStop) || 0)
-      if (ticks++ % 5 === 0) void follow()
+      await cursorTask.catch(() => {})
+      if (watcher !== read) return
+      cursorTask = read(Date.now(), settings.providers, Number(settings.resumeAfterStop) || 0)
+      await cursorTask
+      if (!changed && ticks++ % 5 === 0) void follow()
+      if (!changed && !events) listen()
     } catch (error) { logError(error) }
-    finally { busy = false }
+    finally {
+      busy = false
+      if (requested) {
+        requested = false
+        void tick(true)
+      }
+    }
   }
+  wake = () => { void tick(true) }
   timer = setInterval(tick, 1000)
   timer.unref()
   refreshStatus?.()
@@ -423,11 +584,12 @@ function configure(options) {
 // installed plugin's own saved options, never defaults from another plugin.
 export function installedOptions(plugins, folder) {
   const plugin = installedPlugin(plugins, folder)
-  if (plugin && !plugin.off && !plugin.disabled) return plugin.options
+  if (plugin && !plugin.off && !plugin.disabled) return plugin.options ?? {providers: ['pirten']}
 }
 
 const macGuard = process.platform === 'darwin' ? createGuard({
-  home, usage, platform: 'darwin', durable: true, queue: archiveQueue(home, config)
+  home, usage, platform: 'darwin', durable: true, queue: archiveQueue(home, config), observed,
+  statusPublisher: (dir, watching, state) => startStatus(dir, watching, state, () => panel.read(viewerEnabled(), recentSession))
 }) : undefined
 
 if (process.versions.bun && (refreshStatus || macGuard)) {

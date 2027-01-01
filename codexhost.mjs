@@ -5,7 +5,7 @@ import { request } from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import { promisify } from 'node:util'
-import { branchPrompt, commandExited, commandSessions, findRollout, threadLines, commandExitState, confirmedGoalTurn, sourceSnapshot, isModelRoute, promptFor, sessionId } from './handoff.mjs'
+import { branchPrompt, commandExited, commandSessions, findRollout, threadLines, commandExitState, confirmedGoalTurn, sourceSnapshot, isModelRoute, briefPrompt, sessionId } from './handoff.mjs'
 
 const execute = promisify(execFile)
 const binary = '/Applications/codexhost.app/Contents/MacOS/codexhost'
@@ -115,7 +115,7 @@ export async function launchCodexHost(turn, brief, saved, options, run = runHost
     brief.pendingQuestions = [...new Set([...(brief.pendingQuestions || []), ...titles])]
     await options.saveBrief()
   }
-  const message = promptFor(source, saved, brief.goalHandoff, brief.pendingQuestions)
+  const message = briefPrompt(brief, saved)
   // Magpie is an external local client. A failed native thread may no longer
   // belong to a live Runtime, so keep it as a reference, not a required parent.
   const args = ['delegate', 'start', '--harness', 'codex', '--cwd', cwd, '--model', turn.model,

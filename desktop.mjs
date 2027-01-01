@@ -106,7 +106,8 @@ export function createMacDesktop(home,{codex=macCodex(),server=withServer,open=o
       if (!next.confirming) await next.cancel()
       return next.confirming ? 'desktop-unconfirmed' : 'desktop-queue-changed'
     }
-    const status = await launch(home,brief,reader,{current:options.current,active:options.active,opened:()=>locked(reader),claim(){
+    const status = await launch(home,brief,reader,{current:options.current,active:options.active,
+      backgroundOnly:options.deliveryMode==='background',opened:()=>locked(reader),claim(){
       if (!options.claimTab()) return false
       options.onHandoff(reader,undefined,proof)
       return true
@@ -158,17 +159,37 @@ export function createMacDesktop(home,{codex=macCodex(),server=withServer,open=o
       if (action.forward) {
         if (last.status!=='completed') return false
         await rpc.call('thread/queue/add',{threadId:reader,clientUserMessageId:action.clientId,input:action.input})
-        return true
+        return thread
       }
-      return !locked(reader) && last.status==='interrupted' && turn.approval_policy==='never'
+      if (!locked(reader) && last.status==='interrupted' && turn.approval_policy==='never') return thread
     })
     if (!checked) return false
+    const desktop={modelProvider,projectId:checked.projectId}
     if (action.forward) {
-      if (!locked(reader)) await open(reader,codex).catch(()=>{})
+      if (locked(reader)) return true
+      if (!action.backgroundOnly) await open(reader,codex).catch(()=>{})
+      else if (turn.approval_policy==='never') {
+        // 仅后台时只唤醒刚刚排入的补充消息。消费状态不明时保留原队列，不重发。
+        const beforeResume=async rpc=>{
+          const params={threadId:reader}
+          const queue=await rpc.call('thread/queue/list',{...params,limit:1})
+          if (queue.nextCursor || queue.data?.length!==1 || queue.data[0].clientUserMessageId!==action.clientId) return false
+          const last=(await rpc.call('thread/turns/list',{...params,limit:1,sortDirection:'desc',itemsView:'notLoaded'})).data?.[0]
+          return last?.id===action.last && last.status==='completed' && (await rpc.call('thread/goal/get',params)).goal===null &&
+            !locked(reader) && await action.current()
+        }
+        try {
+          const resumed=await resumeThread(codex,home,{turn,cwd,thread:reader,desktop,beforeResume},false,
+            (_cmd,_env,work)=>use(work))
+          if (!resumed) return 'needs-open'
+        } catch (error) {
+          return error.message==='app-server-profile'?'app-server-profile':'resume-unconfirmed'
+        }
+      } else return 'needs-open'
       return true
     }
     if (locked(reader) || !await action.current()) return false
-    return resumeThread(codex,home,{turn,cwd,thread:reader,input:action.input,desktop:{modelProvider},
+    return resumeThread(codex,home,{turn,cwd,thread:reader,input:action.input,desktop,
       clientId:action.clientId,onTurn:action.onTurn},false,(_cmd,_env,work)=>use(work))
   }
 
