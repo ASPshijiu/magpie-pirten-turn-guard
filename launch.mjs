@@ -1759,7 +1759,7 @@ async function transferMac(home, request, launch, adapter, desktop = launchDeskt
       ...(belay ? {belayConnect:request.belayConnect,kind:request.kind,
         includeCommands:request.deleteBelayOriginal ? includeCommands : undefined} : {}),
       current, refresh, claimed: () => !existsSync(unsentMarker(saved)), claimTab, onHandoff, saveBrief,
-      manual:!!request.manualTurn,questionTurns: result.questionTurns, connect: () => connect(home) })
+      followHost:request.followHost,manual:!!request.manualTurn,questionTurns: result.questionTurns, connect: () => connect(home) })
     const rejected = request.target === 'codexhost' && /^codexhost-start-rejected-/.test(status)
     if (belay || rejected || status === 'session-changed' || status === 'codexhost-unavailable' || status === 'codexhost-question-pending') {
       await release(rejected)

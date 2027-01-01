@@ -404,10 +404,30 @@ async function hostFixture(t, changes = {}) {
   }
   const invoke = async (askBranch=false,onHandoff) => {
     const { launchCodexHost } = await import('../codexhost.mjs')
-    return transfer(home,{...request,askBranch,onHandoff,manualTurn:changes.manualTurn},(...args) => launchCodexHost(...args,run),changes.connect)
+    return transfer(home,{...request,askBranch,onHandoff,manualTurn:changes.manualTurn,followHost:changes.followHost},(...args) => launchCodexHost(...args,run),changes.connect)
   }
   return {...data,calls,invoke}
 }
+
+test('CodexHost 在交接消息确认后才跳转，导航故障不重复发送也不丢失归档回执',async t=>{
+  for(const mode of ['no-branch','success','uncertain','branch-failed','send-failed','navigation-failed']) {
+    const events=[],receipts=[]
+    const {invoke,calls}=await hostFixture(t,{
+      uncertain:mode==='uncertain',result:mode==='branch-failed'?{status:'failed'}:{},
+      sendError:mode==='send-failed'?new Error('timeout'):undefined,
+      followHost:async (source,reader)=>{
+        events.push([source,reader,calls.at(-1)[1]])
+        if (mode==='navigation-failed') throw new Error('offline')
+      }
+    })
+    const status=await invoke(mode!=='no-branch',ticket=>receipts.push(ticket))
+    const done=['no-branch','success','navigation-failed'].includes(mode)
+    assert.equal(status==='codexhost-started',done,mode)
+    assert.deepEqual(events,done?[[id,child,mode==='no-branch'?'start':'send']]:[],mode)
+    assert.equal(receipts.length,done?1:0,mode)
+    assert.equal(calls.filter(c=>c[1]==='start').length,1)
+  }
+})
 
 test('CodexHost 手动接续核实同轮、无排队、无目标、无问题且没有其他接手会话',async t=>{
   for(const mode of ['different','queue','goal','question','reference','offline','ok']) {
@@ -821,6 +841,8 @@ test('手动接续另一条对话不影响已确认的归档等待，关闭自�
   await put({archiveOriginal:true})
   const queue=archiveQueue(home,config)
   await queue.save({...ticket,archive:true})
+  await put({archiveOriginal:true,followCodexHost:true})
+  assert.equal((await queue.pending()).length,1)
   await put({archiveOriginal:true,manualHandoff:{key:'b'.repeat(64),at:Date.now()}})
   assert.equal((await queue.pending()).length,1)
   await put({archiveOriginal:false})

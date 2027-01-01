@@ -6,7 +6,7 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { cleanupReadBrief, digest, selectedProviders, sessionId } from './handoff.mjs'
 import { recoverMacWaiting, transfer, watchMacRuns } from './launch.mjs'
-import { finishHandoff } from './codexhost.mjs'
+import { finishHandoff, followHandoff } from './codexhost.mjs'
 import { finishBelayDeletion } from './belay.mjs'
 import { createBelaySync } from './belay-sync.mjs'
 import { createMacDesktop,macCodex,openMacThread } from './desktop.mjs'
@@ -50,7 +50,7 @@ export function archiveQueue(home, config = path.join(os.homedir(), '.config', '
       const plugin = configuredPlugin(config)
       if (plugin) {
         // Saving a single manual action must not revoke unrelated archive waits.
-        const {manualHandoff,...options}=plugin.options||{}
+        const {manualHandoff,followCodexHost,...options}=plugin.options||{}
         return digest(JSON.stringify([!!plugin.off,!!plugin.disabled,Object.entries(options).sort(([a],[b])=>a.localeCompare(b))]))
       }
     }
@@ -478,6 +478,9 @@ export function createGuard({ home, usage, platform, launch, finish = finishHand
         }
         job.done = transfer(home, { ...request, cli: durable && !request.manualTurn, belayConnect, desktop:settings.desktop,macDesktop:desktopClient,onSurface:client=>{job.client=client;observe(client)}, askBranch: settings.askBranch,
           continueGoal: job.goal, deleteBelayOriginal: job.deleteBelayOriginal,
+          followHost: durable && !belay && settings.followCodexHost ? (source, reader) =>
+            followHandoff(home, source, reader, () => !job.cancelled && origin === watcher &&
+              settings.enabled && settings.followCodexHost && settings.providers.has(request.provider)) : undefined,
           onReader:reader=>{job.reader=reader},
           onHandoff: ticket => {
             job.reader=ticket.reader
@@ -600,6 +603,7 @@ export function createGuard({ home, usage, platform, launch, finish = finishHand
       deleteBelayOriginal: belay && ctx.options?.deleteBelayOriginal === true,
       idleMinutes: [5,15,30,60].includes(ctx.options?.belayIdleMinutes) ? ctx.options.belayIdleMinutes : 0,
       continueGoal: target === 'codexhost' && ctx.options?.continueGoal === true,
+      followCodexHost: ctx.options?.followCodexHost === true,
       archiveOriginal: target === 'codexhost' && ctx.options?.archiveOriginal === true
     }
     for (const [id,ticket] of handoffs) {
@@ -664,6 +668,7 @@ export function createGuard({ home, usage, platform, launch, finish = finishHand
         settings.deleteBelayOriginal ? 'belay-delete-on' : 'belay-delete-off',
         settings.continueGoal ? 'goal-on' : 'goal-off',
         settings.archiveOriginal ? 'archive-on' : 'archive-off',
+        settings.followCodexHost ? 'follow-on' : 'follow-off',
         settings.children ? 'subagent-on' : 'subagent-off')
       timer = setInterval(poll, 1000)
       timer.unref?.()

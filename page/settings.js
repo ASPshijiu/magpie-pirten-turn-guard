@@ -9,6 +9,7 @@ const deleteBelayOriginal = document.querySelector('#deleteBelayOriginal')
 const archiveClosedBelay = document.querySelector('#archiveClosedBelay')
 const belayIdleMinutes = document.querySelector('#belayIdleMinutes')
 const continueGoal = document.querySelector('#continueGoal')
+const followCodexHost = document.querySelector('#followCodexHost')
 const archiveOriginal = document.querySelector('#archiveOriginal')
 const fields = document.querySelector('fieldset')
 const enabled = document.querySelector('#enabled')
@@ -334,6 +335,8 @@ function render() {
   }
   continueGoal.checked = options.continueGoal === true
   continueGoal.disabled = !enabled.checked
+  followCodexHost.checked = options.followCodexHost === true
+  followCodexHost.disabled = !enabled.checked
   archiveOriginal.checked = options.archiveOriginal === true
   archiveOriginal.disabled = !enabled.checked
   const tools = options.protectTools !== false
@@ -460,7 +463,7 @@ fields.addEventListener('change', event => {
   const next = { ...options, enabled: enabled.checked,
     protectTools: protectTools ? protectTools.checked : options.protectTools !== false,
     ...(onMac ? {askBranch:askBranch.checked, continueSubagents:continueSubagents.checked,
-      desktop: desktop.checked, archiveOriginal: archiveOriginal.checked, continueGoal: continueGoal.checked,
+      followCodexHost: followCodexHost.checked, desktop: desktop.checked, archiveOriginal: archiveOriginal.checked, continueGoal: continueGoal.checked,
       belay: belay.checked, deleteBelayOriginal: belay.checked && deleteBelayOriginal.checked,
       archiveClosedBelay: belay.checked && archiveClosedBelay.checked,
       belayIdleMinutes: belay.checked && deleteBelayOriginal.checked ? Number(belayIdleMinutes.value) : 0} : {}),

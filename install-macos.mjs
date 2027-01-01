@@ -1,11 +1,12 @@
 // Only use Magpie's plugin commands. Leave the original package and its settings in place.
 import { execFileSync } from 'node:child_process'
-import { access, lstat, mkdir, readFile, writeFile } from 'node:fs/promises'
+import { access, lstat, mkdir, readFile, readdir, writeFile } from 'node:fs/promises'
 import { constants, writeFileSync, renameSync, rmSync } from 'node:fs'
 import { createHash, randomUUID } from 'node:crypto'
 import { homedir } from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { followChannel, followId } from './codexhost.mjs'
 import { macCodex } from './desktop.mjs'
 import { findCodex } from './mac-terminal.mjs'
 
@@ -14,6 +15,7 @@ const original = 'github:jliushi/magpie-pirten-turn-guard'
 const local = path.join(homedir(), '.local/share/magpie-pirten-codexhost')
 const source = fileURLToPath(new URL('.', import.meta.url))
 const restoring = process.argv[2] === '--restore'
+const following = process.argv[2] === '--follow'
 
 function plugin(...args) {
   try {
@@ -55,7 +57,8 @@ const knownBuilds = new Set([
   'd0051747f5dee05996a12578f9912713940a7fd91faa9af17eab8fc901bab914',
   '98a8c91513f5cff7aae2ceb0c1e4274d5b2bc07db1d0afa91b7a4489f5a2a6a7',
   '651d285b67edf127f84af397d27c0fd3b767fd4196e426e5726a3d21027269db',
-  '615acc48e3a024d71154635fdf3688441d9778c4e8cd471cc9e92cf9102c75b5'
+  '615acc48e3a024d71154635fdf3688441d9778c4e8cd471cc9e92cf9102c75b5',
+  '688c3dd8b04e50eee30677503e0cf916589cb0e0a0c8cd19b3c641655e2cdef9'
 ])
 const installMode = file => file === path.join(local,'bin/codex-guard') ? 0o700 : 0o600
 
@@ -76,7 +79,7 @@ async function upgradeKnownBuild(pkg) {
       if (error.code !== 'ENOENT') throw error
     })
     // 旧版清单不含新增模块，校验原有全部文件后才添加新模块。
-    if (!info && ['belay.mjs','belay-sync.mjs','successor.mjs','stop.mjs','idle_review.py','desktop.mjs','runtime.mjs','usage.mjs','subagent.mjs','mac-guard.mjs','manual.mjs','LICENSE','mac-terminal.mjs','same_tab_macos.py','bin/codex-guard'].includes(name) && updates.length) {
+    if (!info && ['belay.mjs','belay-sync.mjs','successor.mjs','stop.mjs','idle_review.py','desktop.mjs','runtime.mjs','usage.mjs','subagent.mjs','mac-guard.mjs','manual.mjs','LICENSE','mac-terminal.mjs','same_tab_macos.py','bin/codex-guard','codexhost-follow/manifest.json','codexhost-follow/follow.mjs'].includes(name) && updates.length) {
       updates.unshift({file,next:await readFile(path.join(source,name))})
       continue
     }
@@ -124,9 +127,41 @@ async function stage() {
   }
 }
 
+// 仅在显式指定 --follow 时安装本地窗口扩展。保留其他扩展和用户的启用顺序。
+async function enableFollow() {
+  const dir = path.join(local, 'codexhost-follow')
+  const files = ['follow.mjs','manifest.json']
+  if ((await readdir(dir)).sort().join('/') !== files.join('/') ||
+      JSON.parse(await readFile(path.join(dir,'manifest.json'),'utf8')).id !== followId) {
+    throw new Error('跳转扩展目录有其他内容，已停止安装。')
+  }
+  const channel = await followChannel(process.env.CODEX_HOME || path.join(homedir(),'.codex'))
+  const find = state => state.extensions.find(item => item.id === followId)
+  let state = await channel.list()
+  if (!find(state)) {
+    await channel.install(dir)
+    state = await channel.list()
+  }
+  const item = find(state)
+  if (item?.state !== 'valid' || item.source?.type !== 'localDir') throw new Error('未确认本地跳转扩展，已保留原配置。')
+  const root = path.join(homedir(), '.codexhost/host-extensions', followId)
+  const active = JSON.parse(await readFile(path.join(root,'active.json'),'utf8'))
+  if (active.activationId !== item.activationId || active.digest !== item.digest || !/^[a-f0-9-]{36}$/.test(active.generation)) {
+    throw new Error('跳转扩展的启用记录已变化，请重试。')
+  }
+  for (const file of files) {
+    const installed = await readFile(path.join(root,active.generation,file))
+    if (!installed.equals(await readFile(path.join(dir,file)))) throw new Error('已存在内容不同的同名扩展，未覆盖。')
+  }
+  if (!item.enabled) {
+    const saved = await channel.enable(state.configuration.revision)
+    if (saved.state !== 'saved' || !saved.configuration.enabled.includes(followId)) throw new Error('未能启用跳转扩展。')
+  }
+}
+
 async function install() {
-  if (process.platform !== 'darwin' || process.argv.length > (restoring ? 3 : 2)) {
-    throw new Error('请在 Mac 上运行 node install-macos.mjs 或附加 --restore 恢复原版。')
+  if (process.platform !== 'darwin' || process.argv.length > (restoring || following ? 3 : 2)) {
+    throw new Error('请在 Mac 上运行 node install-macos.mjs，附加 --follow 启用 CodexHost 跳转，或附加 --restore 恢复原版。')
   }
   const before = list()
   const old = before.plugins.find(p => p.spec === original)
@@ -139,6 +174,7 @@ async function install() {
       throw new Error('未找到 Codex CLI、Codex 桌面端、CodexHost 或 Belay，请先在本机安装客户端。')
     })
     await stage()
+    if (following) await enableFollow()
   }
   const enabledBefore = before.plugins.filter(p => !p.off).map(p => p.spec)
   try {
@@ -151,10 +187,16 @@ async function install() {
     if (!loaded.loaded?.some(p=>p.spec === active) || !loaded.middleware?.[active]?.hooks.includes('onProvider')) {
       throw new Error('新插件尚未加载，保持原设置')
     }
+    if (following) {
+      const options = loaded.plugins.find(p=>p.spec===local)?.options || {}
+      if (options.followCodexHost !== true) plugin('options',local,JSON.stringify({...options, followCodexHost:true}))
+    }
     if (enabledBefore.includes(inactive)) plugin('off', inactive)
     const after = list()
     if (!after.loaded?.some(p=>p.spec === active) || after.plugins.some(p=>p.spec===inactive && !p.off) ||
         !after.middleware?.[active]?.hooks.includes('onProvider')) throw new Error('切换后的插件状态不符')
+    if (following && !after.plugins.find(p=>p.spec===local)?.options?.followCodexHost) throw new Error('跳转开关未保存。')
+    if (following) console.log('已启用 CodexHost 原生窗口接续跳转。')
     console.log(restoring ? '已恢复原版，保留本地版及其设置。' : '已启用 Pirten百轮守护 · CodexHost，安装目录为 ' + local)
   } catch (error) {
     if (enabledBefore.includes(inactive)) plugin('on', inactive)

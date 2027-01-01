@@ -150,6 +150,11 @@ export async function launchCodexHost(turn, brief, saved, options, run = runHost
     }
     if (pending) return 'codexhost-started-with-questions'
     options.onHandoff?.(started.threadId, readerTurn)
+    // 先登记归档回执。窗口导航失败不能改变交接结果，也不能重发任务。
+    if (options.followHost) {
+      try { await options.followHost(source, started.threadId) }
+      catch { console.warn('[pirten-handoff]', source.slice(0, 8), 'codexhost-follow-unavailable') }
+    }
     return 'codexhost-started'
   } catch (error) {
     return hostError(stage, error)
@@ -159,7 +164,7 @@ export async function launchCodexHost(turn, brief, saved, options, run = runHost
 // CodexHost's documented local client channel lets the owning app-server
 // manage native goals and archive a loaded thread. Never move rollouts or run a
 // competing server. Only accept a single live service for this Codex home.
-export async function archiveChannel(home, directory = path.join(os.homedir(), '.codexhost', 'client-hosts')) {
+async function localChannel(home, directory = path.join(os.homedir(), '.codexhost', 'client-hosts')) {
   const dir = await lstat(directory)
   if (!dir.isDirectory() || dir.uid !== process.getuid() || dir.mode & 0o022) throw new Error('host-directory')
   const services = []
@@ -187,20 +192,19 @@ export async function archiveChannel(home, directory = path.join(os.homedir(), '
 
   // Local HTTP only. No redirect following, proxy, command-line credentials,
   // retries or logging of the service descriptor, request or response.
-  async function rpc(method, threadId, fields = {}) {
-    if (!sessionId.test(threadId)) throw new Error('host-id')
-    const body = JSON.stringify({ method, params: { threadId, ...fields } })
+  return function call(method, params, timeout = 15000, maxBytes = 262144) {
+    const body = JSON.stringify({method, params})
     return new Promise((resolve, reject) => {
       const fail = () => reject(new Error('host-rpc'))
       const req = request({ hostname: '127.0.0.1', port, method: 'POST', path: '/v1/rpc', agent: false,
-        signal: AbortSignal.timeout(15000), headers: { authorization: 'Bearer ' + token,
+        signal: AbortSignal.timeout(timeout), headers: { authorization: 'Bearer ' + token,
           'content-type': 'application/json', 'content-length': Buffer.byteLength(body) } }, res => {
         let data = ''
         res.setEncoding('utf8')
         res.on('error', fail)
         res.on('data', chunk => {
           data += chunk
-          if (data.length > 262144) { res.destroy(); fail() }
+          if (data.length > maxBytes) { res.destroy(); fail() }
         })
         res.on('end', () => {
           try {
@@ -213,6 +217,14 @@ export async function archiveChannel(home, directory = path.join(os.homedir(), '
       req.on('error', fail)
       req.end(body)
     })
+  }
+}
+
+export async function archiveChannel(home, directory) {
+  const call = await localChannel(home, directory)
+  async function rpc(method, threadId, fields = {}) {
+    if (!sessionId.test(threadId)) throw new Error('host-id')
+    return call(method, {threadId, ...fields})
   }
   async function goalRequest(threadId, fields) {
     const reply = await rpc('codexhost/thread/goal', threadId, fields)
@@ -231,6 +243,49 @@ export async function archiveChannel(home, directory = path.join(os.homedir(), '
     },
     archive: id => rpc('thread/archive', id),
     confirmed: async id => (await rpc('codexhost/thread/archive/confirm', id))?.confirmed === true
+  }
+}
+
+// 固定扩展名和方法。常驻插件只写短时跳转通知，安装操作由安装器显式调用。
+export const followId = 'pirten-follow-handoff'
+export async function followChannel(home, directory) {
+  const call = await localChannel(home, directory)
+  const id = followId
+  const prefix = 'codexhost/extensions/'
+  return {
+    get: () => call(prefix+'settings/get', {id}, 2000),
+    set: (expectedSettingsRevision, values) => call(prefix+'settings/set', {id, expectedSettingsRevision, values}, 2000),
+    list: () => call(prefix+'list', {}, 15000, 16*1024*1024),
+    install: localDir => call(prefix+'install', {source:{type:'localDir',localDir}, starRepository:false}),
+    enable: expectedRevision => call(prefix+'enable', {id,expectedRevision})
+  }
+}
+
+export async function followHandoff(home, source, reader, active, connect = followChannel) {
+  if (!sessionId.test(source) || !sessionId.test(reader) || source === reader || !active()) return
+  const at = Date.now()
+  const client = await connect(home)
+  // 多个项目同时交接时合并短时通知，修订冲突只重读一次。不会重发接续消息。
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const {settingsRevision, values} = await client.get()
+    if (!active() || Date.now()-at > 10000) return
+    const moves = []
+    if (Array.isArray(values?.moves)) {
+      for (const move of values.moves.slice(-8)) {
+        if (sessionId.test(move?.source) && sessionId.test(move.reader) && Number.isSafeInteger(move.at) &&
+            move.at >= Date.now()-15000 && move.at <= Date.now() && move.source !== source) {
+          moves.push({source:move.source, reader:move.reader, at:move.at})
+        }
+        if (move?.source === source && move.reader === reader) return
+      }
+    }
+    try {
+      await client.set(settingsRevision, {moves:[...moves.slice(-7),{source,reader,at}]})
+      console.info('[pirten-handoff]', source.slice(0,8), 'codexhost-follow-notified')
+      return
+    } catch (error) {
+      if (attempt) throw error
+    }
   }
 }
 

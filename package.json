@@ -44,7 +44,9 @@
     "LICENSE",
     "mac-terminal.mjs",
     "same_tab_macos.py",
-    "bin/codex-guard"
+    "bin/codex-guard",
+    "codexhost-follow/manifest.json",
+    "codexhost-follow/follow.mjs"
   ],
   "magpie": {
     "name": "Pirten百轮守护 · CodexHost",
@@ -65,6 +67,7 @@
       "continueGoal": false,
       "desktop": false,
       "archiveOriginal": false,
+      "followCodexHost": false,
       "protectTools": true,
       "belay": false,
       "deleteBelayOriginal": false,
