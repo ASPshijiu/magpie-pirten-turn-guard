@@ -34,7 +34,7 @@ async function setup(t) {
     async tick(n=1){await sync.poll(start+30000*n)}}
 }
 
-test('Belay 实际关闭后，归档同编号 Codex 会话一次，忽略启动前的旧日志和重复事件',async t=>{
+test('Belay 实际关闭后，归档同编号 Codex 会话一次，忽略启动前的旧日志和重复事件', {skip: process.platform === 'win32' && 'requires POSIX owner and mode checks'}, async t=>{
   const {log,list,tick,changes,events}=await setup(t)
   list.pop();await tick();assert.deepEqual(changes,[])
   await appendFile(log,deletion.slice(0,-1));await tick(2);assert.deepEqual(changes,[])
@@ -73,7 +73,7 @@ test('Belay 关闭没有删除日志时，只在两次按原编号确认会话�
   }
 })
 
-test('缺失、重用、被固定或重新活动的会话均不归档，提交结果不明时不再尝试',async t=>{
+test('缺失、重用、被固定或重新活动的会话均不归档，提交结果不明时不再尝试', {skip: process.platform === 'win32' && 'requires POSIX owner and mode checks'}, async t=>{
   for(const reason of ['present','reused','lost-workspace','wrong-log','pinned','section','archived','other','subagent','queued',
     'goal','working','questions','disabled','changed','uncertain']) {
     const {log,file,list,session,live,state,host,record,changes,events,tick,disable}=await setup(t)

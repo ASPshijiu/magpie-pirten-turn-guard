@@ -243,7 +243,7 @@ test('Magpie 在 Belay 首次请求时从日志末尾监控，关闭或恢复原
   guard.onRequest({},{agent:'codex',protocol:'responses',options:{enabled:false}})
 })
 
-test('Belay 只在独立授权并核实摘要、原失败轮次和接手回执后删除一次', {timeout:15000},async t=>{
+test('Belay 只在独立授权并核实摘要、原失败轮次和接手回执后删除一次', {skip: process.platform === 'win32' && 'requires POSIX owner and mode checks', timeout:15000},async t=>{
   const realTimer=setTimeout
   t.mock.timers.enable({apis:['Date','setInterval','setTimeout'],now:+date})
   const logs=[]

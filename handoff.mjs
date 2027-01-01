@@ -33,7 +33,7 @@ export function isLocalCodexUsage(row, target, desktop = false) {
 }
 
 export function isCli(meta, id) {
-  return meta?.id === id && meta.source === 'cli' && meta.originator === 'codex-tui' &&
+  return meta?.id === id && meta.source === 'cli' && ['codex-tui', 'codex_cli_rs'].includes(meta.originator) &&
     meta.model_provider === 'magpie' && (!meta.thread_source || meta.thread_source === 'user')
 }
 
@@ -42,7 +42,7 @@ export function isCli(meta, id) {
 export function sessionSurface(meta, id, mac = false) {
   if (meta?.id !== id || (meta.model_provider !== 'magpie' && !(mac && meta.model_provider === 'openai' && meta.source === 'vscode')) ||
       (meta.thread_source && meta.thread_source !== 'user')) return
-  if (meta.source === 'cli' && meta.originator === 'codex-tui') return 'cli'
+  if (isCli(meta, id)) return 'cli'
   if (meta.source !== 'vscode') return
   if (!mac && meta.originator === 'codex-tui') return 'shared'
   if (meta.originator === 'Codex Desktop' || meta.originator === 'codex_work_desktop') return 'desktop'
@@ -80,6 +80,7 @@ async function threadMeta(home, id) {
 }
 
 function matchesSession(meta, id, target) {
+  if (target === 'cli') return isCli(meta, id)
   if (target !== 'codexhost' && target !== 'belay') return !!sessionSurface(meta, id)
   const originator = target === 'belay' ? 'belay' : 'codexhost_identity_reader'
   return meta?.id === id && meta.source === 'vscode' && meta.originator === originator &&
@@ -292,7 +293,7 @@ function messageText(item) {
 
 // Codex supplies fresh project instructions and environment for the new thread.
 // Filter individual parts so a real request in the same record survives.
-const context = /^(?:# AGENTS\.md instructions(?: for |\s*<INSTRUCTIONS>)|<environment_context>|<turn_aborted>|<subagent_notification>|<external_browser_tabs|<codex_internal_context\b|【Pirten 接续恢复】)/
+const context = /^(?:# AGENTS\.md instructions(?: for |\s*<INSTRUCTIONS>)|<environment_context>|<turn_aborted>|<subagent_notification>|<external_browser_tabs|<in-app-browser-context\b|<codex_internal_context\b|【Pirten 接续恢复】)/
 export function userText(item) {
   return messageText({ content: item.content.filter(part => !context.test(part.text?.trimStart() || '')) })
 }
@@ -456,6 +457,7 @@ export async function cleanupReadBrief(home, reader, target, onReceipt) {
     const p = record.payload
     if (record.type === 'session_meta') {
       meta = p
+      if (target === 'codexhost' && isCli(meta, reader)) target = 'cli'
       if (target === 'desktop') {
         if (meta.originator !== 'pirten_guard' || await threadSurface(home,meta,reader,true) !== 'desktop') return 'unrelated'
       } else if (!matchesSession(meta, reader, target)) return 'unrelated'
@@ -665,7 +667,7 @@ export async function readHandoff(home, file, request) {
   const chain = await historyChain(home, file)
   const mac = request.target === 'codexhost' || request.target === 'belay'
   const hash = mac ? createHash('sha256') : null
-  const desktopQuestions = new Set()
+  const pendingQuestions = new Set()
   const goal = { triggered: false, updated: false }
   // A Host may still list unanswered async questions from earlier turns.
   // Keep only their call IDs in memory, never the tool arguments or answers.
@@ -767,8 +769,9 @@ export async function readHandoff(home, file, request) {
         meta = p
         surface = mac ? request.target : await threadSurface(home,meta,request.id)
         if (mac && !matchesSession(meta,request.id,request.target)) {
-          if (request.target!=='codexhost' || !request.desktop || await threadSurface(home,meta,request.id,true)!=='desktop') return
-          surface='desktop'
+          if (request.target !== 'codexhost') return
+          surface = await threadSurface(home, meta, request.id, true)
+          if (!(surface === 'desktop' && request.desktop || surface === 'cli' && request.cli && isCli(meta, request.id))) return
         }
         if (!surface || (request.desktopOnly && surface!=='desktop')) return
         continue
@@ -877,7 +880,7 @@ export async function readHandoff(home, file, request) {
       }
       if (record.type === 'token_usage_record' && p.turn_id === started &&
           (goal.triggered || goal.updated)) goalResponse = true
-      if ((!mac || surface==='desktop') && record.type === 'event_msg' && bookkeeping.has(p.type)) continue
+      if ((!mac || surface === 'desktop' || surface === 'cli') && record.type === 'event_msg' && bookkeeping.has(p.type)) continue
       end = record.type === 'event_msg' && p.type === 'task_complete' ? record : undefined
       if (record.type !== 'response_item') continue
       if (mac && own && p.type === 'message' && p.role === 'developer') {
@@ -894,12 +897,12 @@ export async function readHandoff(home, file, request) {
       if (p.type === 'message' && p.role === 'user') {
         const text = userText(p)
         if (text) idleReview = idleReviewPrompt.test(text)
-        if (own && surface==='desktop' && text.startsWith('<send_user_message_question_reply>')) {
+        if (own && (surface === 'desktop' || surface === 'cli') && text.startsWith('<send_user_message_question_reply>')) {
           try {
             const replies=JSON.parse(text.slice(text.indexOf('>')+1,text.lastIndexOf('</')))
             for (const answer of replies) {
               const [name,id]=JSON.parse(answer.questionItemId)
-              if(name==='request_user_input_async' && answer.answer) desktopQuestions.delete(id)
+              if(name==='request_user_input_async' && answer.answer) pendingQuestions.delete(id)
             }
           } catch { /* 无法核对的问题继续保留。 */ }
         }
@@ -943,7 +946,7 @@ export async function readHandoff(home, file, request) {
       }
       if (['custom_tool_call', 'function_call'].includes(p.type)) {
         if (own && request.target === 'codexhost' && p.name === 'request_user_input_async') {
-          if (surface==='desktop') desktopQuestions.add(p.call_id)
+          if (surface === 'desktop' || surface === 'cli') pendingQuestions.add(p.call_id)
           if (typeof p.call_id === 'string' && p.call_id) questionCalls.push(p.call_id)
           continue
         }
@@ -968,6 +971,8 @@ export async function readHandoff(home, file, request) {
 
   const error = end?.payload.error?.message || ''
   const failedTurn = turn
+  const macCli = mac && surface === 'cli'
+  const useLatest = !mac || surface === 'desktop' || macCli
   if (mac && inherited()) turn = {...latestChoice(), turn_id: started}
   if (mac && request.kind==='other400' && (!end?.payload.error || !Number.isFinite(request.startedAt) ||
       !(turnStart<=request.ended) || Date.parse(end.timestamp)<request.startedAt || unsafeFailure(error))) return
@@ -983,8 +988,9 @@ export async function readHandoff(home, file, request) {
 
   const cwd = turn.cwd || meta.cwd
   if (mac) {
-    // The external CLI has no flags to carry over a restricted permission profile.
-    if ((surface!=='desktop' && (turn.sandbox_policy?.type !== 'danger-full-access' || turn.approval_policy !== 'never')) ||
+    // CodexHost 和 Belay 只接续完全访问的普通会话。
+    if ((macCli && !isModelRoute(turn.model)) ||
+        (!useLatest && (turn.sandbox_policy?.type !== 'danger-full-access' || turn.approval_policy !== 'never')) ||
         !path.isAbsolute(cwd) || cwd !== meta.cwd || /[\r\n\0]/.test(cwd)) return
     // A rejected initial branch query or an unread handoff must never spawn a chain.
     if ((!parent && user.length === 1 && user[0].text === branchPrompt) ||
@@ -1032,13 +1038,13 @@ export async function readHandoff(home, file, request) {
   // The successor keeps the failed turn's collaboration mode. A later switch
   // into plan mode is never carried over.
   const mode = failedMode ?? (applied?.collaboration_mode?.mode === 'plan' ? undefined : applied?.collaboration_mode)
-  const chosen = mac && surface!=='desktop' ? turn : latestChoice()
+  const chosen = useLatest ? latestChoice() : turn
   // 不能根据一次重新加载的默认配置，把原会话的受限权限放宽为完全访问。
-  if (mac && surface==='desktop' &&
+  if (mac && useLatest &&
       (chosen.approval_policy==='never' && failedTurn.approval_policy!=='never' ||
        chosen.sandbox_policy?.type!==failedTurn.sandbox_policy?.type && chosen.sandbox_policy?.type!=='read-only' &&
        failedTurn.sandbox_policy?.type!=='danger-full-access')) return
-  if (mac && surface==='desktop' && chosen.model !== turn.model &&
+  if (mac && useLatest && chosen.model !== turn.model &&
       (chosen.model?.split('/')[0] !== turn.model?.split('/')[0] || !isModelRoute(chosen.model))) return
   turn = {...chosen, ...(inherited() && {turn_id: started}), ...(attachments.length && {attachments})}
   // The service tier and active profile are recorded separately from turn_context.
@@ -1047,7 +1053,9 @@ export async function readHandoff(home, file, request) {
       reasoning_effort: turn.effort === undefined ? applied.reasoning_effort : turn.effort}
   }
   if (mac && prior?.pendingQuestions?.length) brief.pendingQuestions = prior.pendingQuestions
-  if (mac && surface==='desktop' && (desktopQuestions.size || brief.pendingQuestions?.length)) return
+  if (mac && useLatest && (pendingQuestions.size || brief.pendingQuestions?.length)) return
+  if (macCli && (!['read-only', 'workspace-write', 'danger-full-access'].includes(turn.sandbox_policy?.type) ||
+      !['never', 'on-request'].includes(turn.approval_policy))) return
   const earlier = [...commandOwners].filter(([,owner])=>owner!==started)
   if (!mac) return {brief,turn,version,surface,earlyLimit,advanced}
   if (request.kind==='other400' && (goal.triggered || goal.updated || earlyLimit && !compactRefusal.test(error))) return

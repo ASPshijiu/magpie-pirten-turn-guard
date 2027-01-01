@@ -7,6 +7,7 @@ import { homedir } from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { macCodex } from './desktop.mjs'
+import { findCodex } from './mac-terminal.mjs'
 
 const magpie = '/Applications/magpie.app/Contents/MacOS/magpie'
 const original = 'github:jliushi/magpie-pirten-turn-guard'
@@ -53,8 +54,17 @@ const knownBuilds = new Set([
   '8a3593f8f12bb63dc055b70c888e78719d06655506fd52debfd50eff6e553723',
   'd0051747f5dee05996a12578f9912713940a7fd91faa9af17eab8fc901bab914',
   '98a8c91513f5cff7aae2ceb0c1e4274d5b2bc07db1d0afa91b7a4489f5a2a6a7',
-  '651d285b67edf127f84af397d27c0fd3b767fd4196e426e5726a3d21027269db'
+  '651d285b67edf127f84af397d27c0fd3b767fd4196e426e5726a3d21027269db',
+  '615acc48e3a024d71154635fdf3688441d9778c4e8cd471cc9e92cf9102c75b5'
 ])
+const installMode = file => file === path.join(local,'bin/codex-guard') ? 0o700 : 0o600
+
+async function ensureDirectory(file) {
+  const dir = path.dirname(file)
+  await mkdir(dir,{recursive:true,mode:0o700})
+  if (!(await lstat(dir)).isDirectory()) throw new Error('安装子目录异常')
+}
+
 async function upgradeKnownBuild(pkg) {
   const files = ['package.json', ...pkg.files]
   const hash = createHash('sha256')
@@ -66,7 +76,7 @@ async function upgradeKnownBuild(pkg) {
       if (error.code !== 'ENOENT') throw error
     })
     // 旧版清单不含新增模块，校验原有全部文件后才添加新模块。
-    if (!info && ['belay.mjs','belay-sync.mjs','successor.mjs','stop.mjs','idle_review.py','desktop.mjs','runtime.mjs','usage.mjs','subagent.mjs','mac-guard.mjs','manual.mjs','LICENSE'].includes(name) && updates.length) {
+    if (!info && ['belay.mjs','belay-sync.mjs','successor.mjs','stop.mjs','idle_review.py','desktop.mjs','runtime.mjs','usage.mjs','subagent.mjs','mac-guard.mjs','manual.mjs','LICENSE','mac-terminal.mjs','same_tab_macos.py','bin/codex-guard'].includes(name) && updates.length) {
       updates.unshift({file,next:await readFile(path.join(source,name))})
       continue
     }
@@ -81,10 +91,11 @@ async function upgradeKnownBuild(pkg) {
   if (!knownBuilds.has(hash.digest('hex'))) {
     throw new Error('检测到已有不同版本或本地修改，未覆盖 ' + local)
   }
+  for (const {file} of updates) await ensureDirectory(file)
   for (const {file,next} of updates) {
     const tmp = file + '.' + randomUUID() + '.tmp'
     try {
-      writeFileSync(tmp,next,{flag:'wx',mode:0o600})
+      writeFileSync(tmp,next,{flag:'wx',mode:installMode(file)})
       renameSync(tmp,file)
     } finally {
       rmSync(tmp,{force:true})
@@ -101,10 +112,9 @@ async function stage() {
     const file = path.resolve(local,name)
     if (!file.startsWith(local+path.sep)) throw new Error('无效文件路径')
     const contents = await readFile(path.join(source,name))
-    await mkdir(path.dirname(file),{recursive:true,mode:0o700})
-    if (!(await lstat(path.dirname(file))).isDirectory()) throw new Error('安装子目录异常')
+    await ensureDirectory(file)
     try {
-      await writeFile(file,contents,{flag:'wx',mode:0o600})
+      await writeFile(file,contents,{flag:'wx',mode:installMode(file)})
     } catch (error) {
       if (error.code !== 'EEXIST') throw error
       if (!(await lstat(file)).isFile() || !contents.equals(await readFile(file))) {
@@ -124,9 +134,9 @@ async function install() {
   const [active, inactive] = restoring ? [original, local] : [local, original]
   if (restoring && (!old || !previous)) throw new Error('未找到可恢复的原版或本地版')
   if (!restoring) {
-    const clients = ['/Applications/codexhost.app/Contents/MacOS/codexhost','/Applications/Belay.app/Contents/MacOS/desktop',...(macCodex()||[])]
+    const clients = ['/Applications/codexhost.app/Contents/MacOS/codexhost','/Applications/Belay.app/Contents/MacOS/desktop',...(macCodex()||[]),...(findCodex()||[]).slice(0,1)]
     await Promise.any(clients.map(file=>access(file,constants.X_OK))).catch(()=>{
-      throw new Error('未找到 Codex 桌面端、CodexHost 或 Belay，请先在本机安装客户端。')
+      throw new Error('未找到 Codex CLI、Codex 桌面端、CodexHost 或 Belay，请先在本机安装客户端。')
     })
     await stage()
   }

@@ -349,7 +349,7 @@ test('Mac recognizes either limit and saves only a local handoff with source res
       assert.equal(brief.user.length,1)
       assert.equal(brief.user[0].text,'保留已有修改，不要推送')
       assert.doesNotMatch(await readFile(saved,'utf8'),/old rules|secret tool result/)
-      assert.equal((await stat(saved)).mode & 0o777,0o600)
+      if (process.platform !== 'win32') assert.equal((await stat(saved)).mode & 0o777,0o600)
       assert.equal(options.claimTab(),true)
       return 'codexhost-started'
     })
@@ -680,7 +680,7 @@ for (const mode of ['enabled','off','late-enabled','disabled','resumed','differe
 }
 
 for (const mode of ['idle','resumed','disabled','stop','manual','changed','unconfirmed']) {
-  test('live watcher handles late command exits without another model request: '+mode,{timeout:8000},async t=>{
+  test('live watcher handles late command exits without another model request: '+mode,{skip: process.platform === 'win32' && 'requires POSIX owner and mode checks', timeout:8000},async t=>{
     const {archiveOriginal}=await import('../codexhost.mjs')
     const {home,dir,meta,cwd,saved,file,log}=await fixture(t)
     const {archiveQueue}=await import('../pirten.hooks.mjs')
@@ -763,7 +763,7 @@ for (const mode of ['idle','resumed','disabled','stop','manual','changed','uncon
   })
 }
 
-test('a waiting archive can be recovered only from its own receipt and unchanged plugin configuration',async t=>{
+test('a waiting archive can be recovered only from its own receipt and unchanged plugin configuration', {skip: process.platform === 'win32' && 'requires POSIX owner and mode checks'}, async t=>{
   const {archiveQueue}=await import('../pirten.hooks.mjs')
   const {home,ticket,receiver,prefix,read,usage,saved}=await accepted(t,true,commandSessions('running 17'))
   await writeFile(receiver,prefix+read+usage)
@@ -792,12 +792,12 @@ test('a waiting archive can be recovered only from its own receipt and unchanged
   assert.deepEqual(await next.pending(),[])
 })
 
-test('升级后只恢复配置文件仍原样保留的旧版等待记录',async t=>{
+test('升级后只恢复配置文件仍原样保留的旧版等待记录', {skip: process.platform === 'win32' && 'requires POSIX owner and mode checks'}, async t=>{
   const {archiveQueue}=await import('../pirten.hooks.mjs')
   const {home,ticket,receiver,prefix,read,usage}=await accepted(t,true,commandSessions('running 17'))
   await writeFile(receiver,prefix+read+usage)
   await cleanupReadBrief(home,child,'codexhost')
-  const config=path.join(home,'plugins.json'),spec=path.join(os.homedir(),'.local/share/magpie-pirten-codexhost')
+  const config=path.join(home,'plugins.json'),spec='github:jliushi/magpie-pirten-turn-guard'
   await writeFile(config,JSON.stringify({plugins:[{spec,options:{archiveOriginal:true}}]}))
   const queue=archiveQueue(home,config),info=await stat(config)
   const record=await queue.save({...ticket,archive:true})
@@ -810,13 +810,13 @@ test('升级后只恢复配置文件仍原样保留的旧版等待记录',async 
   assert.deepEqual(await queue.pending(),[])
 })
 
-test('手动接续另一条对话不影响已确认的归档等待，关闭自动归档时撤销等待',async t=>{
+test('手动接续另一条对话不影响已确认的归档等待，关闭自动归档时撤销等待', {skip: process.platform === 'win32' && 'requires POSIX owner and mode checks'}, async t=>{
   const {archiveQueue}=await import('../pirten.hooks.mjs')
   const {home,ticket,receiver,prefix,read,usage}=await accepted(t,true,commandSessions('running 17'))
   await writeFile(receiver,prefix+read+usage)
   await cleanupReadBrief(home,child,'codexhost')
   const config=path.join(home,'plugins.json')
-  const spec=path.join(os.homedir(),'.local/share/magpie-pirten-codexhost')
+  const spec='github:jliushi/magpie-pirten-turn-guard'
   const put=options=>writeFile(config,JSON.stringify({plugins:[{spec,options}]}))
   await put({archiveOriginal:true})
   const queue=archiveQueue(home,config)
@@ -828,7 +828,7 @@ test('手动接续另一条对话不影响已确认的归档等待，关闭自�
 })
 
 for (const mode of ['reloaded','source-active','revoked','duplicate','malformed']) {
-  test('recover only an authorized, unattended deferred archive: '+mode,{timeout:6000},async t=>{
+  test('recover only an authorized, unattended deferred archive: '+mode,{skip: process.platform === 'win32' && 'requires POSIX owner and mode checks', timeout:6000},async t=>{
     const {archiveQueue}=await import('../pirten.hooks.mjs')
     const {archiveOriginal}=await import('../codexhost.mjs')
     const {home,cwd,ticket,file,receiver,prefix,read,usage}=await accepted(t,true,commandSessions('running 17'))

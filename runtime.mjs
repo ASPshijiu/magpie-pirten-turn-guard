@@ -9,6 +9,15 @@ import { readStop } from './stop.mjs'
 const page = fileURLToPath(new URL('./page/', import.meta.url))
 
 const sessionId = /^[a-f0-9]{8}-[a-f0-9]{4}-7[a-f0-9]{3}-[a-f0-9]{4}-[a-f0-9]{12}$/i
+export function installedPlugin(plugins, folder) {
+  const github = 'github:jliushi/magpie-pirten-turn-guard'
+  const resolved = value => process.platform === 'win32' ? path.resolve(value).toLowerCase() : path.resolve(value)
+  // Prefer this exact local install when the GitHub copy is also listed.
+  const local = plugins?.find(item => typeof item?.spec === 'string' && path.isAbsolute(item.spec) &&
+    resolved(item.spec) === resolved(folder))
+  return local || plugins?.find(item => typeof item?.spec === 'string' && item.spec.toLowerCase() === github)
+}
+
 // Outcomes the user should know about. Each source keeps its latest one, plus
 // separate ones for sub-agents and drafts, until replaced, cleared or expired.
 export const noticeStatuses = new Set(['resumed-background', 'needs-open', 'app-server-profile', 'missing-directory',

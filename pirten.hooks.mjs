@@ -19,7 +19,7 @@ export function followUsage(file,consume,success,...args) {
 import { childThread, codexBinaries, findCodex, recoverDrafts, recoverFocus, recoverPending, transfer, watchRuns,
   withdrawPending } from './launch.mjs'
 import { findDesktopCodex } from './successor.mjs'
-import { clearNotice, notify, startStatus } from './runtime.mjs'
+import { clearNotice, installedPlugin, notify, startStatus } from './runtime.mjs'
 import { continueSubagents, withdrawSubagents } from './subagent.mjs'
 import { isStopped, recordStop, supplierStop } from './stop.mjs'
 
@@ -183,14 +183,7 @@ export function retryDelay(retry, reason) {
     ? Math.min(10 * 60_000, 30_000 * 2 ** (retry - 1)) : Math.min(60_000, 5000 * retry)
 }
 
-export function installedPlugin(plugins, folder) {
-  const name = 'github:jliushi/magpie-pirten-turn-guard'
-  return plugins?.find(item => {
-    if (typeof item?.spec !== 'string') return false
-    const spec = item.spec.toLowerCase()
-    return spec === name || (path.isAbsolute(spec) && path.resolve(spec) === path.resolve(folder.toLowerCase()))
-  })
-}
+export { installedPlugin }
 
 // A retired host gets no more requests, yet may still hold delayed work. The
 // saved options say whether the user has since switched it off for a supplier.
@@ -356,7 +349,7 @@ function stop() {
 }
 
 export function onRequest(_body, ctx) {
-  if (macGuard) return macGuard.onRequest(_body,ctx)
+  if (macGuard) return macGuard.onRequest(_body, ctx)
   if (process.platform !== 'win32' || ctx.protocol !== 'responses' ||
       (ctx.agent && ctx.agent !== 'codex' && ctx.agent !== 'pirten_guard')) return
   if (ctx.agent !== 'pirten_guard') {
@@ -433,21 +426,15 @@ export function installedOptions(plugins, folder) {
   if (plugin && !plugin.off && !plugin.disabled) return plugin.options
 }
 
-if (refreshStatus) {
+const macGuard = process.platform === 'darwin' ? createGuard({
+  home, usage, platform: 'darwin', durable: true, queue: archiveQueue(home, config)
+}) : undefined
+
+if (process.versions.bun && (refreshStatus || macGuard)) {
   try {
     const {plugins} = JSON.parse(readFileSync(config, 'utf8').replace(/^\uFEFF/, ''))
     const options = installedOptions(plugins, folder)
-    if (options) configure(options)
+    if (options && macGuard) void macGuard.start(options).catch(logError)
+    else if (options) configure(options)
   } catch (error) { logError(error) }
-}
-
-// 只让 Magpie 实际加载的本地安装目录自动启动，源码测试与已停用的 GitHub 版互不影响。
-const macGuard = process.platform==='darwin' ? createGuard({home,usage,platform:'darwin',durable:true,queue:archiveQueue(home)}) : undefined
-if (macGuard && process.versions.bun) {
-  try {
-    const folder=path.dirname(fileURLToPath(import.meta.url))
-    const config=JSON.parse(readFileSync(path.join(path.dirname(usage),'plugins.json'),'utf8'))
-    const installed=config.plugins?.find(item=>item.spec===folder && !item.off && !item.disabled)
-    if (installed) macGuard.start(installed.options||{})
-  } catch (error) { if (error.code!=='ENOENT') logError(error) }
 }

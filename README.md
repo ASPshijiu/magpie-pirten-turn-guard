@@ -1,20 +1,32 @@
-# Pirten百轮守护 · Codex 桌面端、CodexHost 和 Belay 本地版
+# Pirten百轮守护 · Codex 终端、桌面端、CodexHost 和 Belay 本地版
 
-本版基于 [上游 1.13.0](https://github.com/jliushi/magpie-pirten-turn-guard/tree/427a958f92e6aac8d9657aea4639a307e7f06365)，增加了 macOS 上的 Codex 桌面端、CodexHost 和 Belay 接续。保留原插件的供应商选择、加强脱敏和 Windows Terminal 逻辑。上游 GitHub 安装命令只会安装原版。
+本版基于 [上游 1.13.0](https://github.com/jliushi/magpie-pirten-turn-guard/tree/45d716c415ac9ef25ed786ab06fa8a68e9a164af），支持 macOS 上的 Codex CLI、Codex 桌面端、CodexHost 和 Belay。保留本地安装器、归档保护和桌面端后台恢复，也保留上游 Windows 支持。在 Mac 上更新本地版时使用下方的安装脚本。
 
 ## 在 Mac 上使用
 
-1. 保持 Magpie 和使用中的 Codex 桌面端、CodexHost 或 Belay 运行。在 Magpie 侧栏打开「Pirten百轮守护 · CodexHost」，选中实际使用的供应商，开启「供应商返回 HTTP 400 时自动接续主会话」。设置会自动保存。
+1. 保持 Magpie 和使用中的 Codex CLI、Codex 桌面端、CodexHost 或 Belay 运行。在 Magpie 侧栏打开「Pirten百轮守护 · CodexHost」，选中实际使用的供应商，开启「供应商返回 HTTP 400 时自动接续主会话」。设置会自动保存。
 2. 在 CodexHost 使用原来的 Codex 项目。用桌面端时开启「同时支持 Mac 上的 Codex 桌面端」。使用 Belay 时开启「同时支持本机 Belay 的 Codex 会话」。Magpie 加载本地插件后会按已保存的设置开始监听。设置页会显示监控状态、最近识别的客户端和暂停原因。
-3. 若所选供应商返回 HTTP 400 且同一轮确实失败，等待设定的秒数后，在原项目下找「Pirten 接续 · 项目名 · 编号」。Mac 版 Codex 桌面端会打开新对话，可能切换窗口焦点。摘要包含任务、最新修正、最近进度、涉及的文件和本地 Git 分支。请在新对话继续操作。
+3. 若所选供应商返回 HTTP 400 且同一轮确实失败，等待设定的秒数后，在原项目下找「Pirten 接续 · 项目名 · 编号」。使用终端时请查看原标签页或新开的终端窗口。Mac 版 Codex 桌面端会打开新对话，可能切换窗口焦点。摘要包含任务、最新修正、最近进度、涉及的文件和本地 Git 分支。请在新对话继续操作。
 4. 「接续前多发一句」开启时，新对话会先查询当前 Git 分支，等待回答后自动接收交接提示。这会多用一次模型请求。关闭时直接发交接提示。两种模式均会尝试在本机读取 Git 分支。
 5. 使用 Codex 桌面端或 CodexHost 时按需开启「接续成功后自动归档原对话」。全新安装默认关闭。开启后只处理之后成功交接的原对话，不补归档历史记录。归档本身不调用模型。
 6. 在 CodexHost 使用 `/goal` 时可单独开启「自动接续目标模式（/goal）」。此项默认关闭。开启后，新对话会按原目标继续使用供应商额度，插件不计算或迁移 Token 预算。
 7. 如需补派失败的子任务，可打开「子代理中断后通知主会话补派」。Mac 版默认关闭。插件会核对主会话与子任务的关联、实际失败轮次和最新状态，等主会话空闲后发一条可见的汇总消息。由主会话判断是否还需要补派。继续工作会消耗供应商额度。
 
+### 在 Mac 终端使用 Codex CLI
+
+使用 Python 3 和通过 Magpie 转发的 Codex CLI。选择实际供应商并开启主会话自动接续。仅接续模型服务为 `magpie`、来源为 `codex-tui` 或 `codex_cli_rs` 的本机普通 CLI 会话。接续会消耗所选供应商的额度。
+
+需要在 Terminal.app 原标签页接续时，用下面的命令启动 Codex。包装器通过当前用户的本地 Unix 套接字识别终端，Codex 退出时释放套接字。也可以通过 `CODEX_BIN` 指定 Codex 可执行文件。
+
+~~~sh
+"$HOME/.local/share/magpie-pirten-codexhost/bin/codex-guard"
+~~~
+
+已有的 tmux、iTerm2、WezTerm 和 Kitty 会话可以直接使用各终端的本机控制功能，部分终端需要授权。插件核对写入进程、当前会话和空输入框后才会在原标签页发送 `/new`。原标签页无法安全切换时，可能另开终端接续。已识别的未发送草稿会留在原输入框。目标模式、未答问题和不支持的权限配置会跳过。终端接续不触发自动归档、Belay 删除或目标迁移。
+
 ### 手动接续漏掉的普通对话
 
-在 Magpie 侧栏打开「Pirten百轮守护 · CodexHost」的「自动接续」页，按时间、客户端、项目名和会话编号末六位选择对话，点击「手动接续」。检查列表不会调用模型。提交后沿用原模型、分支查询、归档和 Belay 删除设置，接续会消耗供应商额度。原对话仍需等接手回执核实后才会归档或删除。
+手动接续适用于 CodexHost、Belay 和 Mac 版 Codex 桌面端。在 Magpie 侧栏打开「Pirten百轮守护 · CodexHost」的「自动接续」页，按时间、客户端、项目名和会话编号末六位选择对话，点击「手动接续」。检查列表不会调用模型。提交后沿用原模型、分支查询、归档和 Belay 删除设置，接续会消耗供应商额度。原对话仍需等接手回执核实后才会归档或删除。
 
 列表只列出过去 24 小时内所选供应商返回 HTTP 400、且本机记录仍停在对应失败轮次的普通对话。列表约每分钟刷新，默认不选中任何一条。主接续关闭或暂停时按钮不可用。已归档、已交接、正在交接、用户已经继续的记录和目标模式会跳过。没有匹配项时显示「暂无可补接的对话」。
 
@@ -102,7 +114,7 @@ Mac 上打开「Belay 关闭会话后，在 Codex 中同步归档」。这项设
 
 ### 触发与保护
 
-- 仅限本机 CodexHost，以及已开启相应开关的 Codex 桌面端和 Belay 独立会话。Magpie 须记录所选供应商的本地 Responses 请求和上游同时返回 HTTP 400。插件会核对会话编号、实际来源、工作目录、模型、时间和最后的失败轮次。支持 80 轮、100 次、100 轮、250K 和其他上游 400，包括没有错误正文的响应。接手后不足 3 次回复又发生普通 400，且没有用户新要求时，会停止这条接续链。
+- 支持本机 Codex CLI、CodexHost，以及已开启相应开关的 Codex 桌面端和 Belay 独立会话。Magpie 须记录所选供应商的本地 Responses 请求和上游同时返回 HTTP 400。插件会核对会话编号、实际来源、工作目录、模型、时间和最后的失败轮次。支持 80 轮、100 次、100 轮、250K 和其他上游 400，包括没有错误正文的响应。接手后不足 3 次回复又发生普通 400，且没有用户新要求时，会停止这条接续链。
 - 若 Codex 自动压缩上下文时，Magpie 的 `compact` 请求和对应失败轮次都出现“本站不支持上下文压缩，请直接新开一个会话继续”，也会触发接续。已接续的对话再次遇到这一错误时，插件会核对上次交接的摘要和收据，带上新要求继续。其他压缩请求只有能核对到同一主会话失败轮次时才会处理。后台预测、记忆整理和来源不匹配的记录会跳过。
 - CodexHost 和 Belay 只接续无需审批、完全访问模式。CodexHost 的外部命令无法指定原来的受限权限，插件会跳过这类对话。普通限流、敏感内容拦截、取消、网络错误、后台预测和其他编辑器均不会触发。
 - 使用 CodexHost 时，插件通过其自带命令在原目录独立新建对话，沿用请求中的模型路由和推理强度。新对话以引用关联旧会话，旧会话结束后也可以接续。无需辅助功能、模拟键盘或剪贴板。交接前检测到原会话有新进展时会停止。等待分支查询期间有其他消息、问题、失败、超时或重启时，插件停止自动发送。每条旧对话最多交接一次。
@@ -114,6 +126,9 @@ Mac 上打开「Belay 关闭会话后，在 Codex 中同步归档」。这项设
 
 | 状态 | 含义 |
 | --- | --- |
+| `same-tab` | 已在原终端切换并提交交接提示 |
+| `background-tab` | 已请求打开独立终端，请在新窗口核对是否开始执行 |
+| `composer-not-empty` | 终端输入框有内容，未在该输入框提交交接 |
 | `receipt-resumed` | 重载后继续等待新对话读取摘要并响应 |
 | `stopped-after-rejection` | 平台明确限制使用，已暂停自动接续 |
 | `subagent-resumed` / `subagent-queued` | 主会话已接收补派通知，或通知仍在队列中 |
@@ -167,7 +182,7 @@ Mac 上打开「Belay 关闭会话后，在 Codex 中同步归档」。这项设
 
 ### 安装与切换版本
 
-本版在 macOS 上适配 Magpie、Codex 桌面端、CodexHost 和 Belay。Magpie 和所用客户端应位于 `/Applications`。在本地源码目录用 Node.js 运行以下命令。
+本版在 macOS 上适配 Magpie、Codex CLI、Codex 桌面端、CodexHost 和 Belay。Codex CLI 可以安装在 PATH 中，Magpie 和所用图形客户端应位于 `/Applications`。在本地源码目录用 Node.js 运行以下命令。
 
 ```sh
 node install-macos.mjs
@@ -182,6 +197,8 @@ node install-macos.mjs --restore
 如无原版，可在 Magpie 中直接停用本地插件。请避免同时开启两个版本。已安装的本地版独立于源码目录，不自动跟随上游更新。安装器可从未经修改的 1.8.10-codexhost.1 至 1.8.10-codexhost.7 原地更新。若发现未识别的旧版本或本地修改，会保留原文件并停止。
 
 ### 测试
+
+Mac 终端定向测试运行 `node --test test/macos.test.mjs` 和 `python3 -B test/test_same_tab_macos.py`。使用本机伪终端和模拟客户端验证输入保护、进程归属和接续路由。
 
 Mac 桌面端定向测试运行 `node --test test/desktop.test.mjs test/codexhost.test.mjs test/subagent.test.mjs test/page.test.mjs`。另可运行 `node test/macos-desktop.local.mjs` 验证自动接续，或运行 `node test/macos-desktop.local.mjs --manual` 验证漏掉 80 轮上限后手动补接。运行 `node test/macos-desktop.local.mjs --background` 可以模拟打开链接失败。三项都使用独立数据目录、本机模拟服务和桌面端内置的 Codex，核对重载后只交接一次且写入锁释放后原对话已归档。测试用第二个客户端恢复会话，跳过真实窗口跳转，不访问线上模型。
 

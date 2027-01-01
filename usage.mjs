@@ -26,7 +26,7 @@ export function pauseUsage(home) {
   return save(cursorFile(home), {paused:true,offset:0,providers:[],pending:[]})
 }
 
-// Mac 的三个入口仍使用同一个持久游标。只保留调度需要的字段，正文和拒绝原文不写入游标。
+// Mac 各客户端共用一个持久游标。只保留调度需要的字段，正文和拒绝原文不写入游标。
 function requestsFor(root,row,now,mac,tracked=false) {
   const background = isSuccessor(root,row)
   if (!mac) return [candidate(row,now,row.provider,background,tracked),

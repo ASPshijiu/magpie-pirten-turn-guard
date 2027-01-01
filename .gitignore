@@ -3,3 +3,6 @@ page/session-data.*.tmp
 page/runtime.css
 page/runtime.*.tmp
 __pycache__/
+.DS_Store
+*.pyc
+*.command

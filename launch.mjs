@@ -16,6 +16,7 @@ import { clearNotice, notify, readNotices } from './runtime.mjs'
 
 import { archiveChannel, launchCodexHost, sourceGoal } from './codexhost.mjs'
 import { launchBelay } from './belay.mjs'
+import { openMacTerminal, switchMacTab } from './mac-terminal.mjs'
 import { createMacDesktop } from './desktop.mjs'
 
 const helper = fileURLToPath(new URL('./same_tab.py', import.meta.url))
@@ -234,7 +235,8 @@ export function helperResult(code, diagnostic) {
   const preflight = code >= 41 && code <= 47
   const stage = ioStages[code - (preflight ? 41 : 31)]
   if (!stage) return code
-  const number = /^pirten-win32=(\d{1,10})$/.exec(diagnostic.trim())
+  const number = /^pirten-win32=(\d{1,10})$/.exec(diagnostic.trim()) ||
+    /^pirten-errno=(\d{1,10})$/m.exec(diagnostic)
   return (preflight ? 'terminal-io-before-' : 'terminal-io-') + stage + (number ? '-' + number[1] : '')
 }
 
@@ -1416,7 +1418,7 @@ export async function recoverFocus(home, providers) {
 
 // Magpie may restart its plugin host while the CLI still owns both writers.
 // Resume only the post-/new wait, never replay a 400 or open a second tab.
-export async function recoverWaiting(home, providers, resume = switchTab, now = Date.now()) {
+export async function recoverWaiting(home, providers, resume = switchTab, now = Date.now(), cliOnly = false) {
   const root = path.join(home, 'pirten-handoff')
   const results = []
   if (!existsSync(root)) return results
@@ -1442,6 +1444,7 @@ export async function recoverWaiting(home, providers, resume = switchTab, now = 
       const original = await readHandoff(home, source, { id, model: pending.model, ended: Date.parse(brief.stoppedAt) })
       if (!original?.brief || original.version.size !== brief.sourceBytes || original.brief.cwd !== brief.cwd ||
           original.brief.stoppedAt !== brief.stoppedAt) continue
+      if (cliOnly && (original.surface !== 'cli' || original.advanced || original.turn.model !== pending.model)) continue
       const code = await resume(original.turn, brief, saved, pending.askBranch === true, pending.provider, raw)
       results.push([id.slice(0, 8), code === 0 ? 'same-tab-recovered' : switchFailures.get(code) || 'recovery-stopped'])
     } catch (error) {
@@ -1579,13 +1582,27 @@ async function forwardMac(home, file, request, result, folder, client) {
   return 'forwarded'
 }
 
-// Mac 的三种客户端需要独立的交接回执，并在原对话恢复时立即停止。
+// The macOS helper can request a fresh tab only before claiming the first key.
+export async function launchMacHandoff(turn, brief, saved, options, same = switchMacTab, separate = openMacTerminal) {
+  const result = await same(turn, brief, saved, options.askBranch, options.provider)
+  const code = helperResult(result.code, result.diagnostic || '')
+  if (code !== 28) return launchHandoff(turn, brief, saved, options, async () => code)
+  if (!await options.backgroundCurrent()) return 'session-changed'
+  if (!options.claimTab()) return 'duplicate'
+  await separate(turn, brief, saved, options.askBranch, {terminalHint: result.terminalHint})
+  return 'background-tab'
+}
+
+export function recoverMacWaiting(home, providers) {
+  return recoverWaiting(home, providers, async (...args) => (await switchMacTab(...args)).code, Date.now(), true)
+}
+
+// Mac 按真实会话来源分流。原对话恢复或用户手动接管后停止自动接续。
 async function transferMac(home, request, launch, adapter, desktop = launchDesktop) {
   const connect = adapter ?? archiveChannel
   const belay = request.target === 'belay'
-  launch ??= belay ? launchBelay : request.target === 'codexhost' ? launchCodexHost : launchPending
   const desktopEnabled = request.target==='codexhost' && request.desktop===true
-  const file = await findRollout(home, request.id, desktopEnabled?'desktop':request.target)
+  const file = await findRollout(home, request.id, desktopEnabled || request.cli ? undefined : request.target)
   if (!file) return 'missing'
   let result = await readHandoff(home, file, request)
   // 网关比客户端先写入失败记录。仅在确认本地文件增长时重读，最多等到本次请求结束后 10 秒。
@@ -1604,16 +1621,17 @@ async function transferMac(home, request, launch, adapter, desktop = launchDeskt
   const active = () => !request.active || request.active(result.belayAgents)
   if (!active()) return 'continued'
   const { turn, brief, surface } = result
-  const macDesktop = desktopEnabled && surface==='desktop'
+  const macDesktop = desktopEnabled && surface === 'desktop'
+  const cli = surface === 'cli'
   if (request.manualTurn && (turn.turn_id!==request.manualTurn || result.goal.triggered || result.goal.updated ||
       result.goal.status && result.goal.status!=='complete')) return 'session-changed'
   request.onSurface?.(surface)
-  if ((belay || macDesktop) && (result.goal.triggered || result.goal.updated || result.goal.status && result.goal.status !== 'complete')) {
-    return belay ? 'belay-goal-stopped' : 'desktop-goal-stopped'
+  if ((belay || macDesktop || cli) && (result.goal.triggered || result.goal.updated || result.goal.status && result.goal.status !== 'complete')) {
+    return surface + '-goal-stopped'
   }
   let { version, sourceDigest, runningCommands, commandTurns } = result
   if (!await isDirectory(brief.cwd)) return 'missing-directory'
-  const goal = request.target === 'codexhost' && !macDesktop
+  const goal = surface === 'codexhost'
     ? await sourceGoal(home, request.id, result.goal, request.continueGoal === true, connect)
     : null
   if (goal === false) return 'codexhost-goal-stopped'
@@ -1680,7 +1698,7 @@ async function transferMac(home, request, launch, adapter, desktop = launchDeskt
     }
     async function current() {
       if (belay && await findRollout(home, request.id, 'belay') !== file) return false
-      if (macDesktop && await findRollout(home,request.id,'desktop')!==file) return false
+      if ((macDesktop || cli) && await findRollout(home,request.id)!==file) return false
       const info = await stat(file)
       if (info.size > version.size) return refresh()
       return info.size === version.size && info.mtimeMs === version.mtimeMs &&
@@ -1700,6 +1718,21 @@ async function transferMac(home, request, launch, adapter, desktop = launchDeskt
     if (!await current()) {
       await release()
       return 'continued'
+    }
+    if (cli) {
+      const writer = path.join(home, 'thread-writer-locks', request.id + '.lock')
+      async function backgroundCurrent() {
+        if (!existsSync(writer) || !await current()) return false
+        const latest = await readHandoff(home, file, request)
+        return latest?.surface === 'cli' && latest.turn.turn_id === turn.turn_id &&
+          latest.brief.stoppedAt === brief.stoppedAt && await readFile(lock, 'utf8') === owner &&
+          await current() && existsSync(writer) && existsSync(saved)
+      }
+      const options = {provider: request.provider, askBranch: request.askBranch === true,
+        current, refresh, claimTab, backgroundCurrent, claimed: () => !existsSync(unsentMarker(saved))}
+      const status = await launchPending(turn, brief, saved, options, launch || launchMacHandoff)
+      await release()
+      return status
     }
     if (macDesktop) {
       const client = request.macDesktop || createMacDesktop(home)
@@ -1721,6 +1754,7 @@ async function transferMac(home, request, launch, adapter, desktop = launchDeskt
         ...(!macDesktop && !belay && commandTurns ? {commandTurns} : {}),
         reader, readerTurn, ...(goal ? { goal } : {}) })
     }
+    launch ??= belay ? launchBelay : launchCodexHost
     const status = await launch(turn, brief, saved, { provider: request.provider, tabMode: request.tabMode, askBranch: request.askBranch === true,
       ...(belay ? {belayConnect:request.belayConnect,kind:request.kind,
         includeCommands:request.deleteBelayOriginal ? includeCommands : undefined} : {}),

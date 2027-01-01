@@ -3,7 +3,7 @@
   "version": "1.8.10-codexhost.7",
   "private": true,
   "type": "module",
-  "description": "Pirten百轮守护 · 支持 macOS 和 Windows 的 Codex 桌面端、Mac 版 CodexHost 与 Belay 及 Windows Codex CLI。",
+  "description": "Pirten百轮守护 · 支持 macOS 和 Windows 的 Codex CLI、Codex 桌面端，以及 Mac 版 CodexHost 与 Belay。",
   "keywords": [
     "codexhost",
     "belay",
@@ -41,13 +41,16 @@
     "subagent.mjs",
     "mac-guard.mjs",
     "manual.mjs",
-    "LICENSE"
+    "LICENSE",
+    "mac-terminal.mjs",
+    "same_tab_macos.py",
+    "bin/codex-guard"
   ],
   "magpie": {
     "name": "Pirten百轮守护 · CodexHost",
     "summary": {
-      "zh": "在 Codex 桌面端接续普通对话。Mac 还支持 CodexHost、Belay 自动删除和关闭后同步归档。",
-      "en": "Continue Codex desktop sessions on Mac and Windows. Also supports CodexHost and Belay on Mac and Codex CLI on Windows."
+      "zh": "在 Codex 桌面端和终端接续普通对话。Mac 还支持 CodexHost、Belay 自动删除和关闭后同步归档。",
+      "en": "Continue Codex desktop and CLI sessions on Mac and Windows. Also supports CodexHost and Belay on Mac."
     },
     "hooks": "./pirten.hooks.mjs",
     "middleware": "./privacy.middleware.mjs",

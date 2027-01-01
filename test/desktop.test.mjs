@@ -181,7 +181,7 @@ test('Mac 只向指定的桌面应用传入已校验的线程链接，慢启动�
   assert.equal(calls[0][2].shell,false)
 })
 
-test('Mac 桌面端核实来源、交接回执和接手轮次，等待写入锁释放后归档一次',async t=>{
+test('Mac 桌面端核实来源、交接回执和接手轮次，等待写入锁释放后归档一次', {skip: process.platform === 'win32' && 'requires POSIX owner and mode checks'}, async t=>{
   const {home,file,dest,saved,response}=await fixture(t)
   const opened=[],archived=[],queued=[]
   const source={id,source:'vscode',originator:'Codex Desktop',modelProvider:'openai',threadSource:'user',cwd:home,model,path:file,projectId:'project'}

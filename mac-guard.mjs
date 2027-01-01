@@ -3,8 +3,9 @@ import { constants, readFileSync, statSync } from 'node:fs'
 import { open, readdir, rename, unlink, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { cleanupReadBrief, digest, selectedProviders, sessionId } from './handoff.mjs'
-import { transfer,watchMacRuns } from './launch.mjs'
+import { recoverMacWaiting, transfer, watchMacRuns } from './launch.mjs'
 import { finishHandoff } from './codexhost.mjs'
 import { finishBelayDeletion } from './belay.mjs'
 import { createBelaySync } from './belay-sync.mjs'
@@ -12,8 +13,15 @@ import { createMacDesktop,macCodex,openMacThread } from './desktop.mjs'
 import { isStopped,recordStop,supplierStop } from './stop.mjs'
 import { followUsage,pauseUsage,requestKey } from './usage.mjs'
 import { continueSubagents,withdrawSubagents } from './subagent.mjs'
-import { startStatus,notify,noticeStatuses } from './runtime.mjs'
+import { installedPlugin, startStatus, notify, noticeStatuses } from './runtime.mjs'
 import { claimManual,manualCandidates } from './manual.mjs'
+
+const pluginFolder = fileURLToPath(new URL('.', import.meta.url))
+
+function configuredPlugin(file) {
+  const {plugins} = JSON.parse(readFileSync(file, 'utf8').replace(/^\uFEFF/, ''))
+  return installedPlugin(plugins, pluginFolder)
+}
 
 function logError(error) {
   const code = error.code || error.message
@@ -39,8 +47,7 @@ export function archiveQueue(home, config = path.join(os.homedir(), '.config', '
     // wait to the new format or relax its existing authorization on upgrade.
     const legacy=info && [info.ino,info.size,info.mtimeMs].join('/')
     if (info && !previous?.includes?.('/')) {
-      const spec=path.join(os.homedir(),'.local/share/magpie-pirten-codexhost')
-      const plugin=JSON.parse(readFileSync(config,'utf8')).plugins?.find(p=>p.spec===spec)
+      const plugin = configuredPlugin(config)
       if (plugin) {
         // Saving a single manual action must not revoke unrelated archive waits.
         const {manualHandoff,...options}=plugin.options||{}
@@ -183,12 +190,11 @@ export function archiveQueue(home, config = path.join(os.homedir(), '.config', '
 
 // 等待期间即使没有新请求，也要以本机插件当前的显式授权为准。
 function liveBelayOptions() {
-  const spec=path.join(os.homedir(),'.local/share/magpie-pirten-codexhost')
   const file=path.join(os.homedir(),'.config/magpie/plugins.json')
   try {
-    const plugin=JSON.parse(readFileSync(file,'utf8')).plugins.find(p=>p.spec===spec)
+    const plugin = configuredPlugin(file)
     const options=plugin?.options
-    if (!plugin?.off && options?.enabled!==false && options?.belay===true) return options
+    if (!plugin?.off && !plugin?.disabled && options?.enabled!==false && options?.belay===true) return options
   } catch (error) {
     logError(error)
   }
@@ -225,7 +231,7 @@ export function createGuard({ home, usage, platform, launch, finish = finishHand
     return report(ticket.source,status.replace(/^desktop-archive-/, 'archive-'),surface,ticket.source,undefined,'archive')
   }
   function deliveryStatus(status) {
-    if (['belay-started','desktop','codexhost-started','codexhost-started-with-questions'].includes(status)) return 'handoff-started'
+    if (['belay-started','desktop','codexhost-started','codexhost-started-with-questions','same-tab','background-tab'].includes(status)) return 'handoff-started'
     if (/unavailable/.test(status)) return 'client-unavailable'
     if (/unconfirmed/.test(status)) return 'handoff-unconfirmed'
     if (/stopped|changed|pending|rejected/.test(status)) return 'handoff-stopped'
@@ -470,7 +476,7 @@ export function createGuard({ home, usage, platform, launch, finish = finishHand
           console.info('[pirten-handoff]', request.id.slice(0, 8), 'stopped-after-rejection')
           return
         }
-        job.done = transfer(home, { ...request, belayConnect, desktop:settings.desktop,macDesktop:desktopClient,onSurface:client=>{job.client=client;observe(client)}, askBranch: settings.askBranch,
+        job.done = transfer(home, { ...request, cli: durable && !request.manualTurn, belayConnect, desktop:settings.desktop,macDesktop:desktopClient,onSurface:client=>{job.client=client;observe(client)}, askBranch: settings.askBranch,
           continueGoal: job.goal, deleteBelayOriginal: job.deleteBelayOriginal,
           onReader:reader=>{job.reader=reader},
           onHandoff: ticket => {
@@ -555,6 +561,7 @@ export function createGuard({ home, usage, platform, launch, finish = finishHand
   function onRequest(_body, ctx) {
     const belay = target === 'codexhost' && ctx.options?.belay === true
     if (!target || ctx.protocol !== 'responses') return
+    if (durable) refreshStatus ??= statusPublisher(home, () => Boolean(timer), observed)
     const prepared = target==='codexhost' && ctx.options?.desktop===true && ctx.agent==='pirten_guard'
     if (ctx.agent && ctx.agent !== 'codex' && !prepared && !(ctx.agent === 'belay' && target === 'codexhost' && (belay || timer))) return
     if (!belay) seenBelay=false
@@ -652,7 +659,7 @@ export function createGuard({ home, usage, platform, launch, finish = finishHand
           if (resuming === interrupted) resuming = undefined
         })
       }
-      console.info('[pirten-handoff]', 'codexhost-ready', 'external-client', 'compact-guard', 'async-questions', 'deferred-archive',
+      console.info('[pirten-handoff]', 'codexhost-ready', 'external-client', 'compact-guard', 'async-questions', 'deferred-archive', durable ? 'cli-on' : 'cli-off',
         belay ? 'belay-on' : 'belay-off', settings.desktop ? 'desktop-on' : 'desktop-off',
         settings.deleteBelayOriginal ? 'belay-delete-on' : 'belay-delete-off',
         settings.continueGoal ? 'goal-on' : 'goal-off',
@@ -684,10 +691,14 @@ export function createGuard({ home, usage, platform, launch, finish = finishHand
     return inFlight=scan
   }
 
-  function start(options) {
+  async function start(options) {
     refreshStatus??=statusPublisher(home,()=>Boolean(timer),observed)
     onRequest(null,{protocol:'responses',kind:'startup',options})
     refreshStatus()
+    if (durable && platform === 'darwin' && process.platform === 'darwin' && watcher &&
+        (!settings.stopOnRejection || !await isStopped(home, settings.resumeAfterStop))) {
+      void recoverMacWaiting(home, settings.providers).catch(logError)
+    }
     return poll()
   }
   return {onRequest,poll,start,dispose:stop}
