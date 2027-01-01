@@ -68,6 +68,17 @@ test('80 replies and 95 calls are limits for both main and child errors, includi
   }
 })
 
+test('neutral 80-round handoff advice is recognized for the parent and the child', () => {
+  for (const advice of ['建议整理交接摘要后在新会话中继续。', '请在新会话中继续。', '可新建对话接续。']) {
+    const err = '当前会话已达 80 轮上限，' + advice
+    assert.equal(candidate({...row,err}, +time, 'pirten').trigger, 'turn')
+    assert.equal(childCandidate({...row,kind:'collab_spawn',err}, +time, 'pirten').trigger, 'turn')
+    assert.equal(handoffError(err), true)
+    assert.equal(handoffError(advice), false)
+  }
+  assert.equal(handoffError('当前会话已达 80 轮上限，请稍后重试'), false)
+})
+
 test('Only recent local Codex rejections from the selected supplier qualify', () => {
   assert.equal(request.id, id)
   assert.equal(candidate(row, +time), undefined)

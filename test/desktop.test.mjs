@@ -17,7 +17,11 @@ const usage={t:date,ms:0,ep:'/backend-api/codex/responses',status:400,upstream_s
 const request={...candidate(usage,+date,'pirten','codexhost'),desktop:true}
 const mac={desktop:true,belay:true,children:true}
 const row={...usage,err:''}
-for (const failure of ['当前会话已达 80 轮上限，请新开会话继续。', '本会话累计调用已达 95 次上限，请新开会话继续。'])
+for (const failure of [
+  '当前会话已达 80 轮上限，请新开会话继续。',
+  '当前会话已达 80 轮上限，建议整理交接摘要后在新会话中继续。',
+  '本会话累计调用已达 95 次上限，请新开会话继续。'
+])
 test(failure + '三种 Mac 客户端均核对上限和新开会话指令',async t=>{
   for(const [originator,target,surface] of [['Codex Desktop','codexhost','desktop'],['codexhost_identity_reader','codexhost','codexhost'],['belay','belay','belay']]) {
     const {home,file,log}=await fixture(t,{originator})
