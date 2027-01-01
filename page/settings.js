@@ -17,6 +17,9 @@ const rewriteToolCalls = document.querySelector('#rewrite-tool-calls')
 const rewriteReplies = document.querySelector('#rewrite-replies')
 const stopOnRejection = document.querySelector('#stopOnRejection')
 const resumeStopped = document.querySelector('#resumeStopped')
+const manualSource = document.querySelector('#manual-source')
+const manualResume = document.querySelector('#manual-resume')
+const manualInfo = document.querySelector('#manual-info')
 const protectSubagents = document.querySelector('#protect-subagents')
 const protectMagpie = document.querySelector('#protect-magpie')
 const idleReview = document.querySelector('#idleReview')
@@ -79,6 +82,49 @@ function renderClient(current, paused) {
   detail.textContent = issue || ''
 }
 
+const manualResults = {
+  checking: '正在核对原对话和交接记录…',
+  started: '新对话已接收交接消息。请在原项目查看进度。',
+  duplicate: '已有接续任务，未重复发送。',
+  changed: '会话状态已变化或未通过检查，已停止补接。',
+  unconfirmed: '无法确认是否送达。请先查看接续对话，避免重复发送。',
+  expired: '本次操作已过期，请重新选择。'
+}
+let choiceSignature, submitting = false
+function renderManual(current, paused) {
+  if (!onMac) return
+  const live = current && runtime?.watching && runtime.stop !== null && options.enabled !== false && !paused
+  const choices = live && Array.isArray(runtime.manual?.choices) ? runtime.manual.choices.filter(item =>
+    selected().has(item.provider) && clients[item.client] && /^[a-f0-9]{64}$/.test(item.key)) : []
+  const signature = JSON.stringify(choices)
+  if (choiceSignature !== signature) {
+    const before = manualSource.value
+    const empty = document.createElement('option')
+    empty.value = ''
+    empty.textContent = choices.length ? '选择要接续的对话' : '暂无可补接的对话'
+    manualSource.replaceChildren(empty)
+    for (const item of choices) {
+      const option = document.createElement('option')
+      const time = new Date(item.ended).toLocaleString('zh-CN', {hour12:false, hour:'2-digit', minute:'2-digit'})
+      option.value = item.key
+      option.textContent = [time, clients[item.client][0], decodeURIComponent(item.project), item.suffix].join(' · ')
+      manualSource.append(option)
+    }
+    manualSource.value = choices.some(item => item.key === before) ? before : ''
+    choiceSignature = signature
+  }
+  const action = options.manualHandoff
+  const result = action && runtime?.manual?.result?.at === action.at ? runtime.manual.result.status : undefined
+  const pending = submitting || (action && Date.now() - action.at < 120000 && (!result || result === 'checking'))
+  manualSource.disabled = !!pending || !choices.length || fields.disabled
+  manualResume.disabled = manualSource.disabled || !choices.some(item => item.key === manualSource.value)
+  const picked = choices.find(item => item.key === manualSource.value)
+  manualInfo.textContent = !live ? '请先开启自动接续并确认监控正在运行。' :
+    pending ? manualResults.checking : picked ? '只接续所选对话，会使用 ' + picked.provider + ' 的额度。' :
+      (result && Date.now() - action.at < 300000 && manualResults[result]) ||
+      '只显示过去 24 小时仍停在失败轮次的普通对话。接续会使用供应商额度。'
+}
+
 function renderStatus() {
   const active = options.enabled !== false
   const ids = selected()
@@ -87,6 +133,7 @@ function renderStatus() {
   const paused = active && options.stopOnRejection !== false &&
     runtime?.stop?.at > (Number(options.resumeAfterStop) || 0)
   pause.hidden = !paused
+  renderManual(current, paused)
   resumeStopped.disabled = !paused || fields.disabled
   reason.textContent = paused ? reasons[runtime.stop.category] || reasons.rejected : ''
   document.querySelector('#pause-time').textContent = paused
@@ -314,7 +361,8 @@ async function save(next) {
   }
 }
 
-fields.addEventListener('change', () => {
+fields.addEventListener('change', event => {
+  if (event?.target === manualSource) return
   const next = { ...options, enabled: enabled.checked,
     protectTools: protectTools ? protectTools.checked : options.protectTools !== false,
     ...(onMac ? {askBranch:askBranch.checked, continueSubagents:continueSubagents.checked,
@@ -338,5 +386,26 @@ fields.addEventListener('change', () => {
 })
 retryProviders.addEventListener('click', loadProviders)
 resumeStopped.addEventListener('click', () => save({ ...options, resumeAfterStop: Date.now() }))
+if (onMac) {
+  manualSource.addEventListener('change', renderStatus)
+  manualResume.addEventListener('click', async () => {
+    renderStatus()
+    if (manualResume.disabled || submitting) return
+    const key = manualSource.value
+    submitting = true
+    renderStatus()
+    try {
+      const latest = await magpie.options.get()
+      if (latest.enabled === false || latest.manualHandoff?.at !== options.manualHandoff?.at) {
+        options = {...latest}
+        status.value = '设置已变更，请重新核对。'
+        return
+      }
+      manualSource.value = ''
+      await save({...latest, manualHandoff:{key,at:Date.now()}})
+    } catch { status.value = '无法读取最新设置，请重试。' }
+    finally { submitting = false; renderStatus() }
+  })
+}
 
 init()

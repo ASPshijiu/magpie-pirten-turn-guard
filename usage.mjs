@@ -5,6 +5,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { candidate, isLocalCodexUsage, isModelRoute, surfaceFile } from './handoff.mjs'
 import { childCandidate } from './subagent.mjs'
+import { supplierStop } from './stop.mjs'
 
 const defaultHome = process.env.CODEX_HOME || path.join(os.homedir(), '.codex')
 const blockSize = 256 * 1024
@@ -92,21 +93,37 @@ async function recentStart(handle, size, since, block) {
   return 0
 }
 
-async function scanRecent(handle, size, judge, since, block, providers, now, home, mac) {
+async function scanRecent(handle, size, judge, since, block, providers, now, home, mac, manual=false) {
   const recent = new Map()
   const start = await recentStart(handle, size, since, block)
   const offset = await scan(handle, start, size, async row => {
     if (!(Date.parse(row.t) + Number(row.ms) > since)) return
     const blocked = row.status >= 400 && await judge?.(row)
     // A rejected subagent request names only its root conversation.
-    const [request,child] = !blocked && providers.has(row.provider) ? requestsFor(home,row,now,mac) : []
+    const [request,child] = !blocked && providers.has(row.provider) ? requestsFor(home,row,now,mac,manual) : []
     if (child) recent.set(requestKey(child), child)
     if ((row.kind && row.kind !== 'compact') || !isLocalCodexUsage(row, {includeGuard:true}) && !(mac?.belay && isLocalCodexUsage(row,'belay'))) return
     recent.delete(row.session)
     if (blocked || !providers.has(row.provider)) return
-    if (request) recent.set(request.limit ? requestKey(request) : request.id, request)
+    if (request) recent.set(request.limit && !manual ? requestKey(request) : request.id, request)
   })
   return {offset, requests: [...recent.values()]}
+}
+
+// 手动补接只读最近一天的记录，不移动自动监控的游标。只保留各会话的最后一次主请求。
+export async function manualFailures(home,file,settings,now) {
+  let handle
+  try {
+    handle=await open(file,'r')
+    const since=Math.max(now-oldRow,Number(settings.resumeAfterStop)||0)
+    const rejected=row=>supplierStop(row,settings.providers,settings.resumeAfterStop,settings)
+    const result=await scanRecent(handle,(await handle.stat()).size,rejected,since,blockSize,
+      settings.providers,now,home,{...settings,children:false},true)
+    return result.requests.sort((a,b)=>b.ended-a.ended)
+  } catch(error) {
+    if (error.code==='ENOENT' && !handle) return []
+    throw error
+  } finally {await handle?.close()}
 }
 
 export async function rescan(file, judge, since, block = blockSize, providers = new Set(), now = Date.now()) {

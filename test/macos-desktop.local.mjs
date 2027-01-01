@@ -9,12 +9,14 @@ import {appServer,withServer} from '../successor.mjs'
 import {candidate,findRollout,readHandoff,branchPrompt} from '../handoff.mjs'
 import {createGuard,archiveQueue} from '../pirten.hooks.mjs'
 import {lookupThread} from '../belay-sync.mjs'
+import {pauseUsage} from '../usage.mjs'
 
 // 独立 HOME 和 Codex 数据目录。只连接本机模拟服务，模拟打开链接时由第二个客户端恢复排队会话。
 const bin=macCodex()
 assert.ok(bin,'请先安装 Mac 版 Codex 桌面端')
 let root,home,cwd,env
-const model='gpt-6.3-astra', failure='pirten: 当前会话已达 100 轮上限，请新开会话继续'
+const manual=process.argv.includes('--manual')
+const model='gpt-6.3-astra', failure='pirten: 当前会话已达 '+(manual?80:100)+' 轮上限，请新开会话继续'
 let source,reader,guard,original,successor
 const requests=[]
 const local=createServer(async(req,res)=>{
@@ -97,17 +99,28 @@ try {
   const options={desktop:true,enabled:true,providers:['pirten'],delaySeconds:1,askBranch:true,archiveOriginal:true}
   await writeFile(config,JSON.stringify(options));await writeFile(log,'')
   const queue=archiveQueue(home,config)
-  const boot=()=>createGuard({home,usage:log,platform:'darwin',queue,macDesktop,durable:true})
+  let published
+  const statusPublisher=(_home,_watching,state)=>()=>{published=state.manual}
+  const boot=()=>createGuard({home,usage:log,platform:'darwin',queue,macDesktop,durable:true,statusPublisher})
   guard=boot()
-  const ctx={protocol:'responses',agent:'codex',options}
-  guard.onRequest({},{...ctx,session:source})
-  await guard.poll()
-  await appendFile(log,JSON.stringify(usage)+'\n');await guard.poll()
-  assert.equal((JSON.parse(await readFile(path.join(home,'pirten-handoff','usage-cursor.json')))).pending.length,1)
+  if (manual) {
+    // 模拟守护停用期间漏掉的 80 轮错误。列表展示不应自行发出请求。
+    await pauseUsage(home)
+    await appendFile(log,JSON.stringify(usage)+'\n')
+    await guard.start(options)
+    assert.equal(requests.length,1)
+    assert.equal(published.choices.length,1)
+    assert.equal(published.choices[0].suffix,source.slice(-6))
+    options.manualHandoff={key:published.choices[0].key,at:Date.now()}
+    await writeFile(config,JSON.stringify(options))
+  } else {
+    await guard.start(options)
+    await appendFile(log,JSON.stringify(usage)+'\n');await guard.poll()
+    assert.equal((JSON.parse(await readFile(path.join(home,'pirten-handoff','usage-cursor.json')))).pending.length,1)
+  }
   guard.dispose()
   guard=boot()
-  guard.onRequest({},{...ctx,kind:'startup'})
-  await guard.poll()
+  await guard.start(options)
   await until(async()=> reader && (await records(reader)).filter(r=>r.payload.type==='task_complete').length>=2)
   assert.equal(requests[1],branchPrompt)
   assert.ok(requests[2]?.startsWith('【Pirten 自动接续 '+source+'】'))
@@ -115,8 +128,7 @@ try {
   await until(async()=> (await queue.awaiting()).length===1)
   guard.dispose()
   guard=boot()
-  guard.onRequest({},{...ctx,kind:'startup'})
-  await guard.poll()
+  await guard.start(options)
   const pending=await until(async()=> (await queue.pending())[0])
   assert.equal(pending.reader,reader)
   assert.equal(pending.source,source)
@@ -128,9 +140,9 @@ try {
   assert.deepEqual(await queue.awaiting(),[])
   assert.equal((await lookupThread(home,reader)).archived,0)
   assert.equal(requests.length,4)
-  console.info('Mac 本机 Codex 验证通过，延时期间和收到回执前分别重载，交接仅执行一次，释放写入锁后原对话已归档。')
+  console.info('Mac 本机 Codex 验证通过，'+(manual?'手动补接 80 轮错误':'自动接续 100 轮错误')+'，重载后交接仅执行一次，释放写入锁后原对话已归档。')
 } finally {
-  guard?.onRequest({},{protocol:'responses',agent:'codex',options:{enabled:false}})
+  guard?.dispose()
   await Promise.allSettled([original?.close(),successor?.close()])
   local.closeAllConnections();local.close()
   await rm(root,{recursive:true,force:true,maxRetries:5})

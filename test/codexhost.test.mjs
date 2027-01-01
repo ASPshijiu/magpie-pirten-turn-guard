@@ -51,6 +51,44 @@ async function fixture(t) {
   return {home,cwd,dir,file,meta,turn,log,saved}
 }
 
+test('手动接续只列出已选供应商的未接手失败轮次，核对新活动、目标、暂停和交接锁',async t=>{
+  const {manualCandidates}=await import('../manual.mjs')
+  const {home,file,log,saved}=await fixture(t),usage=path.join(home,'usage.jsonl')
+  const settings={providers:new Set(['pirten']),enabled:true,desktop:true,stopOnRejection:true}
+  const read=(patch={},now=+date+3600000)=>manualCandidates(home,usage,{...settings,...patch},now)
+  const put=patch=>writeFile(usage,JSON.stringify({...row,err:limit,...patch})+'\n')
+  await put({})
+  const hits=await read();assert.equal(hits.length,1)
+  const {choice}=hits[0]
+  assert.equal(choice.client,'codexhost');assert.equal(choice.suffix,id.slice(-6));assert.match(choice.key,/^[a-f0-9]{64}$/)
+  assert.ok(!JSON.stringify(choice).includes(home));assert.doesNotMatch(JSON.stringify(choice),/secret|已有修改|已达/)
+  for(const change of [{enabled:false},{providers:new Set(['other'])},{resumeAfterStop:+date+1}]) assert.deepEqual(await read(change),[])
+  assert.deepEqual(await read({},+date+86400001),[])
+  for(const patch of [{kind:'collab_spawn'},{kind:'memory_consolidation'},{status:429},{err:'检测到敏感违规内容'},{agent:'belay'}]) {
+    await put(patch);assert.deepEqual(await read(),[])
+  }
+  await put({});await appendFile(file,msg('手动继续了'));assert.deepEqual(await read(),[])
+  await writeFile(file,log+goalRecord(id)+stop(limit));assert.deepEqual(await read(),[])
+  await writeFile(file,log+stop(limit));await mkdir(path.dirname(saved),{recursive:true})
+  await writeFile(path.join(path.dirname(saved),'launch.lock'),'123');assert.deepEqual(await read(),[])
+})
+
+test('手动补接校验选中的轮次，重载和双击只调度一次，过期操作不派发',async t=>{
+  const {manualCandidates,claimManual}=await import('../manual.mjs')
+  const {home,file}=await fixture(t),usage=path.join(home,'usage.jsonl'),now=+date+600000
+  const settings={providers:new Set(['pirten']),enabled:true,desktop:true,stopOnRejection:true}
+  await writeFile(usage,JSON.stringify({...row,err:limit})+'\n')
+  const [{choice}]=await manualCandidates(home,usage,settings,now)
+  const action={key:choice.key,at:now}
+  const claim=async(patch={},time=now)=>claimManual(home,usage,settings,{...action,...patch},time)
+  assert.equal((await claim({},now+180000)).status,'expired')
+  assert.equal((await claim({key:'b'.repeat(64)})).status,'changed')
+  const both=await Promise.all([claim(),claim()]);assert.equal(both.filter(x=>x.request).length,1)
+  const won=both.find(x=>x.request);assert.equal(won.request.id,id);assert.equal(won.request.manualTurn,'t1')
+  await won.finish('codexhost-started');assert.equal((await claim()).status,'started')
+  await appendFile(file,msg('已接手'));assert.equal((await claim({at:now+1},now+2)).status,'changed')
+})
+
 async function goalFixture(t,{sourceStatus='blocked',trigger=true,sourceObjective=objective,enabled=true}={}){
   const data=await fixture(t)
   const {home,cwd,file,meta,turn,saved}=data
@@ -348,6 +386,9 @@ async function hostFixture(t, changes = {}) {
     calls.push(args)
     switch (args.slice(0,2).join(' ')) {
       case 'thread read': return {...source,...changes.source}
+      case 'thread list':
+        assert.equal(flag(args,'--ref'),'codex://threads/'+id)
+        return {threads:changes.references||[],nextCursor:null}
       case 'delegate start':
         if (changes.uncertain) throw new Error('timeout')
         if (changes.startError) throw changes.startError
@@ -363,10 +404,26 @@ async function hostFixture(t, changes = {}) {
   }
   const invoke = async (askBranch=false,onHandoff) => {
     const { launchCodexHost } = await import('../codexhost.mjs')
-    return transfer(home,{...request,askBranch,onHandoff},(...args) => launchCodexHost(...args,run),changes.connect)
+    return transfer(home,{...request,askBranch,onHandoff,manualTurn:changes.manualTurn},(...args) => launchCodexHost(...args,run),changes.connect)
   }
   return {...data,calls,invoke}
 }
+
+test('CodexHost 手动接续核实同轮、无排队、无目标、无问题且没有其他接手会话',async t=>{
+  for(const mode of ['different','queue','goal','question','reference','offline','ok']) {
+    const {invoke,calls}=await hostFixture(t,{
+      manualTurn:mode==='different'?'t2':'t1',
+      connect:async()=>({queueEmpty:async()=>mode!=='queue',getGoal:async()=>{
+        if(mode==='offline')throw Error('unavailable')
+        return mode==='goal'?{status:'active'}:null
+      }}),
+      source:{pendingQuestions:mode==='question'?[{}]:[]},references:mode==='reference'?[{threadId:child}]:[]
+    })
+    const result=await invoke(true)
+    assert.equal(result,mode==='ok'?'codexhost-started':mode==='reference'?'duplicate':mode==='offline'?'codexhost-unavailable':'session-changed',mode)
+    assert.deepEqual(calls.filter(c=>c[1]==='start'||c[1]==='send').map(c=>c[1]),mode==='ok'?['start','send']:[],mode)
+  }
+})
 
 test('an external launch references the failed thread without requiring it to have an active parent runtime', async t => {
   const {invoke,calls,cwd,saved} = await hostFixture(t)
@@ -568,6 +625,7 @@ for (const mode of ['enabled','off','late-enabled','disabled','resumed','differe
     await writeFile(usage,'')
     t.mock.timers.enable({apis:['Date','setTimeout','setInterval'],now:+date})
     const launched = Promise.withResolvers()
+    const finished = Promise.withResolvers()
     const archiveCalls = []
     const setup = () => createGuard({home,usage,platform:'darwin',connect:channel,
       launch:async (_turn,_brief,_file,opts)=>{
@@ -578,6 +636,7 @@ for (const mode of ['enabled','off','late-enabled','disabled','resumed','differe
       },
       finish:async (_home,ticket,active)=>{
         archiveCalls.push([ticket.source,ticket.reader,active(),ticket.goal?.objective,ticket.archive])
+        finished.resolve()
         return 'codexhost-archived'
       }})
     let guard=setup()
@@ -612,6 +671,8 @@ for (const mode of ['enabled','off','late-enabled','disabled','resumed','differe
     await assert.rejects(stat(saved),{code:'ENOENT'})
     await new Promise(resolve=>setImmediate(resolve))
     const expected=mode==='enabled'||(withGoal&&mode!=='goal-disable')
+    // unlink can be visible to stat before its completion callback runs.
+    if (expected) await finished.promise
     assert.deepEqual(archiveCalls,expected?[[id,child,true,withGoal?objective:undefined,
       mode==='enabled'||mode==='goal-archive']]:[])
     guard.onRequest({},{protocol:'responses',options:{enabled:false}})
@@ -729,6 +790,23 @@ test('a waiting archive can be recovered only from its own receipt and unchanged
   await next.save(original)
   await writeFile(path.join(path.dirname(saved),'launch.lock'),'{}')
   assert.deepEqual(await next.pending(),[])
+})
+
+test('手动接续另一条对话不影响已确认的归档等待，关闭自动归档时撤销等待',async t=>{
+  const {archiveQueue}=await import('../pirten.hooks.mjs')
+  const {home,ticket,receiver,prefix,read,usage}=await accepted(t,true,commandSessions('running 17'))
+  await writeFile(receiver,prefix+read+usage)
+  await cleanupReadBrief(home,child,'codexhost')
+  const config=path.join(home,'plugins.json')
+  const spec=path.join(os.homedir(),'.local/share/magpie-pirten-codexhost')
+  const put=options=>writeFile(config,JSON.stringify({plugins:[{spec,options}]}))
+  await put({archiveOriginal:true})
+  const queue=archiveQueue(home,config)
+  await queue.save({...ticket,archive:true})
+  await put({archiveOriginal:true,manualHandoff:{key:'b'.repeat(64),at:Date.now()}})
+  assert.equal((await queue.pending()).length,1)
+  await put({archiveOriginal:false})
+  assert.deepEqual(await queue.pending(),[])
 })
 
 for (const mode of ['reloaded','source-active','revoked','duplicate','malformed']) {

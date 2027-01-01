@@ -7,8 +7,8 @@ import { readStop } from './stop.mjs'
 
 const page = fileURLToPath(new URL('./page/', import.meta.url))
 
-export async function publish({watching, stop, client, delivery, reviewAvailable, at = Date.now()}, folder = page) {
-  const data = Buffer.from(JSON.stringify({at, watching, stop, client, delivery, reviewAvailable})).toString('base64')
+export async function publish({watching, stop, client, delivery, reviewAvailable, manual, at = Date.now()}, folder = page) {
+  const data = Buffer.from(JSON.stringify({at, watching, stop, client, delivery, reviewAvailable, manual})).toString('base64')
   const tmp = path.join(folder, 'runtime.' + process.pid + '.' + Date.now() + '.tmp')
   await writeFile(tmp, ':root{--pirten-runtime:' + data + '}\n', {mode: 0o600, flag: 'wx'})
   try {

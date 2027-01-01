@@ -3,7 +3,7 @@ import { constants, readFileSync, statSync } from 'node:fs'
 import { open, readdir, rename, unlink, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
-import { cleanupReadBrief, selectedProviders, sessionId } from './handoff.mjs'
+import { cleanupReadBrief, digest, selectedProviders, sessionId } from './handoff.mjs'
 import { transfer } from './launch.mjs'
 import { finishHandoff } from './codexhost.mjs'
 import { finishBelayDeletion } from './belay.mjs'
@@ -13,6 +13,7 @@ import { isStopped,recordStop,supplierStop } from './stop.mjs'
 import { followUsage,pauseUsage,requestKey } from './usage.mjs'
 import { continueSubagents,withdrawSubagents } from './subagent.mjs'
 import { startStatus } from './runtime.mjs'
+import { claimManual,manualCandidates } from './manual.mjs'
 
 function logError(error) {
   const code = error.code || error.message
@@ -34,6 +35,15 @@ export function archiveQueue(home, config = path.join(os.homedir(), '.config', '
   const file = (source,belay) => path.join(root,source+suffix(belay))
   function revision() {
     const info = statSync(config,{throwIfNoEntry:false})
+    if (info) {
+      const spec=path.join(os.homedir(),'.local/share/magpie-pirten-codexhost')
+      const plugin=JSON.parse(readFileSync(config,'utf8')).plugins?.find(p=>p.spec===spec)
+      if (plugin) {
+        // Saving a single manual action must not revoke unrelated archive waits.
+        const {manualHandoff,...options}=plugin.options||{}
+        return digest(JSON.stringify([!!plugin.off,!!plugin.disabled,Object.entries(options).sort(([a],[b])=>a.localeCompare(b))]))
+      }
+    }
     return info && [info.ino,info.size,info.mtimeMs].join('/')
   }
   async function read(name) {
@@ -185,7 +195,7 @@ function belayDeleteEnabled(provider) {
   return options?.deleteBelayOriginal===true && selectedProviders(options).has(provider)
 }
 
-export function createGuard({ home, usage, platform, launch, finish = finishHandoff, connect, queue, belayConnect, macDesktop,
+export function createGuard({ home, usage, platform, launch, finish = finishHandoff, connect, queue, belayConnect, macDesktop, statusPublisher=startStatus,
   durable=false, childLaunch=continueSubagents, verifyDelete = belayDeleteEnabled, startSync = createBelaySync,
   verifyIdle = minutes => liveBelayOptions()?.belayIdleMinutes===minutes }) {
   const target = platform==='darwin' ? 'codexhost' : undefined
@@ -206,6 +216,38 @@ export function createGuard({ home, usage, platform, launch, finish = finishHand
   // 恢复期间原对话一旦有新请求，尚未读出的等待项也必须撤销。
   let resuming
   const handoffs = new Map()
+  let nextManual=0, lastAction, manualResult
+  const occupied=id=>running.has(id) || pending.has(id) || handoffs.has(id)
+  async function checkManual() {
+    if (!durable || !watcher || !refreshStatus) return
+    const origin=watcher, action=settings.manualHandoff
+    const requested=action?.at && action.at!==lastAction
+    if (!requested && Date.now()<nextManual) return
+    nextManual=Date.now()+60000
+    if (requested) {
+      lastAction=action.at
+      const job=await claimManual(home,usage,settings,action)
+      if (origin!==watcher || lastAction!==action.at) return
+      manualResult={at:action.at,status:job.status}
+      if (job.request) {
+        const done=async status=>{
+          const result=await job.finish(status)
+          if (lastAction!==action.at) return
+          manualResult={at:action.at,status:result}
+          observed.manual={choices:[],result:manualResult}
+          refreshStatus()
+          nextManual=0
+        }
+        if (occupied(job.request.id)) await done('duplicate')
+        else schedule({...job.request,manualDone:done})
+      }
+    }
+    const eligible=await manualCandidates(home,usage,settings)
+    if (origin!==watcher) return
+    const choices=eligible.filter(x=>!occupied(x.request.id)).map(x=>x.choice)
+    observed.manual={choices,result:manualResult}
+    refreshStatus()
+  }
   function cancelHandoff(id) {
     const ticket=handoffs.get(id)
     handoffs.delete(id)
@@ -364,7 +406,11 @@ export function createGuard({ home, usage, platform, launch, finish = finishHand
     if (prior) prior.cancelled = true
     const old=pending.get(request.id)
     if (old) { clearTimeout(old.timer); old.complete() }
-    const job = { ended:request.ended,belay,cancelled:false,complete:()=>origin.complete(request) }
+    const job = { ended:request.ended,belay,cancelled:false,complete:()=>{
+      if (request.manualDone) void request.manualDone(job.status || 'changed').catch(logError)
+      else origin.complete(request)
+      nextManual=0
+    } }
     job.timer = setTimeout(async () => {
       // Wait for the previous turn to release its launch.lock. A second 400
       // from a real follow-up must not be lost as a duplicate.
@@ -373,7 +419,7 @@ export function createGuard({ home, usage, platform, launch, finish = finishHand
       pending.delete(request.id)
       if (!settings.enabled || !settings.providers.has(request.provider)) return job.complete()
       job.archive = !belay && settings.archiveOriginal
-      job.goal = !belay && settings.continueGoal
+      job.goal = !belay && !request.manualTurn && settings.continueGoal
       job.deleteBelayOriginal = deleteRequested && settings.deleteBelayOriginal
       running.set(request.id, job)
       let retry=false
@@ -398,6 +444,7 @@ export function createGuard({ home, usage, platform, launch, finish = finishHand
           active: agents => !job.cancelled && (!job.checkParent || !!agents?.length) &&
             settings.enabled && settings.providers.has(request.provider) }, launch, connect)
         const status = await job.done
+        job.status=status
         retry = ['codexhost-unavailable','belay-unavailable','desktop-unconfirmed'].includes(status)
         observe(undefined,status)
         console.info('[pirten-handoff]', request.id.slice(0, 8), status)
@@ -407,11 +454,11 @@ export function createGuard({ home, usage, platform, launch, finish = finishHand
         retry = ['app-server-closed','app-server-timeout','app-server-refused','app-server-missing','EBUSY'].includes(error.message || error.code)
       } finally {
         if (running.get(request.id) === job) running.delete(request.id)
-        if (retry && !job.cancelled && origin===watcher && (request.retry||0)<3 && !pending.has(request.id)) {
+        if (retry && !request.manualTurn && !job.cancelled && origin===watcher && (request.retry||0)<3 && !pending.has(request.id)) {
           schedule({...request,retry:(request.retry||0)+1})
         } else job.complete()
       }
-    }, request.retry ? 5000*request.retry : handoffDelay(request.ended, settings.delaySeconds))
+    }, request.manualTurn ? 0 : request.retry ? 5000*request.retry : handoffDelay(request.ended, settings.delaySeconds))
     pending.set(request.id, job)
   }
 
@@ -440,6 +487,8 @@ export function createGuard({ home, usage, platform, launch, finish = finishHand
 
   function stop() {
     watcher=undefined
+    nextManual=0
+    delete observed.manual
     for (const child of children.values()) child.abort()
     sync=undefined
     nextSync=0
@@ -492,6 +541,7 @@ export function createGuard({ home, usage, platform, launch, finish = finishHand
       belay,children:ctx.options?.continueSubagents===true,
       stopOnRejection: ctx.options?.stopOnRejection !== false,
       resumeAfterStop: ctx.options?.resumeAfterStop,
+      manualHandoff: ctx.options?.manualHandoff,
       askBranch: ctx.options?.askBranch === true,
       deleteBelayOriginal: belay && ctx.options?.deleteBelayOriginal === true,
       idleMinutes: [5,15,30,60].includes(ctx.options?.belayIdleMinutes) ? ctx.options.belayIdleMinutes : 0,
@@ -579,12 +629,12 @@ export function createGuard({ home, usage, platform, launch, finish = finishHand
         scheduleCleanup(ticket.reader,ticket.belay?'belay':ticket.desktop?'desktop':'codexhost')
       }
     }
-    const scan=read().catch(logError).finally(()=>{if (inFlight===scan) inFlight=undefined})
+    const scan=read().then(checkManual).catch(logError).finally(()=>{if (inFlight===scan) inFlight=undefined})
     return inFlight=scan
   }
 
   function start(options) {
-    refreshStatus??=startStatus(home,()=>Boolean(timer),observed)
+    refreshStatus??=statusPublisher(home,()=>Boolean(timer),observed)
     onRequest(null,{protocol:'responses',kind:'startup',options})
     refreshStatus()
     return poll()

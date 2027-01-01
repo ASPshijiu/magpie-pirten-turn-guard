@@ -281,6 +281,24 @@ test('runtime updates need neither environment scans nor interaction history', a
   assert.deepEqual(JSON.parse(atob(encoded)), {at:123,watching:true})
 })
 
+test('Mac 手动接续选择明确失败轮次，避免自动选中、重复提交或覆盖其他选项',async t=>{
+  const {css}=await statusFiles(t)
+  const initial={enabled:true,providers:['pirten'],archiveOriginal:true,belay:true,belayIdleMinutes:5}
+  const item={key:'a'.repeat(64),provider:'pirten',ended:Date.now()-80000,project:'19X',suffix:'abcd01',client:'codexhost'}
+  const page=await settingsPage(initial,[{id:'pirten'}],await css({watching:true,manual:{choices:[item]}}),'MacIntel')
+  const select=page.element('#manual-source'),button=page.element('#manual-resume')
+  assert.equal(button.disabled,true);assert.equal(select.childElementCount,2)
+  assert.match(select.children[1].textContent,/19X.*abcd01/)
+  select.value=item.key;select.handlers.change({stopPropagation(){}});assert.equal(button.disabled,false)
+  await button.handlers.click();await button.handlers.click()
+  assert.equal(page.saved.length,1);const {manualHandoff,...rest}=page.saved[0]
+  assert.deepEqual(rest,initial);assert.equal(manualHandoff.key,item.key);assert.ok(manualHandoff.at>item.ended)
+  page.update(await css({watching:true,manual:{choices:[],result:{at:manualHandoff.at,status:'started'}}}))
+  assert.match(page.element('#manual-info').textContent,/已接收/);assert.equal(button.disabled,true)
+  page.update(await css({watching:true,manual:{choices:[item]},stop:{at:Date.now(),category:'rejected'}}))
+  assert.equal(select.disabled,true)
+})
+
 test('Mac 桌面端单独开启，保留原有 Belay 空闲时间、供应商和目标开关',async()=>{
   const initial={providers:['pirten','2'],enabled:true,delaySeconds:5,askBranch:true,continueGoal:false,
     archiveOriginal:true,belay:true,deleteBelayOriginal:true,archiveClosedBelay:true,belayIdleMinutes:5}

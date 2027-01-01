@@ -47,6 +47,15 @@
           <span>供应商返回 HTTP 400 时自动接续主会话</span>
           <input id="enabled" type="checkbox" role="switch">
         </label>
+        <div class="mac manual-handoff">
+          <div class="manual-row">
+            <select id="manual-source" aria-label="选择要补接的失败对话" aria-describedby="manual-info" disabled>
+              <option value="">正在检查失败对话…</option>
+            </select>
+            <button id="manual-resume" type="button" disabled>手动接续</button>
+          </div>
+          <p id="manual-info" role="status">只补接过去 24 小时仍停在失败轮次的普通对话。接续会使用供应商额度。</p>
+        </div>
         <label class="mac">
           <span>接续前多发一句「查询当前git分支」</span>
           <input id="askBranch" type="checkbox" role="switch">

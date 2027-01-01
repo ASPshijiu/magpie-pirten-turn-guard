@@ -101,6 +101,14 @@ export async function launchCodexHost(turn, brief, saved, options, run = runHost
   }
   if (!matchesTurn(state, source, cwd, turn.turn_id, 'failed')) return 'session-changed'
   const pending = state.pendingQuestions.length > 0
+  if (options.manual) {
+    try {
+      const client=await options.connect()
+      if (pending || !await client.queueEmpty(source) || await client.getGoal(source)!==null) return 'session-changed'
+      const refs=await run(['thread','list','--ref','codex://threads/'+source])
+      if (refs.threads?.length!==0 || refs.nextCursor) return 'duplicate'
+    } catch { return 'codexhost-unavailable' }
+  }
   if (pending) {
     const titles = !brief.goalHandoff && await earlierQuestions(state, options)
     if (!titles) return 'codexhost-question-pending'

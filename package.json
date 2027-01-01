@@ -40,6 +40,7 @@
     "runtime.mjs",
     "subagent.mjs",
     "mac-guard.mjs",
+    "manual.mjs",
     "LICENSE"
   ],
   "magpie": {
