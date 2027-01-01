@@ -1,11 +1,11 @@
 import { execFile } from 'node:child_process'
 import { constants } from 'node:fs'
-import { lstat, open, readdir } from 'node:fs/promises'
+import { lstat, open, readdir, readFile } from 'node:fs/promises'
 import { request } from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import { promisify } from 'node:util'
-import { branchPrompt, confirmedGoalTurn, sourceSnapshot, isModelRoute, promptFor, sessionId } from './handoff.mjs'
+import { branchPrompt, commandExited, commandSessions, findRollout, threadLines, commandExitState, confirmedGoalTurn, sourceSnapshot, isModelRoute, promptFor, sessionId } from './handoff.mjs'
 
 const execute = promisify(execFile)
 const binary = '/Applications/codexhost.app/Contents/MacOS/codexhost'
@@ -315,7 +315,142 @@ export async function finishHandoff(home, ticket, active, run = runHost, connect
   }
 }
 
-export async function archiveOriginal(home, ticket, active, run = runHost, connect = archiveChannel) {
+// 等待用户输入的临时目录占位程序不会自行退出。只识别无其他工作的固定形态，
+// 不以时长、进程名、CPU 或 in_use 单独判断构建、模拟器等后台任务可以结束。
+function temporaryHolder(input) {
+  if (typeof input!=='string' || (input.match(/tools\.exec_command\(/g)||[]).length!==1) return false
+  const script=input.match(/tools\.exec_command\(\{\s*cmd:\s*\x60python3 -u -c '\n([^\x60]+)\n'\x60,\s*tty:\s*true\s*[,}]/)?.[1]
+  if (!script) return false
+  const lines=script.trim().split('\n').map(line=>line.trim()).filter(Boolean)
+  if (!/^import tempfile(?:,\s*signal)?$/.test(lines.shift())) return false
+  if (lines[0]==='def end(sig,frame): raise SystemExit(sig)' &&
+      lines[1]==='for sig in (signal.SIGINT,signal.SIGHUP,signal.SIGTERM): signal.signal(sig,end)') lines.splice(0,2)
+  const match=lines[0]?.match(/^with tempfile\.TemporaryDirectory\(prefix="([\w.-]{1,64})",\s*dir="\/private\/tmp"\) as (\w+):$/)
+  return match && lines.length===3 && lines[1]==='print("output="+'+match[2]+')' && lines[2]==='input()' && match[1]
+}
+
+export async function onlyIdleHolders(home,file,pending) {
+  const calls=new Map(), holders=new Set(), idle=new Set()
+  for await (const line of threadLines(home,file)) {
+    if (!line.trim()) continue
+    const {type,payload:p}=JSON.parse(line)
+    if (type==='session_meta') {calls.clear();holders.clear();idle.clear()}
+    if (type==='response_item' && p.type==='custom_tool_call' && p.name==='exec' && p.call_id) {
+      const prefix=temporaryHolder(p.input)
+      if (prefix) calls.set(p.call_id,prefix)
+    }
+    if (type==='response_item' && p.type==='custom_tool_call_output' && calls.has(p.call_id) && Array.isArray(p.output)) {
+      for (const part of p.output) {
+        if (part.type!=='input_text' || !part.text?.startsWith('{')) continue
+        const value=JSON.parse(part.text)
+        const base='output=/private/tmp/'+calls.get(p.call_id)
+        if (Number.isSafeInteger(value.session_id) && value.output?.startsWith(base) &&
+            /^[a-z0-9_]{8}$/.test(value.output.trim().slice(base.length))) {
+          holders.add(String(value.session_id))
+        }
+      }
+      calls.delete(p.call_id)
+    }
+    if (type!=='world_state') continue
+    if (p.full) idle.clear()
+    for (const [key,state] of Object.entries(p.state?.command_sessions?.sessions || {})) {
+      if (state?.status==='Running' && state.in_use===false && String(state.session_id)===key) idle.add(key)
+      else idle.delete(key)
+    }
+  }
+  return pending.size>0 && [...pending].every(key=>holders.has(key) && idle.has(key))
+}
+
+// 中间接续会话可能已归档。逐跳核对本地收据和 CodexHost 的原生引用，
+// 只从最后一条接手会话成功完成、没有队列、目标、问题和后台任务时开始计时。
+async function idleHostReader(home,ticket,run,connect) {
+  const seen=new Set([ticket.source])
+  let parent=ticket.source, id=ticket.reader
+  for (let hop=0;hop<12 && sessionId.test(id) && !seen.has(id);hop++) {
+    seen.add(id)
+    const state=await run(['thread','read',id])
+    if (!state.refs?.includes('codex://threads/'+parent) || !state.turn?.turnId ||
+        !sameTurn(state,id,ticket.cwd,hop ? state.turn.turnId : ticket.readerTurn,state.status)) return
+    if (state.status==='failed') {
+      if (await findRollout(home,id,'codexhost')) return
+      const name=path.join(home,'pirten-handoff',id,'launch.lock')
+      const info=await lstat(name)
+      if (!info.isFile() || info.size>512 || (info.mode&0o077) || info.uid!==process.getuid()) return
+      const receipt=JSON.parse(await readFile(name,'utf8'))
+      if (!/^[a-f0-9]{64}$/.test(receipt.digest)) return
+      parent=id
+      id=receipt.reader
+      continue
+    }
+    if (state.status!=='completed') return
+    const file=await findRollout(home,id,'codexhost')
+    if (!file) return
+    const before=await lstat(file)
+    let done,meta,commands=new Set()
+    const sessions=new Set()
+    for await (const line of threadLines(home,file)) {
+      if (!line.trim()) continue
+      const {type,payload:p}=JSON.parse(line)
+      if (type==='session_meta') {meta=p;commands.clear();sessions.clear();done=false}
+      // 末次工具有时在最后一个 command_sessions 提示之后才启动。
+      if (type==='world_state') {
+        if (p.full) sessions.clear()
+        for (const [key,value] of Object.entries(p.state?.command_sessions?.sessions || {})) {
+          if (value===null || value?.status==='Exited') {sessions.delete(key);commands.delete(key)}
+          else sessions.add(key)
+        }
+      }
+      if (type==='response_item' && p.role==='developer') {
+        for (const item of p.content || []) if (item.text?.startsWith('<command_sessions>')) commands=commandSessions(item.text)
+      }
+      if (type==='event_msg' && p.type==='item_completed' && p.item?.type==='CommandExecution' &&
+          commandExited(p.item)) {
+        commands.delete(String(p.item.process_id))
+        sessions.delete(String(p.item.process_id))
+      }
+      if (type==='event_msg' && ['task_started','turn_aborted','task_complete'].includes(p.type)) {
+        done=p.type==='task_complete' && !p.error && p.turn_id===state.turn.turnId
+      }
+    }
+    if (meta?.id!==id || meta.originator!=='codexhost_identity_reader' || meta.cwd!==ticket.cwd || !done || commands.size || sessions.size) return
+    const client=await connect(home)
+    if (!await client.queueEmpty(id) || await client.getGoal(id)!==null) return
+    const after=await lstat(file)
+    if (before.isFile() && before.ino===after.ino && before.mtimeMs===after.mtimeMs && before.size===after.size) {
+      return [id,state.turn.turnId,after.ino,after.mtimeMs,after.size].join('/')
+    }
+  }
+}
+
+function hostIdleTimer(home,ticket,run,connect,now) {
+  let key,since,checkAt=0,checked,eligible,reported
+  return {
+    async ready(file,info) {
+      const at=now()
+      if (at<checkAt || !ticket.allowIdleClose()) return false
+      checkAt=at+30000
+      let current
+      try {
+        if (checked!==info.size) {
+          const remaining=await commandExitState(file,ticket,info,true)
+          eligible=remaining instanceof Set && await onlyIdleHolders(home,file,remaining)
+          checked=info.size
+        }
+        if (eligible) current=await idleHostReader(home,ticket,run,connect)
+      } catch { /* 无法确认时继续等待正常退出。 */ }
+      const status=eligible && (current?'archive-idle-countdown':'archive-waiting-reader')
+      if (status && status!==reported) {
+        reported=status
+        await ticket.onArchiveWait?.(status)
+      }
+      if (!current || current!==key) {key=current;since=now();return false}
+      return at-since>=300000
+    },
+    async confirm() {return key && ticket.allowIdleClose() && key===await idleHostReader(home,ticket,run,connect)}
+  }
+}
+
+export async function archiveOriginal(home, ticket, active, run = runHost, connect = archiveChannel, now = Date.now) {
   const { source, sourceTurn, reader, readerTurn, cwd } = ticket
   let submitted = false
   try {
@@ -331,8 +466,10 @@ export async function archiveOriginal(home, ticket, active, run = runHost, conne
           !sameTurn(next, reader, cwd, expected, next.status)) return 'archive-skipped'
     }
     // 后台命令可能持续很久，结束后再连接当前的 CodexHost。
-    const snapshot = await sourceSnapshot(home,ticket,active,true)
-    if (!snapshot || !active()) return 'archive-skipped'
+    const idle = ticket.allowIdleClose && !ticket.goal && ticket.claimArchive && ticket.runningCommands?.length
+      ? hostIdleTimer(home,ticket,run,connect,now) : null
+    const snapshot = await sourceSnapshot(home,ticket,active,true,idle?.ready)
+    if (!snapshot || !active() || (snapshot.pending && !await idle?.confirm())) return 'archive-skipped'
     const client = await connect(home)
     if (!await sourceUnchanged(snapshot,ticket,active,run,client)) return 'archive-skipped'
     if (ticket.goal) {

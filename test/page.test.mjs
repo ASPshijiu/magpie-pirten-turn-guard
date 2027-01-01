@@ -491,3 +491,19 @@ test('the last observed client determines the method and stale data loses its li
   assert.equal(page.element('#client').hidden, true)
   assert.equal(page.element('#runtime-state').textContent, '状态未知')
 })
+
+test('Mac 逐条区分接续、等待删除与同步归档，隐藏通知不修改接续设置',async t=>{
+  const {css}=await statusFiles(t)
+  const initial={providers:['pirten'],desktop:true,belay:true,enabled:true}
+  const notices=['resumed-background','belay-delete-waiting','belay-codex-archived'].map((status,index)=>({
+    status,thread:'example-'+index,surface:index?'belay':'desktop',at:Date.now()-index
+  }))
+  const page=await settingsPage(initial,[{id:'pirten'}],await css({watching:true,notices}),'MacIntel')
+  const list=page.element('#notices')
+  assert.equal(list.children.length,3)
+  assert.match(list.children[0].children[0].textContent,/后台运行/)
+  assert.match(list.children[1].children[0].textContent,/空闲/)
+  assert.match(list.children[2].children[0].textContent,/确认归档/)
+  list.children[0].children[2].handlers.click()
+  assert.equal(list.children.length,2);assert.equal(page.saved.length,0)
+})

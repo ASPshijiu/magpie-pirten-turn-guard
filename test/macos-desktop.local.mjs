@@ -16,9 +16,12 @@ const bin=macCodex()
 assert.ok(bin,'请先安装 Mac 版 Codex 桌面端')
 let root,home,cwd,env
 const manual=process.argv.includes('--manual')
+const background=process.argv.includes('--background')
+let opens=0
 const model='gpt-6.3-astra', failure='pirten: 当前会话已达 '+(manual?80:100)+' 轮上限，请新开会话继续'
 let source,reader,guard,original,successor
-const requests=[]
+const requests=[],pictures=[]
+const image='data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='
 const local=createServer(async(req,res)=>{
   if(process.env.TRACE) console.info('local',req.method,req.url?.split('?')[0],req.headers['content-encoding'])
   if(req.method!=='POST'){res.writeHead(426);res.end();return}
@@ -27,6 +30,7 @@ const local=createServer(async(req,res)=>{
   if(!body || !req.url.endsWith('/responses')) {res.writeHead(426);res.end();return}
   const request=JSON.parse(body),last=request.input.filter(i=>i.role==='user').at(-1)?.content?.[0]?.text
   requests.push(last)
+  pictures.push(request.input.filter(i=>i.role==='user').at(-1)?.content?.filter(c=>c.type==='input_image').map(c=>c.image_url))
   if (requests.length===1) {
     res.writeHead(400,{'content-type':'application/json'})
     res.end(JSON.stringify({error:{message:failure,type:'invalid_request_error',code:'invalid_request_error'}}));return
@@ -79,15 +83,21 @@ try {
   original=await client()
   const result=await original.call('thread/start',{cwd,model,modelProvider:'openai',sandbox:'danger-full-access',approvalPolicy:'never',threadSource:'user',config:{model_reasoning_effort:'max'}})
   source=result.thread.id
-  await original.call('turn/start',{threadId:source,input:[{type:'text',text:'local test',text_elements:[]}]})
+  await original.call('turn/start',{threadId:source,input:[{type:'text',text:'local test',text_elements:[]},...(background?[{type:'image',url:image}]:[])]})
   const finished=await until(async()=> (await records(source)).find(x=>x.payload.type==='task_complete'))
   const file=await findRollout(home,source,'desktop')
   const usage={t:finished.timestamp,ms:0,agent:'codex',session:source,provider:'pirten',req:model,status:400,upstream_status:400,ep:'/v1/responses',err:failure}
   const request={...candidate(usage,Date.parse(usage.t),usage.provider,'codexhost',true),desktop:true,askBranch:true}
   const parsed=await readHandoff(home,file,request)
   assert.equal(parsed?.surface,'desktop')
-  const macDesktop=createMacDesktop(home,{codex:bin,server,open:async id=>{
+  const macDesktop=createMacDesktop(home,{codex:bin,server,pause:background?async()=>{}:undefined,open:async id=>{
     assert.equal(requests.length,1)
+    opens++
+    if (background) {
+      assert.ok(!reader || reader===id)
+      reader=id
+      return
+    }
     reader=id;successor=await client()
     const resumed=await successor.call('thread/resume',{threadId:id})
     assert.equal(resumed.model,model)
@@ -123,6 +133,12 @@ try {
   await guard.start(options)
   await until(async()=> reader && (await records(reader)).filter(r=>r.payload.type==='task_complete').length>=2)
   assert.equal(requests[1],branchPrompt)
+  assert.equal(opens,background?3:1)
+  if(background){
+    assert.equal(pictures[0].length,1)
+    assert.deepEqual(pictures[1],[])
+    assert.deepEqual(pictures[2],pictures[0])
+  }
   assert.ok(requests[2]?.startsWith('【Pirten 自动接续 '+source+'】'))
   assert.equal(requests.length,4)
   await until(async()=> (await queue.awaiting()).length===1)
@@ -140,7 +156,7 @@ try {
   assert.deepEqual(await queue.awaiting(),[])
   assert.equal((await lookupThread(home,reader)).archived,0)
   assert.equal(requests.length,4)
-  console.info('Mac 本机 Codex 验证通过，'+(manual?'手动补接 80 轮错误':'自动接续 100 轮错误')+'，重载后交接仅执行一次，释放写入锁后原对话已归档。')
+  console.info('Mac 本机 Codex 验证通过，'+(background?'链接未打开时后台接续':manual?'手动补接 80 轮错误':'自动接续 100 轮错误')+'，重载后交接仅执行一次，释放写入锁后原对话已归档。')
 } finally {
   guard?.dispose()
   await Promise.allSettled([original?.close(),successor?.close()])

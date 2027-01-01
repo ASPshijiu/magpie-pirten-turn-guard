@@ -6,7 +6,7 @@ import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
 import { createInterface } from 'node:readline'
 import path from 'node:path'
 import { isDeepStrictEqual as equal, promisify } from 'node:util'
-import { branchPrompt, findRollout, handoffFolder, handoffTag, surfaceFile, userText } from './handoff.mjs'
+import { branchPrompt, findRollout, handoffFolder, handoffTag, samePath, surfaceFile, threadLines, userText } from './handoff.mjs'
 
 const run = promisify(execFile)
 export const threadId = /^[a-f0-9]{8}-[a-f0-9]{4}-7[a-f0-9]{3}-[a-f0-9]{4}-[a-f0-9]{12}$/
@@ -33,9 +33,10 @@ export function appServer(codex, env, timeout = 60_000, shared = false) {
     let message
     try { message = JSON.parse(line) } catch { return }
     // A background handoff cannot answer interactive requests for the user.
+    // Through the shared daemon, leave them to the user's own window.
     if (message.method) {
       observeTurn?.(message.method, message.params)
-      if (message.id !== undefined) send({id: message.id, error: {code: -32601, message: 'unsupported'}})
+      if (message.id !== undefined && !shared) send({id: message.id, error: {code: -32601, message: 'unsupported'}})
       return
     }
     const call = waiting.get(message.id)
@@ -47,18 +48,25 @@ export function appServer(codex, env, timeout = 60_000, shared = false) {
   return {
     // A standalone server owns the task. Install this listener before resume
     // so a fast start or finish cannot race its RPC reply.
-    holdForTurn(thread) {
+    holdForTurn(thread, onTurn) {
       this.finished = new Promise(resolve => {
-        const idle = setTimeout(resolve, timeout + 20_000)
+        const idle = setTimeout(done, timeout + 20_000)
+        let after
         function done() {
           clearTimeout(idle)
+          clearTimeout(after)
           resolve()
         }
         exited.then(done)
         observeTurn = (method, params) => {
           if (params?.threadId !== thread) return
-          if (method === 'turn/started') clearTimeout(idle)
-          if (method === 'turn/completed') done()
+          if (method === 'turn/started') {
+            clearTimeout(idle)
+            clearTimeout(after)
+            onTurn?.(params.turn?.id)
+          }
+          // A message queued during the turn starts right after it.
+          if (method === 'turn/completed') after = setTimeout(done, 1000)
         }
       })
     },
@@ -89,9 +97,15 @@ export function appServer(codex, env, timeout = 60_000, shared = false) {
 export async function withServer(codex, env, work, shared = false) {
   const server = appServer(codex, env, shared ? 10_000 : 60_000, shared)
   try {
-    // The name stays our own: it is recorded as the thread's originator.
-    await server.call('initialize', {clientInfo: {name: 'pirten_guard', title: 'Pirten百轮守护', version: '1'},
-      capabilities: {experimentalApi: true, requestAttestation: false}})
+    try {
+      // The name stays our own: it is recorded as the thread's originator.
+      await server.call('initialize', {clientInfo: {name: 'pirten_guard', title: 'Pirten百轮守护', version: '1'},
+        capabilities: {experimentalApi: true, requestAttestation: false}})
+    } catch (error) {
+      // This Codex cannot serve at all. Another installed one may.
+      error.startup = true
+      throw error
+    }
     server.notify('initialized', {})
     return await work(server)
   } finally {
@@ -100,13 +114,30 @@ export async function withServer(codex, env, work, shared = false) {
   }
 }
 
-function profileError() {
+function profileError(field) {
+  // Only fixed labels are logged.
+  if (field) console.warn('[pirten-handoff]', 'settings-differ', field)
   throw new Error('app-server-profile')
 }
 
+// Compare permissions as Codex enforces them: Windows paths without case (it
+// mixes drive letter cases), and an entry listed twice grants nothing more.
+function canonical(value) {
+  if (typeof value === 'string') {
+    return process.platform === 'win32' && /^(?:[a-z]:[\\/]|\\\\)/i.test(value) ? path.resolve(value).toLowerCase() : value
+  }
+  if (Array.isArray(value)) {
+    const items = value.map(canonical)
+    return items.filter((item, i) => items.findIndex(other => equal(other, item)) === i)
+  }
+  if (!value || typeof value !== 'object') return value
+  return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, canonical(item)]))
+}
+const same = (a, b) => equal(canonical(a), canonical(b))
+
 function sandboxFor(policy) {
   const type = sandboxTypes[policy?.type]
-  if (!Object.hasOwn(sandboxTypes, policy?.type)) profileError()
+  if (!Object.hasOwn(sandboxTypes, policy?.type)) profileError('sandbox')
   const result = {type}
   if (type !== 'dangerFullAccess') result.networkAccess = policy.network_access ?? false
   if (type === 'workspaceWrite') {
@@ -117,17 +148,24 @@ function sandboxFor(policy) {
   return result
 }
 
+// The settings readHandoff chose: the failed turn's, with the user's later choices.
 function threadOptions(turn, cwd, desktop) {
   const provider = desktop?.modelProvider || 'magpie'
   const prior = turn.applied || {}
   const policy = sandboxFor(turn.sandbox_policy)
   const model = turn.model
-  if (!model || !turn.approval_policy || (prior.model && prior.model !== model) ||
-      (prior.model_provider_id && prior.model_provider_id !== provider) ||
-      (prior.cwd && prior.cwd !== cwd) || (prior.approval_policy && !equal(prior.approval_policy, turn.approval_policy)) ||
-      (prior.permission_profile && turn.permission_profile && !equal(prior.permission_profile, turn.permission_profile))) profileError()
-  if (prior.reasoning_effort && turn.effort && prior.reasoning_effort !== turn.effort) profileError()
+  // A permission that still differs from the latest one could not be
+  // reproduced. Never widen it.
+  if (!model || !turn.approval_policy || (prior.model && prior.model !== model)) profileError('model')
+  if (prior.model_provider_id && prior.model_provider_id !== provider) profileError('provider')
+  if (prior.cwd && !samePath(prior.cwd, cwd)) profileError('cwd')
+  if (prior.approval_policy && !equal(prior.approval_policy, turn.approval_policy)) profileError('approval')
+  if (prior.permission_profile && turn.permission_profile && !same(prior.permission_profile, turn.permission_profile)) {
+    profileError('permissions')
+  }
   const effort = turn.effort ?? prior.reasoning_effort
+  // turn_context.summary can say "none" while the thread setting does not.
+  const summary = prior.reasoning_summary ?? (turn.summary === 'none' ? undefined : turn.summary)
   // The applied settings are newer than an inherited turn_context. Never let an
   // older reviewer or plugin set widen what the user last chose.
   const serviceTier = prior.service_tier ?? turn.service_tier ?? null
@@ -137,7 +175,7 @@ function threadOptions(turn, cwd, desktop) {
   const profile = prior.active_permission_profile?.id
   const config = {}
   if (effort) config.model_reasoning_effort = effort
-  if (turn.summary) config.model_reasoning_summary = turn.summary
+  if (summary) config.model_reasoning_summary = summary
   if (policy.type === 'workspaceWrite' && !profile) {
     config.sandbox_workspace_write = {
       network_access: policy.networkAccess, writable_roots: policy.writableRoots,
@@ -150,10 +188,13 @@ function threadOptions(turn, cwd, desktop) {
   // A generic :workspace profile drops custom roots and both temporary-directory exclusions.
   const standard = equal(policy, sandboxFor({type: turn.sandbox_policy.type}))
   const permissions = profile || (standard && permissionProfiles[turn.sandbox_policy.type])
-  const update = {...common, disabledPluginIds, effort, summary: turn.summary,
-    personality: turn.personality ?? prior.personality, collaborationMode: prior.collaboration_mode,
+  const mode = prior.collaboration_mode
+  const update = {...common, disabledPluginIds, effort, summary,
+    personality: prior.personality ?? turn.personality,
+    // The mode carries a model and effort of its own, which would win.
+    collaborationMode: mode && {...mode, settings: {...mode.settings, model, reasoning_effort: effort ?? null}},
     ...(permissions ? {permissions} : {sandboxPolicy: policy})}
-  return {start, update, policy, desktop}
+  return {start, update, policy, desktop, derived: Boolean(turn.derived_sandbox)}
 }
 
 // Codex reports an unset tier as "default" once a thread is reloaded.
@@ -167,24 +208,30 @@ function resumeSettings({start}) {
     ...(start.permissions ? {permissions: start.permissions} : {sandbox: start.sandbox})}
 }
 
+// The strict settings. Reasoning effort, service tier, reasoning summary,
+// personality and mode text only affect style, so they never stop delivery.
 function checkThread(response, options, id) {
-  const {start, update, policy} = options
+  const {start, policy, derived} = options
   if (!threadId.test(id) || response?.thread?.id !== id || response.thread.source !== 'vscode' ||
       (options.desktop && (response.thread.cwd!==start.cwd || response.thread.threadSource!=='user' ||
         (response.thread.projectId??null)!==(start.projectId??null))) ||
-      response.thread.originator !== 'pirten_guard' || response.modelProvider !== start.modelProvider ||
-      response.cwd !== start.cwd || response.model !== start.model || !equal(response.sandbox, policy) ||
-      !equal(response.approvalPolicy, start.approvalPolicy) ||
-      (start.approvalsReviewer && response.approvalsReviewer !== start.approvalsReviewer) ||
-      (start.runtimeWorkspaceRoots && !equal(response.runtimeWorkspaceRoots, start.runtimeWorkspaceRoots)) ||
-      (update.effort && response.reasoningEffort !== update.effort)) profileError()
+      response.thread.originator !== 'pirten_guard') profileError('thread')
+  if (response.modelProvider !== start.modelProvider) profileError('provider')
+  if (typeof response.cwd !== 'string' || !samePath(response.cwd, start.cwd)) profileError('cwd')
+  if (response.model !== start.model) profileError('model')
+  // A switched permission has no recorded sandbox expansion to compare.
+  if (derived ? response.sandbox?.type !== policy.type : !same(response.sandbox, policy)) profileError('sandbox')
+  if (!equal(response.approvalPolicy, start.approvalPolicy)) profileError('approval')
+  if (start.approvalsReviewer && response.approvalsReviewer !== start.approvalsReviewer) profileError('reviewer')
+  if (start.runtimeWorkspaceRoots && !same(response.runtimeWorkspaceRoots, start.runtimeWorkspaceRoots)) profileError('roots')
 }
 
 // Read the settings persisted by Codex itself. Some versions report serviceTier=null
 // over RPC even when the thread has an explicit priority tier in its rollout.
-async function checkPersisted(home, thread, turn, update, provider, desktop) {
-  const file = await findRollout(home, thread)
-  if (!file) profileError()
+// Returns the cosmetic settings that did not stick.
+async function checkPersisted(home, thread, turn, update, desktop) {
+  const file = await findRollout(home, thread, 'desktop')
+  if (!file) profileError('settings')
   let applied, context
   for await (const line of createInterface({input: createReadStream(file), crlfDelay: Infinity})) {
     if (!line.trim()) continue
@@ -194,26 +241,38 @@ async function checkPersisted(home, thread, turn, update, provider, desktop) {
       applied = payload.thread_settings
     }
     if ((type === 'event_msg' && payload.type === 'task_started') ||
-        (type === 'response_item' && payload.role === 'user' && userText(payload))) profileError()
+        (type === 'response_item' && payload.role === 'user' && userText(payload))) profileError('activity')
   }
   const expected = turn.permission_profile ?? turn.applied?.permission_profile
-  // Mac 客户端冷启动时会把默认协作模式的空指令展开为内置文本。
-  // 仅在源端明确为空时归一化该字段，继续核对模式、模型和所有权限。
-  const mode = applied?.collaboration_mode
-  if (desktop && mode?.mode==='default' && update.collaborationMode?.settings?.developer_instructions===null &&
-      typeof mode.settings?.developer_instructions==='string') mode.settings.developer_instructions=null
-  if (!applied || (expected && !equal(applied.permission_profile, expected)) ||
-      (turn.file_system_sandbox_policy && !equal(context?.file_system_sandbox_policy, turn.file_system_sandbox_policy)) ||
-      applied.model !== turn.model || applied.model_provider_id !== provider ||
-      (turn.applied?.runtime_workspace_roots && !equal(applied.runtime_workspace_roots, turn.applied.runtime_workspace_roots)) ||
-      !equal(applied.approval_policy, update.approvalPolicy) ||
-      (update.approvalsReviewer && applied.approvals_reviewer !== update.approvalsReviewer) ||
-      tier(applied.service_tier) !== tier(update.serviceTier) ||
-      (applied.reasoning_effort ?? null) !== (update.effort ?? null) ||
-      (update.summary && (applied.reasoning_summary ?? context?.summary) !== update.summary) ||
-      (update.personality && (applied.personality ?? context?.personality) !== update.personality) ||
-      !equal(applied.disabled_plugin_ids ?? [], update.disabledPluginIds) ||
-      (update.collaborationMode && !equal(applied.collaboration_mode, update.collaborationMode))) profileError()
+  if (!applied) profileError('settings')
+  if (expected && !same(applied.permission_profile, expected)) profileError('permissions')
+  if (turn.file_system_sandbox_policy && !same(context?.file_system_sandbox_policy, turn.file_system_sandbox_policy)) {
+    profileError('sandbox')
+  }
+  if (applied.model !== turn.model) profileError('model')
+  if (applied.model_provider_id !== (desktop?.modelProvider || 'magpie')) profileError('provider')
+  // The desktop app adds each thread its own visualisation folder.
+  const own = path.join(home, 'visualizations').toLowerCase()
+  const roots = list => (list || []).filter(root => !String(root).toLowerCase().startsWith(own))
+  if (turn.applied?.runtime_workspace_roots &&
+      !same(roots(applied.runtime_workspace_roots), roots(turn.applied.runtime_workspace_roots))) {
+    profileError('roots')
+  }
+  if (!equal(applied.approval_policy, update.approvalPolicy)) profileError('approval')
+  if (update.approvalsReviewer && applied.approvals_reviewer !== update.approvalsReviewer) profileError('reviewer')
+  if (!same(applied.disabled_plugin_ids ?? [], update.disabledPluginIds)) profileError('plugins')
+  const actualMode = applied?.collaboration_mode
+  if (desktop && actualMode?.mode==='default' && update.collaborationMode?.settings?.developer_instructions===null &&
+      typeof actualMode.settings?.developer_instructions==='string') actualMode.settings.developer_instructions=null
+  const mode = update.collaborationMode
+  if ((applied.collaboration_mode?.mode ?? 'default') !== (mode?.mode ?? 'default')) profileError('collaboration-mode')
+  return Object.entries({
+    'service-tier': tier(applied.service_tier) !== tier(update.serviceTier),
+    'reasoning-effort': (applied.reasoning_effort ?? null) !== (update.effort ?? null),
+    'reasoning-summary': update.summary && (applied.reasoning_summary ?? context?.summary) !== update.summary,
+    personality: update.personality && (applied.personality ?? context?.personality) !== update.personality,
+    'mode-text': mode && !equal(applied.collaboration_mode, mode)
+  }).filter(([, differs]) => differs).map(([name]) => name)
 }
 
 function environment(home) {
@@ -222,19 +281,29 @@ function environment(home) {
   return env
 }
 
+// Threads whose cosmetic differences were already logged.
+const noted = new Set()
+
 async function verifyEmptyThread(codex, home, thread, turn, options, open) {
   // Cold resume, with no settings overrides and no queued input, exposes defaults
   // that would otherwise silently replace the original policy on desktop.
   const resumed = await open(codex, environment(home), server =>
     server.call('thread/resume', {threadId: thread, excludeTurns: true}))
   checkThread(resumed, options, thread)
-  if (!equal(resumed.disabledPluginIds ?? [], options.update.disabledPluginIds) ||
-      (options.update.permissions && resumed.activePermissionProfile?.id !== options.update.permissions) ||
-      (resumed.serviceTier && tier(resumed.serviceTier) !== tier(options.update.serviceTier))) profileError()
-  await checkPersisted(home, thread, turn, options.update, options.start.modelProvider, options.desktop)
+  if (!same(resumed.disabledPluginIds ?? [], options.update.disabledPluginIds)) profileError('plugins')
+  if (options.update.permissions && resumed.activePermissionProfile?.id !== options.update.permissions) {
+    profileError('permissions')
+  }
+  const differing = new Set(await checkPersisted(home, thread, turn, options.update, options.desktop))
+  if (options.update.effort && resumed.reasoningEffort !== options.update.effort) differing.add('reasoning-effort')
+  if (resumed.serviceTier && tier(resumed.serviceTier) !== tier(options.update.serviceTier)) differing.add('service-tier')
+  if (differing.size && !noted.has(thread)) {
+    noted.add(thread)
+    console.warn('[pirten-handoff]', thread.slice(0, 8), 'not-applied', [...differing].join(','))
+  }
 }
 
-export async function prepareSuccessor(codex, home, {turn, cwd, existing, saveTarget, desktop, source}, open = withServer) {
+export async function prepareSuccessor(codex, home, {turn, cwd, existing, saveTarget, title, desktop, source}, open = withServer) {
   if (!codex) throw new Error('app-server-missing')
   const options = threadOptions(turn, cwd, desktop)
   const thread = await open(codex, environment(home), async server => {
@@ -250,14 +319,22 @@ export async function prepareSuccessor(codex, home, {turn, cwd, existing, saveTa
     if (!existing) {
       await server.call('thread/inject_items', {threadId: id, items: [
         {type: 'message', role: 'developer', content: [{type: 'input_text', text: marker}]}]})
+      // Only a convenience: a failure here must not stop the handoff.
+      if (title) await title(server, id).catch(() => {})
     }
-    await server.call('thread/settings/update', {threadId: id, ...options.update})
     if (desktop) await server.call('thread/name/set',{threadId:id,
       name:'Pirten 接续 · '+(path.basename(cwd)||'Codex').slice(0,70)+' · '+source.slice(-6)})
+    const settings = {threadId: id, ...options.update}
+    // Reapplying the initial default mode makes Codex fill in built-in instructions.
+    // Omit it only from the RPC. Cold reload still checks the exact source mode.
+    if (equal(settings.collaborationMode, {mode: 'default', settings: {
+      model: settings.model, reasoning_effort: settings.effort ?? null, developer_instructions: null
+    }})) delete settings.collaborationMode
+    await server.call('thread/settings/update', settings)
+    await saveTarget?.(id, false)
     return id
   })
   await verifyEmptyThread(codex, home, thread, turn, options, open)
-  await saveTarget?.(thread, false)
   return thread
 }
 
@@ -269,7 +346,10 @@ async function queueState(server, thread, source) {
   do {
     const page = await server.call('thread/queue/list', {threadId: thread, cursor})
     for (const entry of page.data) {
-      if (entry.clientUserMessageId === 'pirten-' + source && entry.input?.[0]?.text?.match(handoffTag)?.[1] === source) {
+      // The handoff, or a later message this plugin queued for the same source.
+      if (entry.clientUserMessageId?.startsWith('pirten-followup-' + source + '-') ||
+          entry.clientUserMessageId?.startsWith('pirten-resume-' + source + '-') ||
+          (entry.clientUserMessageId === 'pirten-' + source && entry.input?.[0]?.text?.match(handoffTag)?.[1] === source)) {
         matches.push(entry.id)
       } else if (entry.clientUserMessageId==='pirten-branch-'+source && entry.input?.length===1 && entry.input[0].text===branchPrompt) {
         branches.push(entry.id)
@@ -280,13 +360,14 @@ async function queueState(server, thread, source) {
   return {matches, branches, foreign}
 }
 
+// Returns how many of this source's messages were taken back.
 export async function withdrawHandoff(codex, home, thread, source, open = withServer) {
   return open(codex, environment(home), async server => {
-    const {matches, branches, foreign} = await queueState(server, thread, source)
+    const {matches, branches} = await queueState(server, thread, source)
     for (const queuedSubmissionId of [...matches,...branches]) {
       await server.call('thread/queue/delete', {threadId: thread, queuedSubmissionId})
     }
-    return !foreign
+    return matches.length
   })
 }
 
@@ -299,7 +380,7 @@ async function neverRan(home, thread) {
     if (error.code !== 'ENOENT') throw error
   }
   if (!file) return false
-  for await (const line of createInterface({input: createReadStream(file), crlfDelay: Infinity})) {
+  for await (const line of threadLines(home, file)) {
     if (line.includes('"task_started"')) return false
   }
   return true
@@ -312,8 +393,8 @@ export async function handoffStarted(home, thread, source) {
     throw error
   }
   if (!file) return false
-  const lines = createInterface({input: createReadStream(file), crlfDelay: Infinity})
-  for await (const line of lines) {
+  // A rewound thread keeps an earlier delivery in the record it points back to.
+  for await (const line of threadLines(home, file)) {
     let record
     try { record = JSON.parse(line) } catch { continue }
     const item = record.payload
@@ -350,23 +431,42 @@ export async function successorFor(home, {turn, brief, prompt, surface, current,
     await remember(true, true)
   }
   // Both servers open the same queue by thread id, without sending text.
-  async function activate(shared = true) {
+  async function activate(shared = true, {onTurn, check} = {}) {
     if (await started()) return true
+    // Nobody can approve anything in a background server.
+    if (!shared && turn.approval_policy !== 'never') throw new Error('needs-open')
     const settings = resumeSettings(threadOptions(turn, brief.cwd, desktop))
     return open(codex, env, async server => {
-      let {matches, foreign} = await queueState(server, thread, source)
-      // The reply to queue/add can be lost before the message is stored.
-      if (!foreign && !matches.length && await lost() && await allowed()) {
-        await remember(true, false, false, true)
-        await server.call('thread/queue/add', handoff)
-        ;({matches, foreign} = await queueState(server, thread, source))
-      }
+      if (desktop && !shared && (!check || !await check(server))) return false
+      const {matches, foreign} = desktop ? await queueState(server, thread, source) : await waitingMessage(server)
       if (foreign || matches.length !== 1 || !await allowed()) return false
       await remember(true, false, false, false, true)
-      if (!shared) server.holdForTurn(thread)
+      if (!shared) server.holdForTurn(thread, onTurn)
       const reply = await server.call('thread/resume', {...settings, threadId: thread, excludeTurns: true})
+      if (desktop) {
+        try { checkThread(reply, threadOptions(turn, brief.cwd, desktop), thread) }
+        catch (error) { await server.close?.(); throw error }
+      }
       return reply?.thread?.id === thread
     }, shared)
+  }
+  // The reply to queue/add can be lost before the message is stored.
+  async function waitingMessage(server) {
+    let state = await queueState(server, thread, source)
+    if (!state.foreign && !state.matches.length && await lost() && await allowed()) {
+      await remember(true, false, false, true)
+      await server.call('thread/queue/add', handoff)
+      state = await queueState(server, thread, source)
+    }
+    return state
+  }
+  // Submit a lost message again without loading the thread, so a window can.
+  async function requeue() {
+    if (await started()) return false
+    return open(codex, env, async server => {
+      const {matches, foreign} = await waitingMessage(server)
+      return !foreign && matches.length === 1
+    })
   }
   async function lost() {
     let record
@@ -379,12 +479,39 @@ export async function successorFor(home, {turn, brief, prompt, surface, current,
     thread = id
     await remember(false, false, initializing)
   }
-  const prepared = () => ({thread, started: false, cancel, activate})
+  const prepared = () => ({thread, started: false, cancel, activate, requeue})
+  // The terminal helper finds a shared tab by the name in its status line.
+  // Generated titles often repeat along a chain of handoffs.
+  const title = surface === 'desktop' ? undefined : async (server, id) => {
+    const read = await server.call('thread/read', {threadId: source, includeTurns: false}).catch(() => undefined)
+    const base = (read?.thread?.name || 'Pirten 接续').replace(/[·\r\n\\/]+/g, ' ').replace(/（接续 [0-9a-f]{4}）$/, '')
+    await server.call('thread/name/set', {threadId: id, name: Array.from(base).slice(0, 20).join('') + '（接续 ' + id.slice(-4) + '）'})
+  }
   const handoff = {get threadId() { return thread }, clientUserMessageId: 'pirten-' + source,
-    input: [{type: 'text', text: prompt, text_elements: []}]}
+    // Pictures of the kept messages go with the brief that mentions them.
+    input: [{type: 'text', text: prompt, text_elements: []},
+      ...(turn.attachments || []).map(({url, detail}) => ({type: 'image', url, ...(detail && {detail})}))]}
   // A thread whose setup stopped before its first item was never written and
   // cannot be resumed. Nothing was queued on it, so start over.
   if (prior?.initializing && prior.turn === turn.turn_id && threadId.test(thread) && !await findRollout(home, thread)) {
+    prior = thread = undefined
+  }
+  // The user may have changed the source's permissions since this successor was
+  // prepared. Its queued message must not run under the old ones.
+  async function outdated() {
+    try {
+      await checkPersisted(home, thread, turn, threadOptions(turn, brief.cwd, desktop).update, desktop)
+      return false
+    } catch (error) {
+      if (error.message === 'app-server-profile') return true
+      throw error
+    }
+  }
+  if (prior && !prior.initializing && !prior.cancelled && prior.turn === turn.turn_id && threadId.test(thread) &&
+      !await started() && await findRollout(home, thread) && await outdated() &&
+      (await inspect()).matches.length === 1) {
+    await withdrawHandoff(codex, home, thread, source, open)
+    if (await started()) return {thread, started: true}
     prior = thread = undefined
   }
   if (prior) {
@@ -403,7 +530,7 @@ export async function successorFor(home, {turn, brief, prompt, surface, current,
     if (prior.submitted !== false) return {...prepared(), confirming: true}
   }
   if (!prior || prior.initializing) {
-    await prepareSuccessor(codex, home, {turn, cwd: brief.cwd, existing: thread, saveTarget, desktop, source}, open)
+    await prepareSuccessor(codex, home, {turn, cwd: brief.cwd, existing: thread, saveTarget, title, desktop, source}, open)
   } else if (!desktop || !(await inspect()).branches.length) {
     await verifyEmptyThread(codex, home, thread, turn, threadOptions(turn, brief.cwd, desktop), open)
   }
@@ -456,6 +583,59 @@ export async function successorFor(home, {turn, brief, prompt, surface, current,
   return prepared()
 }
 
+// A live Codex keeps its writer lock file locked. One left by a dead process
+// can be read.
+export async function writerHeld(home, thread) {
+  try {
+    await readFile(path.join(home, 'thread-writer-locks', thread + '.lock'))
+    return false
+  } catch (error) {
+    return error.code !== 'ENOENT'
+  }
+}
+
+// Load an existing successor with its checked settings, so Codex runs what is
+// queued. `input` also starts a turn, to continue a run that was cut off.
+export async function resumeThread(codex, home, {turn, cwd, thread, input, clientId, onTurn, desktop}, shared, open = withServer) {
+  if (!codex) throw new Error('app-server-missing')
+  if (!shared && turn.approval_policy !== 'never') throw new Error('needs-open')
+  const options = threadOptions(turn, cwd, desktop)
+  return open(codex, environment(home), async server => {
+    if (!shared) server.holdForTurn(thread, onTurn)
+    const response = await server.call('thread/resume', {...resumeSettings(options), threadId: thread, excludeTurns: true})
+    try {
+      checkThread(response, options, thread)
+    } catch (error) {
+      // Stop a queued message before it runs with other settings.
+      await server.close?.()
+      throw error
+    }
+    if (input) {
+      const {start, update, policy} = options
+      const reply = await server.call('turn/start', {threadId: thread, clientUserMessageId: clientId, input, cwd: start.cwd,
+        model: start.model, approvalPolicy: start.approvalPolicy, approvalsReviewer: start.approvalsReviewer,
+        ...(start.serviceTier && {serviceTier: start.serviceTier}), effort: update.effort, summary: update.summary,
+        ...(update.permissions ? {permissions: update.permissions} : {sandboxPolicy: policy})})
+      return reply?.turn?.id ?? true
+    }
+    return true
+  }, shared)
+}
+
+// Queue one message on an existing thread, once per client id.
+export async function queueMessage(codex, home, thread, clientId, input, open = withServer) {
+  if (!codex) throw new Error('app-server-missing')
+  await open(codex, environment(home), async server => {
+    let cursor
+    do {
+      const page = await server.call('thread/queue/list', {threadId: thread, cursor})
+      if (page.data.some(entry => entry.clientUserMessageId === clientId)) return
+      cursor = page.nextCursor
+    } while (cursor)
+    await server.call('thread/queue/add', {threadId: thread, clientUserMessageId: clientId, input})
+  })
+}
+
 // The desktop app registers codex://. Only a checked thread id reaches the URL,
 // and it is passed as one argument without a shell.
 export function openDesktopThread(thread, start = spawn) {
@@ -470,14 +650,22 @@ export function openDesktopThread(thread, start = spawn) {
 }
 
 // Desktop-only installs have no codex on PATH. Use the copy inside the app.
+// PowerShell takes a while to start, so keep the answer. An app update moves
+// the package folder, and a missing saved binary is looked up again.
+let bundledCache
 export async function findDesktopCodex(query = run) {
+  const cached = query === run && bundledCache
+  if (cached && (cached.command ? existsSync(cached.command[0]) : Date.now() - cached.at < 60_000)) return cached.command
   const powershell = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
+  let command
   try {
     const {stdout} = await query(powershell, ['-NoProfile', '-NonInteractive', '-Command',
       '(Get-AppxPackage -Name OpenAI.Codex).InstallLocation'], {windowsHide: true, timeout: 15_000, encoding: 'utf8'})
     const bundled = path.join(stdout.trim().split(/\r?\n/)[0], 'app', 'resources', 'codex.exe')
-    if (path.isAbsolute(bundled) && existsSync(bundled)) return [bundled]
+    if (path.isAbsolute(bundled) && existsSync(bundled)) command = [bundled]
   } catch {
     // No desktop app, or PowerShell is unavailable.
   }
+  if (query === run) bundledCache = {command, at: Date.now()}
+  return command
 }

@@ -104,6 +104,7 @@ kernel.ReadConsoleOutputCharacterW.argtypes = (w.HANDLE, w.LPWSTR, w.DWORD, Coor
 kernel.GetConsoleScreenBufferInfo.argtypes = (w.HANDLE, ct.POINTER(ScreenInfo))
 kernel.GetConsoleCursorInfo.argtypes = (w.HANDLE, ct.POINTER(CursorInfo))
 kernel.WriteConsoleInputW.argtypes = (w.HANDLE, ct.POINTER(Key), w.DWORD, ct.POINTER(w.DWORD))
+kernel.GetNumberOfConsoleInputEvents.argtypes = (w.HANDLE, ct.POINTER(w.DWORD))
 
 
 class ConsoleError(OSError):
@@ -688,25 +689,74 @@ def delivery_cancelled():
         return True
 
 
+# Virtual key, character and control state. Codex reads key records, so editing
+# keys and control chords need their real key codes rather than escape sequences.
+# Only CUT_LINE writes Codex's one-slot cut buffer; a moved draft lives there.
+LINE_END = (0x45, "\x05", 0x0008)      # Ctrl+E also moves on to the next line's end
+LINE_START = (0x41, "\x01", 0x0008)    # Ctrl+A also moves back to the previous line's start
+CUT_LINE = ((0x55, "\x15", 0x0008),)    # Ctrl+U: cut to the start of the line
+PASTE_CUT = ((0x59, "\x19", 0x0008),)   # Ctrl+Y: paste back what was cut
+HOME = ((0x24, "\0", 0x0100),)
+JOIN_LINE = HOME + ((0x08, "\x08", 0),)  # Home, Backspace
+END = ((0x23, "\0", 0x0100),)
+DELETE = (0x2E, "\0", 0x0100)
+NEW_LINE = ((0x4A, "\n", 0x0008),)       # Ctrl+J
+UNDO = ((0x76, "\0", 0),)                # F7: Codex's composer undo
+REDO = ((0x76, "\0", 0x0010),)           # Shift+F7
+# Stands for a line break. A raw line separator would split rollout records
+# for line-based readers.
+BREAK = "\u23ce"
+DRAFT_IDLE = 20  # seconds a draft stays unchanged before it moves
+UNREADABLE = 5   # seconds before giving up on a composer that cannot be read
+
+
 def send(pid, text):
+    # A key event carries one UTF-16 code unit; split characters outside the BMP.
+    raw = text.encode("utf-16-le", "surrogatepass")
+    units = (chr(int.from_bytes(raw[i:i + 2], "little")) for i in range(0, len(raw), 2))
+    press(pid, ((13 if char == "\r" else 0xE7, char, 0) for char in units))
+
+
+def press(pid, keys, restoring=False):
     # The attached console handles the input even when another tab has focus.
     handle = w.HANDLE(checked("input", kernel.CreateFileW, "CONIN$", CONSOLE_ACCESS, 3, None, 3, 0, None))
     try:
-        # A key event carries one UTF-16 code unit; split characters outside the BMP.
-        raw = text.encode("utf-16-le", "surrogatepass")
-        events = []
-        for char in (chr(int.from_bytes(raw[i:i + 2], "little")) for i in range(0, len(raw), 2)):
-            code = 13 if char == "\r" else 0xE7
-            events.extend(Key(1, down, 1, code, 0, char, 0) for down in (True, False))
+        events = [Key(1, down, 1, code, 0, char, mods) for code, char, mods in keys for down in (True, False)]
         records = (Key * len(events))(*events)
         written = w.DWORD()
-        if not attached(pid) or delivery_cancelled():
+        # A cancelled delivery still has to put a moved draft back.
+        if not attached(pid) or (not restoring and delivery_cancelled()):
             raise RuntimeError("codex-closed")
         checked("write", kernel.WriteConsoleInputW, handle, records, len(events), ct.byref(written))
         if written.value != len(events):
             raise RuntimeError("short-input")
     finally:
         kernel.CloseHandle(handle)
+
+
+def drain(pid, seconds=20):
+    """Wait until Codex has read every key sent to it. Under load it lags by
+    seconds, and until then the screen still shows the old state."""
+    handle = w.HANDLE(checked("input", kernel.CreateFileW, "CONIN$", CONSOLE_ACCESS, 3, None, 3, 0, None))
+    try:
+        unread = w.DWORD()
+        deadline = time.monotonic() + seconds
+        while attached(pid):
+            checked("input", kernel.GetNumberOfConsoleInputEvents, handle, ct.byref(unread))
+            if not unread.value:
+                return True
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(0.02)
+        return False
+    finally:
+        kernel.CloseHandle(handle)
+
+
+def draft_keys(pid, keys, restoring=False):
+    press(pid, keys, restoring)
+    if not drain(pid):
+        raise RuntimeError("codex-busy")
 
 
 def wait_for(check, seconds):
@@ -744,8 +794,9 @@ def welcome_page(frame, cwd):
     header = []
     for index, row in enumerate(rows):
         line = row.strip()
-        if line.startswith("› "):
-            if any(other.lstrip().startswith("› ") for other in rows[index + 1:]):
+        # A bare glyph is a composer whose draft starts with an empty line.
+        if line == "›" or line.startswith("› "):
+            if any(other.strip() == "›" or other.lstrip().startswith("› ") for other in rows[index + 1:]):
                 return False
             break
         if line and not re.fullmatch(r"[\s\u2800-\u28ff·.]+", line):
@@ -1067,6 +1118,478 @@ def resume_picker(frame):
     return picker_path(frame) is not None
 
 
+def picker_hint(line):
+    """The key legend under a picker or an approval prompt."""
+    text = line.strip().lower()
+    return (re.search(r"\besc\b", text) is not None
+            and ("·" in text or "|" in text or text.startswith("press ")))
+
+
+def composer_block(frame, focused=True):
+    """(lines above, composer lines) with () for an empty composer, or None when
+    the frame does not show a composer. The block starts at the last prompt.
+    focused=False also reads it while the cursor is away from the last line."""
+    x, rows, footer = conversation(frame)
+    if not rows or history_navigation(rows, footer) is not None:
+        return None
+    lines = rows + footer
+    # A draft whose first line is empty leaves only the glyph on its prompt row.
+    first = next((i for i in reversed(range(len(lines))) if lines[i] == "›" or lines[i].startswith("› ")), None)
+    if first is None:
+        return None
+    # A draft may itself contain blank lines, so search for the status row.
+    end = next((k for k in range(max(first + 1, len(rows)), len(lines)) if not lines[k].strip()
+                and any(line.strip() for line in lines[k:]) and status_rows(lines[k:])), None)
+    if end is not None and any(MODEL_STATUS.fullmatch(line.strip()) for line in lines[end:]):
+        # Only a composer has the status row under it; pickers and popups do not.
+        if focused and (x < 0 or first >= len(rows)):
+            return None
+    else:
+        # A draft taller than the window pushes the model row off it and Codex
+        # hides the cursor; only draft lines may then follow the prompt.
+        if lines[first].strip() == "› Ask Codex to do anything":
+            return lines[:first + 1], ()
+        # A long picker has the same indented shape, but a key legend at its end.
+        if any(picker_hint(line) for line in [line for line in lines[first + 1:] if line.strip()][-2:]):
+            return None
+        end = len(lines)
+        while end > first + 1 and known_status_row(lines[end - 1]):
+            end -= 1
+        if len(lines) - first < max(3, min(8, len(lines) // 2)) or any(
+                line.strip() and not line.startswith("  ") for line in lines[first + 1:end]):
+            return None
+    if lines[first].strip() == "› Ask Codex to do anything":
+        return lines[:first + 1], ()
+    if any(line.startswith(("›", "•", "■")) for line in lines[first + 1:end]):
+        return None
+    return lines[:first + 1], tuple(lines[first:end])
+
+
+def draft_block(frame, stopped=True, verified=False):
+    """The composer's visible lines while they hold unsent input, or None."""
+    found = composer_block(frame)
+    if not found or not draft_text(found[1]):
+        return None
+    # A long draft can push the error away from a pinned writer.
+    if stopped and not verified and not error_visible(found[0]):
+        return None
+    return found[1]
+
+
+def compact(block):
+    """A composer's text without the prompt glyph, scroll marks, wrapping or spaces."""
+    texts = (line.strip().lstrip("›").rstrip("↑↓") for line in block or ())
+    return "".join("".join(texts).split())
+
+
+def draft_text(block):
+    """compact() without the joins."""
+    return compact(block).replace(BREAK, "")
+
+
+def scrolled(view):
+    """A composer that hides part of its text marks its first or last visible row."""
+    return any(line.rstrip().endswith(("↑", "↓")) for line in view or ())
+
+
+def same_text(view, before):
+    """The same draft. A tall composer shows only a window of it, which may come
+    back scrolled differently."""
+    first, second = draft_text(view), draft_text(before)
+    if not first or not second:
+        return False
+    return first == second or ((scrolled(view) or scrolled(before))
+                               and (first.endswith(second) or second.endswith(first)))
+
+
+def overlap_join(first, second):
+    """first and then second, which repeats the text where they meet, or None.
+    Only a few shared characters could be chance."""
+    for size in range(min(len(first), len(second)), min(12, len(second)) - 1, -1):
+        if size and first.endswith(second[:size]):
+            return first + second[size:]
+    return None
+
+
+def composer_view(focused=True):
+    """The composer whether empty or not, for reading it between key presses."""
+    found = composer_block(screen(), focused)
+    return found[1] if found else None
+
+
+def settled_view(focused=True):
+    previous = object()
+    for _ in range(20):
+        time.sleep(0.06)
+        view = composer_view(focused)
+        if view is not None and view == previous:
+            return view
+        previous = view
+    return None
+
+
+def next_view(previous, focused=True):
+    """The composer once a key has visibly changed it; Codex redraws late."""
+    deadline = time.monotonic() + 3
+    while time.monotonic() < deadline:
+        view = settled_view(focused)
+        if view is not None and view != previous:
+            return view
+    return None
+
+
+def draft_start():
+    """The composer once the cursor has reached the first character of the draft."""
+    previous = None
+    for _ in range(40):
+        time.sleep(0.06)
+        frame = screen()
+        _, rows, _ = conversation(frame)
+        found = composer_block(frame, focused=False)
+        # The cursor row is the prompt row, with nothing scrolled off above it.
+        there = found and rows and rows[-1] == found[0][-1] and not rows[-1].endswith("↑")
+        view = found[1] if there else None
+        if view and view == previous:
+            return view
+        previous = view
+    return None
+
+
+def draft_end():
+    """The composer once the cursor has reached the last character of the draft."""
+    previous = None
+    for _ in range(40):
+        time.sleep(0.06)
+        frame = screen()
+        _, _, below = conversation(frame)
+        found = composer_block(frame, focused=False)
+        # Only status rows follow the caret there. A status line unknown here
+        # fails this, and would also hide the composer once it is empty.
+        view = found[1] if found and status_rows(below) else None
+        if view and view == previous:
+            return view
+        previous = view
+    return None
+
+
+def read_draft(pid, head, tail):
+    """The whole draft, from the views of its start and its end, or also the
+    views between them when those two do not meet. None if they do not add up.
+    The caller puts the cursor back at the end."""
+    joined = overlap_join(draft_text(head), draft_text(tail))
+    if joined is not None:
+        return joined
+    draft_keys(pid, (LINE_START,) * 200)
+    view = draft_start()
+    text = draft_text(view)
+    # A few logical lines at a time, so that neighbouring views share text.
+    for _ in range(200):
+        if not view or view == tail:
+            break
+        draft_keys(pid, (LINE_END,) * max(1, len(head) // 4))
+        view = settled_view(False)
+        text = view and overlap_join(text, draft_text(view))
+        if not text:
+            break
+        joined = overlap_join(text, draft_text(tail))
+        if joined is not None:
+            return joined
+    return None
+
+
+def cut_draft(pid, seen):
+    """Move the whole composer into Codex's own cut buffer, starting from the
+    view with the cursor at the end. The buffer keeps pasted blocks and images
+    and survives /resume, but holds one line, so extra lines are joined with
+    BREAK. True once the composer is empty. False leaves the draft in the
+    composer; None may have left part of it only in the buffer."""
+    held = False  # the buffer may hold text that the composer does not show
+    try:
+        for _ in range(400):
+            if not seen:
+                return False
+            press(pid, CUT_LINE)
+            held = True
+            if not drain(pid):
+                raise RuntimeError("codex-busy")
+            left = next_view(seen)
+            if left is None:
+                left = next_view(seen)  # a slow redraw, not yet "nothing was cut"
+            if left == ():
+                return True
+            unreadable = left is None
+            if unreadable:
+                left = composer_view(False)
+                if left == seen:
+                    return False  # nothing was cut
+            # More lines remain: put this one back. Home keeps anything typed
+            # meanwhile behind it, where the comparison below finds it. An empty
+            # last line only lost its break.
+            empty_line = left is not None and draft_text(left) == draft_text(seen)
+            press(pid, PASTE_CUT if empty_line else HOME + PASTE_CUT + END, restoring=True)
+            held = False  # written: even a late Codex pastes it back, never twice
+            if not drain(pid) or not wait_for(lambda: same_text(composer_view(), seen), 3):
+                return False if draft_text(seen)[-20:] in draft_text(composer_view(False)) else None
+            if unreadable:
+                return False
+            draft_keys(pid, JOIN_LINE + ((0xE7, BREAK, 0),) + END)
+            joined = next_view(seen)
+            if not same_text(joined, seen):
+                return False
+            seen = joined
+        return False
+    except Exception:
+        if held:
+            try:
+                # If Codex is behind, the paste queues after the cut and undoes it.
+                view = composer_view(False) if drain(pid, 3) else ()
+                if view is not None and draft_text(seen)[-20:] not in draft_text(view):
+                    press(pid, PASTE_CUT, restoring=True)
+            except (RuntimeError, OSError):
+                pass
+        raise
+
+
+def undo_to(pid, original):
+    """Codex's composer undo brings back the draft as it was, line breaks and
+    pasted blocks included, while this composer holds the history of the move."""
+    start = view = composer_view(False)
+    steps = 0
+    while view != original and steps < 80:  # Codex keeps 64 steps
+        draft_keys(pid, UNDO, restoring=True)
+        changed = next_view(view, False)
+        if changed is None:
+            break
+        view, steps = changed, steps + 1
+    if view == original:
+        return True
+    if steps:
+        draft_keys(pid, REDO * steps, restoring=True)  # back to where it started
+        wait_for(lambda: composer_view(False) == start, 3)
+    return False
+
+
+def erase_command(pid, rest):
+    """Delete the /resume command this helper typed, keeping what was typed
+    after it. Codex may treat the command name as one character: read back."""
+    draft_keys(pid, (LINE_START,) * 200, restoring=True)
+    view = settled_view(False)
+    for _ in range(40):
+        extra = len(draft_text(view)) - len(rest)
+        if view is None or extra <= 0:
+            break
+        draft_keys(pid, (DELETE,) * max(1, extra - 8), restoring=True)
+        view = next_view(view, False)
+    return view
+
+
+def put_back(pid, tail, command="", *, undo=True):
+    """After the cut, put the draft back into the composer on screen. Only keys
+    that leave the cut buffer alone, even when delivery is cancelled, and never
+    Enter. True once the draft shows again."""
+    # Keys go wherever the focus is: wait for a composer that has the caret,
+    # not a picker or the sidebar.
+    drain(pid)
+    found = wait_for(lambda: composer_block(screen(command or None)), 10)
+    if not found:
+        return False
+    view = found[1]
+    typed, echo = draft_text(view), "".join(command.split())
+    # Undo also restores line breaks, but only while nobody else edited here, and
+    # not for a draft so tall that the move outgrew Codex's undo history.
+    if undo and len(tail) > 1 and not scrolled(tail) and typed in ("", echo) and undo_to(pid, tail):
+        return True
+    view = composer_view(False)
+    erased = bool(echo) and draft_text(view).startswith(echo)
+    if erased:
+        view = erase_command(pid, draft_text(view)[len(echo):])
+    if view is None:
+        return False
+    # Other text may be there by now: the draft goes in front of it.
+    draft_keys(pid, ((LINE_START,) * 200 if view else ()) + PASTE_CUT, restoring=True)
+    shown = next_view(view, False)
+    if not shown or draft_text(tail)[-20:] not in draft_text(shown):
+        return False
+    if view:
+        # Keys typed after the command continue the draft; other text stays apart.
+        draft_keys(pid, (() if erased else NEW_LINE) + (LINE_END,) * 200, restoring=True)
+    return True
+
+
+def popup_open(frame):
+    """A completion popup above the composer would take the Enter."""
+    found = composer_block(frame)
+    above = [line for line in found[0][:-1] if line.strip()][-2:] if found else []
+    return any(re.search(r"\besc close\b", line) for line in above)
+
+
+def deliver_draft(pid, tail, expected, command):
+    """Paste the moved draft into the new thread, and press Enter only while the
+    composer shows exactly that draft. Returns the failed check, if any."""
+    if not wait_for(lambda: composer_view() == (), 15):
+        # Someone is typing in the new thread. Its history is not ours to undo.
+        return "02" if put_back(pid, tail, undo=False) else "04"
+    draft_keys(pid, PASTE_CUT, restoring=True)
+    pasted = next_view(())
+    if not pasted or draft_text(tail)[-20:] not in draft_text(pasted):
+        return "04"
+    if expected is None or draft_text(pasted) != expected:
+        return "03"
+    if scrolled(pasted):
+        # Sent only if the whole composer shows it: Home must not scroll it.
+        draft_keys(pid, HOME)
+        start = draft_start()
+        draft_keys(pid, END)
+        if start != pasted:
+            return "03"
+    # A slash or shell command is not a message: move it, but never run it.
+    if command or delivery_cancelled():
+        return None
+    send(pid, " ")  # closes a file or skill popup that would take the Enter
+
+    def rows(view):  # the added space can only wrap onto a blank row
+        view = list(view)
+        while view and not view[-1].strip():
+            view.pop()
+        return view
+
+    for _ in range(2):
+        # An unread key would change the draft under the Enter.
+        if not drain(pid):
+            break
+        time.sleep(0.25)  # Codex must finish detecting a paste, as in submit()
+        settled_view()
+        frame = screen()  # read again right before each Enter
+        found = composer_block(frame)
+        if delivery_cancelled() or not found or rows(found[1]) != rows(pasted) or popup_open(frame):
+            break
+        send(pid, "\r")
+        if drain(pid) and wait_for(lambda: composer_view() == (), 5):
+            break
+    return None
+
+
+def carry_draft(pid, locks, model, successor, current, source, *, daemon=None, brief=None, cut_file=None):
+    """Switch with unsent input in the composer and send it in the new thread."""
+    def switch_view(claimed=False):
+        return resume_successor(pid, locks, model, successor, current, source,
+                                daemon=daemon, brief=brief, claimed=claimed)
+
+    started = since = time.monotonic()
+    seen = unreadable = None
+    while True:
+        if delivery_cancelled() or not current():
+            return CHANGED
+        frame = screen()
+        # A /new page opened meanwhile holds a different request. Leave it.
+        welcome = bool(brief) and welcome_page(frame, brief.get("cwd"))
+        block = None if welcome else draft_block(frame, verified=True)
+        empty = (not block and not welcome
+                 and composer_status(frame, model, check_error=True, verified=True) == 0)
+        # A picker or an unknown status line is left alone, and the background
+        # path does not wait for it.
+        if block or empty:
+            unreadable = None
+        elif unreadable is None:
+            unreadable = time.monotonic()
+        elif time.monotonic() - unreadable >= UNREADABLE:
+            return NOT_EMPTY
+        if block != seen:
+            seen, since = block, time.monotonic()
+        # Never take text away while it is being typed.
+        elif block and time.monotonic() - since >= DRAFT_IDLE:
+            break
+        elif empty and time.monotonic() - since >= 2:
+            return switch_view()
+        if time.monotonic() - started > 600:
+            return NOT_EMPTY
+        time.sleep(0.2)
+    needs_identity = daemon or shared_process(pid, locks, source)
+    if needs_identity and not (brief and brief.get("cwd") and shared_frame(screen(), locks.parent, brief)):
+        return BACKGROUND
+    if draft_block(screen(), verified=True) != seen or not current():
+        return NOT_EMPTY
+    if not claim_typing():
+        return CHANGED
+
+    def report(check):
+        # A fixed code, never the draft.
+        print("pirten-check=draft-" + check, file=sys.stderr, flush=True)
+
+    # Read both ends before changing anything: the real first line decides
+    # whether this is a command, and a tall composer shows only part of it.
+    draft_keys(pid, (LINE_START,) * 200)
+    head = draft_start()
+    draft_keys(pid, (LINE_END,) * 200)
+    tail = draft_end()
+    if not head or not tail:
+        return NOT_EMPTY  # only the cursor moved
+    expected = read_draft(pid, head, tail)
+    draft_keys(pid, (LINE_END,) * 200)
+    if not wait_for(lambda: draft_end() == tail, 3):
+        return NOT_EMPTY
+    # The marker tells the delivery side that the draft may only be in the cut
+    # buffer. It goes once the draft shows in a composer again or was sent.
+    if cut_file:
+        cut_file.write_bytes(b"")
+
+    def clear_marker():
+        if cut_file:
+            try:
+                cut_file.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    def shown():
+        # Keys still unread could empty what the screen shows now.
+        try:
+            return drain(pid, 3) and draft_text(tail)[-20:] in draft_text(composer_view(False))
+        except OSError:
+            return False
+
+    try:
+        moved = cut_draft(pid, tail)
+    except Exception:
+        if shown():
+            clear_marker()  # everything is still in the composer
+        raise
+    if not moved:
+        if moved is False:
+            clear_marker()
+        report("01" if moved is False else "04")
+        return HANDOFF_UNCONFIRMED
+
+    def restore():
+        # Only into the composer the draft came from.
+        try:
+            same = not needs_identity or wait_for(lambda: shared_frame(screen(), locks.parent, brief), 3)
+            if same and put_back(pid, tail, "/resume " + successor):
+                clear_marker()
+                return True
+        except (RuntimeError, OSError):
+            pass
+        return False
+
+    try:
+        status = switch_view(claimed=True)
+    except Exception:
+        restore()
+        raise
+    if status:
+        if not restore():
+            report("04")
+        return status
+    try:
+        check = deliver_draft(pid, tail, expected, draft_text(head).startswith(("/", "!")))
+    except (RuntimeError, OSError):
+        check = None if shown() else "04"  # the switch itself worked
+    if check != "04":
+        clear_marker()
+    if check:
+        report(check)
+    return 0
+
+
 def codex_pids():
     """List local Codex processes, including TUIs that own no rollout files."""
     tasklist = Path(os.environ["SystemRoot"]) / "System32" / "tasklist.exe"
@@ -1175,7 +1698,8 @@ def picker_directory_matches(frame, cwd):
     return bool(shown) and status_path(shown) == status_path(cwd)
 
 
-def resume_successor(pid, locks, model, successor, current, source=None, *, daemon=None, brief=None):
+def resume_successor(pid, locks, model, successor, current, source=None, *, daemon=None, brief=None,
+                     claimed=False):
     """Show the prepared thread in this window. Codex then runs its queued handoff."""
     target = locks / (successor + ".lock")
     owner = codex_owner(target)
@@ -1203,7 +1727,7 @@ def resume_successor(pid, locks, model, successor, current, source=None, *, daem
     status = composer_status(frame, model, check_error=True, verified=bool(source))
     if status:
         return status
-    if delivery_cancelled() or not claim_typing():
+    if delivery_cancelled() or (not claimed and not claim_typing()):
         return CHANGED
     command = "/resume " + successor
     send(pid, command)
@@ -1455,6 +1979,10 @@ def main(saved, model, prompt, question=None):
                 reason = wait_for_composer(pid, model, rollout, version, verified=True)
             except ConsoleError as exc:
                 return io_failure(exc.stage, exc.code, before_input=True)
+            # A draft taller than the window reads as unfocused or unknown.
+            if reason == NOT_EMPTY or (reason in (NOT_FOCUSED, LAYOUT) and draft_block(screen(), verified=True)):
+                report_frame(pid, model, NOT_EMPTY)
+                return NOT_EMPTY
             if reason:
                 report_frame(pid, model, reason)
                 return reason

@@ -8,7 +8,7 @@ import path from 'node:path'
 import {promisify} from 'node:util'
 import {lookupThread} from './belay-sync.mjs'
 import {branchPrompt,findRollout,handoffError,sessionId,sourceSnapshot,surfaceFile} from './handoff.mjs'
-import {handoffStarted,successorFor,withServer,withdrawHandoff} from './successor.mjs'
+import {handoffStarted,resumeThread,successorFor,withServer,withdrawHandoff} from './successor.mjs'
 
 const run=promisify(execFile)
 const origins=new Set(['Codex Desktop','codex_work_desktop','pirten_guard'])
@@ -82,21 +82,27 @@ export function createMacDesktop(home,{codex=macCodex(),server=withServer,open=o
     if (next.started) return 'already-continued'
     if (source===reader || !sessionId.test(reader)) return 'desktop-invalid-target'
     // 重载后只允许打开已经准备好的同一份交接，核对顺序和每条消息的客户端编号。
-    const ready=await use(async rpc=>{
+    const ready=async rpc=>{
       const current=await check(rpc)
       if (!current || current.projectId!==original.projectId) return false
       const {thread}=await rpc.call('thread/read',{threadId:reader})
       if (!identity(thread,reader,cwd,{...proof,originator:'pirten_guard'}) ||
           (thread.projectId??null)!==(original.projectId??null) || thread.status?.type==='active') return false
       const queue=await rpc.call('thread/queue/list',{threadId:reader})
+      if ((await rpc.call('thread/goal/get',{threadId:reader})).goal!==null) return false
       const expected=[['pirten-'+source,prompt]]
       if (options.askBranch) expected.unshift(['pirten-branch-'+source,branchPrompt])
       return !queue.nextCursor && queue.data?.length===expected.length && expected.every(([key,text],i)=>{
         const item=queue.data[i]
-        return item.clientUserMessageId===key && item.input?.length===1 && item.input[0].type==='text' && item.input[0].text===text
+        const pictures=key==='pirten-'+source ? turn.attachments || [] : []
+        return item.clientUserMessageId===key && item.input?.length===1+pictures.length &&
+          item.input[0].type==='text' && item.input[0].text===text && pictures.every(({url,detail},n)=>{
+            const image=item.input[n+1]
+            return image.type==='image' && image.url===url && (image.detail??null)===(detail??null)
+          })
       })
-    })
-    if (!ready) {
+    }
+    if (!await use(ready)) {
       if (!next.confirming) await next.cancel()
       return next.confirming ? 'desktop-unconfirmed' : 'desktop-queue-changed'
     }
@@ -104,9 +110,66 @@ export function createMacDesktop(home,{codex=macCodex(),server=withServer,open=o
       if (!options.claimTab()) return false
       options.onHandoff(reader,undefined,proof)
       return true
-    }},id=>open(id,codex),pause)
+    }},async id=>{
+      // 打开链接没有回执。即使系统拒绝打开，也先等同一线程的实际消费记录。
+      try { await open(id,codex) } catch { /* 下次核实后再尝试 */ }
+    },pause)
     if (status==='session-changed') await next.cancel()
-    return status
+    if (status!=='desktop-not-opened') return status
+    if (await handoffStarted(home,reader,source)) return 'desktop'
+    if (turn.approval_policy!=='never' || locked(reader) || !await options.current()) return 'needs-open'
+    // 只消费原队列。已取走一条、有人打开过、等待审批或有新活动时均不接管。
+    const empty=async rpc=>{
+      if (!await ready(rpc)) return false
+      const history=await rpc.call('thread/turns/list',{threadId:reader,limit:1,itemsView:'notLoaded'})
+      return history.data?.length===0 && !history.nextCursor && !locked(reader) && await options.current()
+    }
+    if (!await use(empty)) return 'needs-open'
+    const run=await options.background?.(reader)
+    if (!run) return 'needs-open'
+    try {
+      const started=await next.activate(false,{onTurn:run.onTurn,check:empty})
+      if (started) return 'resumed-background'
+    } catch (error) {
+      if (error.message==='app-server-profile') return 'app-server-profile'
+      return 'resume-unconfirmed'
+    }
+    return 'needs-open'
+  }
+
+  // 复用接手线程时再次核对两端，绝不在读取状态时隐式加载待处理的消息。
+  async function reuse(result,file,reader,action) {
+    const {turn,brief:{source,cwd},modelProvider,originator}=result
+    const proof={sourceFile:file,kind:action.kind,modelProvider,originator,model:turn.model}
+    if (!codex || !sessionId.test(reader) || reader===source) return false
+    const link=JSON.parse(await readFile(surfaceFile(home,reader),'utf8'))
+    if (link.source!==source || link.surface!=='desktop') return false
+    const checked=await use(async rpc=>{
+      const prior=await inspect(rpc,source,cwd,proof,turn.turn_id)
+      if (!prior) return false
+      const {thread}=await rpc.call('thread/read',{threadId:reader,includeTurns:false})
+      if (!identity(thread,reader,cwd,{...proof,originator:'pirten_guard'}) ||
+          (prior.projectId??null)!==(thread.projectId??null) || thread.status?.type==='active' ||
+          (await rpc.call('thread/goal/get',{threadId:reader})).goal!==null) return false
+      const queue=await rpc.call('thread/queue/list',{threadId:reader,limit:1})
+      if (queue.nextCursor || queue.data?.length!==0) return false
+      const last=(await rpc.call('thread/turns/list',{threadId:reader,limit:1,sortDirection:'desc',itemsView:'notLoaded'})).data?.[0]
+      if (!last || last.id!==action.last || !await action.current()) return false
+      if (action.forward) {
+        if (last.status!=='completed') return false
+        await rpc.call('thread/queue/add',{threadId:reader,clientUserMessageId:action.clientId,input:action.input})
+        return true
+      }
+      return !locked(reader) && last.status==='interrupted' && turn.approval_policy==='never'
+    })
+    if (!checked) return false
+    if (action.forward) {
+      if (!locked(reader)) await open(reader,codex).catch(()=>{})
+      return true
+    }
+    if (locked(reader) || !await action.current()) return false
+    return resumeThread(codex,home,{turn,cwd,thread:reader,input:action.input,desktop:{modelProvider},
+      clientId:action.clientId,onTurn:action.onTurn},false,(_cmd,_env,work)=>use(work))
   }
 
   async function archive(ticket,active) {
@@ -174,5 +237,5 @@ export function createMacDesktop(home,{codex=macCodex(),server=withServer,open=o
       }
     }
   }
-  return {start,archive,withdraw}
+  return {start,archive,withdraw,reuse}
 }

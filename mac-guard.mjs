@@ -4,7 +4,7 @@ import { open, readdir, rename, unlink, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { cleanupReadBrief, digest, selectedProviders, sessionId } from './handoff.mjs'
-import { transfer } from './launch.mjs'
+import { transfer,watchMacRuns } from './launch.mjs'
 import { finishHandoff } from './codexhost.mjs'
 import { finishBelayDeletion } from './belay.mjs'
 import { createBelaySync } from './belay-sync.mjs'
@@ -12,7 +12,7 @@ import { createMacDesktop,macCodex,openMacThread } from './desktop.mjs'
 import { isStopped,recordStop,supplierStop } from './stop.mjs'
 import { followUsage,pauseUsage,requestKey } from './usage.mjs'
 import { continueSubagents,withdrawSubagents } from './subagent.mjs'
-import { startStatus } from './runtime.mjs'
+import { startStatus,notify,noticeStatuses } from './runtime.mjs'
 import { claimManual,manualCandidates } from './manual.mjs'
 
 function logError(error) {
@@ -74,7 +74,7 @@ export function archiveQueue(home, config = path.join(os.homedir(), '.config', '
       (r.idleMinutes===undefined || (r.belay && [5,15,30,60].includes(r.idleMinutes))) &&
       (r.belayAgents===undefined || (r.belay && Array.isArray(r.belayAgents) &&
         r.belayAgents.every(id=>typeof id==='string' && sessionId.test(id) && id!==r.source))) &&
-      (r.commandTurns===undefined || ((r.belay || r.desktop) && r.commandTurns && typeof r.commandTurns==='object' &&
+      (r.commandTurns===undefined || (r.commandTurns && typeof r.commandTurns==='object' &&
         !Array.isArray(r.commandTurns) && Object.entries(r.commandTurns).every(([id,turn])=>
           r.runningCommands.includes(id) && typeof turn==='string' && /^[\w-]{1,100}$/.test(turn)))) &&
       r.runningCommands.every(id=>typeof id === 'string' && /^\d+$/.test(id))
@@ -211,6 +211,36 @@ export function createGuard({ home, usage, platform, launch, finish = finishHand
     observed.delivery=delivery
     refreshStatus?.()
   }
+  const desktopClient=macDesktop || createMacDesktop(home)
+  async function report(source,status,surface,thread=source,event,kind) {
+    if (!durable || !noticeStatuses.has(status)) return
+    try {
+      await notify(home,source,status,{thread,surface,event,kind})
+      refreshStatus?.()
+    } catch (error) { logError(error) }
+  }
+  function archiveStatus(ticket,status) {
+    const surface=ticket.belay?'belay':ticket.desktop?'desktop':'codexhost'
+    if (typeof status!=='string') return
+    return report(ticket.source,status.replace(/^desktop-archive-/, 'archive-'),surface,ticket.source,undefined,'archive')
+  }
+  function deliveryStatus(status) {
+    if (['belay-started','desktop','codexhost-started','codexhost-started-with-questions'].includes(status)) return 'handoff-started'
+    if (/unavailable/.test(status)) return 'client-unavailable'
+    if (/unconfirmed/.test(status)) return 'handoff-unconfirmed'
+    if (/stopped|changed|pending|rejected/.test(status)) return 'handoff-stopped'
+    return status
+  }
+  let nextRuns=0, checkingRuns
+  function checkBackground() {
+    if (!durable || !settings.desktop || checkingRuns || Date.now()<nextRuns) return
+    nextRuns=Date.now()+5000
+    const origin=watcher
+    const allowed=async provider=>origin===watcher && settings.enabled && settings.desktop && settings.providers.has(provider) &&
+      (!settings.stopOnRejection || !await isStopped(home,settings.resumeAfterStop))
+    checkingRuns=watchMacRuns(home,desktopClient,allowed).then(changed=>{if(changed) refreshStatus?.()})
+      .catch(logError).finally(()=>{checkingRuns=undefined})
+  }
   let seenBelay=false, paused=false
   let sync,nextSync=0
   const pending = new Map()
@@ -282,6 +312,10 @@ export function createGuard({ home, usage, platform, launch, finish = finishHand
         ticket.goal ? settings.continueGoal : ticket.archive && settings.archiveOriginal)
     if (!ticket.goal && (ticket.archive || ticket.belay)) {
       // 20 分钟只限制取得收据的时间，收到后可以在本地等待命令退出。
+      if (durable && queue && !ticket.belay && !ticket.desktop && ticket.runningCommands?.length) {
+        ticket.onArchiveWait=status=>archiveStatus(ticket,status)
+        ticket.allowIdleClose=()=>active() && !!pendingRecord && queue.current(pendingRecord)
+      }
       let waitingHost=false
       ticket.waitForCommands = async stage => {
         if (ticket.expires !== Infinity) {
@@ -290,11 +324,13 @@ export function createGuard({ home, usage, platform, launch, finish = finishHand
             logError(error)
             throw error
           })
-          console.info('[pirten-handoff]',ticket.source.slice(0,8),ticket.belay ? 'belay-delete-waiting' :
-            stage==='desktop' ? 'desktop-waiting-writer' : 'archive-waiting-commands')
+          const reason=ticket.belay ? 'belay-delete-waiting' : stage==='desktop' ? 'desktop-waiting-writer' : 'archive-waiting-commands'
+          console.info('[pirten-handoff]',ticket.source.slice(0,8),reason)
+          await archiveStatus(ticket,reason)
         }
         if (stage==='host' && !waitingHost) {
           waitingHost=true
+          await archiveStatus(ticket,'belay-delete-waiting-host')
           console.info('[pirten-handoff]',ticket.source.slice(0,8),'belay-delete-waiting-host')
         }
         return new Promise(resolve => setTimeout(resolve,5000).unref?.())
@@ -310,9 +346,10 @@ export function createGuard({ home, usage, platform, launch, finish = finishHand
     }
     try {
       const status = ticket.belay ? await finishBelayDeletion(home,ticket,active,belayConnect) :
-        ticket.desktop ? await (macDesktop || createMacDesktop(home)).archive(ticket,active) :
+        ticket.desktop ? await desktopClient.archive(ticket,active) :
         active() ? await finish(home, ticket, active, undefined, connect) : 'handoff-stopped'
       if (status==='belay-deleted') sync?.removed(ticket)
+      await archiveStatus(ticket,status)
       console.info('[pirten-handoff]', ticket.source.slice(0, 8), status)
     } finally {
       if (pendingRecord) await queue.claim(pendingRecord)
@@ -387,6 +424,7 @@ export function createGuard({ home, usage, platform, launch, finish = finishHand
         const status=await childLaunch(home,request,{codex,allowed,signal:controller.signal,
           desktop:thread=>openMacThread(thread,codex),mac:settings,belayConnect,connect})
         console.info('[pirten-handoff]',request.id.slice(0,8),status)
+        await report(request.id,status,request.target,request.id,request.ended,'child')
         retry=status==='subagent-waiting' || status==='app-server-failed'
       } catch (error) { logError(error) }
       finally {
@@ -432,9 +470,11 @@ export function createGuard({ home, usage, platform, launch, finish = finishHand
           console.info('[pirten-handoff]', request.id.slice(0, 8), 'stopped-after-rejection')
           return
         }
-        job.done = transfer(home, { ...request, belayConnect, desktop:settings.desktop,macDesktop,onSurface:client=>observe(client), askBranch: settings.askBranch,
+        job.done = transfer(home, { ...request, belayConnect, desktop:settings.desktop,macDesktop:desktopClient,onSurface:client=>{job.client=client;observe(client)}, askBranch: settings.askBranch,
           continueGoal: job.goal, deleteBelayOriginal: job.deleteBelayOriginal,
+          onReader:reader=>{job.reader=reader},
           onHandoff: ticket => {
+            job.reader=ticket.reader
             const archive = job.archive && settings.archiveOriginal
             const wanted = belay ? ticket.belay && job.deleteBelayOriginal && settings.deleteBelayOriginal :
               ticket.goal ? job.goal && settings.continueGoal : archive
@@ -451,10 +491,13 @@ export function createGuard({ home, usage, platform, launch, finish = finishHand
         job.status=status
         retry = ['codexhost-unavailable','belay-unavailable','desktop-unconfirmed'].includes(status)
         observe(undefined,status)
+        await report(request.id,deliveryStatus(status),job.client,job.reader,request.ended)
         console.info('[pirten-handoff]', request.id.slice(0, 8), status)
       } catch (error) {
         logError(error)
-        observe(undefined,error.message==='app-server-profile'?'app-server-profile':'app-server-failed')
+        const status=error.message==='app-server-profile'?'app-server-profile':'app-server-failed'
+        observe(undefined,status)
+        await report(request.id,status,job.client,job.reader,request.ended)
         retry = ['app-server-closed','app-server-timeout','app-server-refused','app-server-missing','EBUSY'].includes(error.message || error.code)
       } finally {
         if (running.get(request.id) === job) running.delete(request.id)
@@ -470,7 +513,7 @@ export function createGuard({ home, usage, platform, launch, finish = finishHand
     for (const child of children.values()) child.abort()
     if (!durable) return
     void withdrawSubagents(home,macCodex,keep).catch(logError)
-    void (macDesktop || createMacDesktop(home)).withdraw?.(keepDesktop).catch(logError)
+    void desktopClient.withdraw?.(keepDesktop).catch(logError)
   }
 
   async function judge(row) {
@@ -592,7 +635,10 @@ export function createGuard({ home, usage, platform, launch, finish = finishHand
 
     try {
       if (archiveClosed) {
-        sync=startSync(home,()=>current===key && liveBelayOptions()?.archiveClosedBelay===true)
+        sync=startSync(home,()=>current===key && liveBelayOptions()?.archiveClosedBelay===true,{report(id,status){
+          console.info('[pirten-handoff]',id.slice(0,8),status)
+          void report(id,status,'belay',id,undefined,'archive')
+        }})
         void sync.poll().catch(logError)
         console.info('[pirten-handoff]','belay-codex-sync-on')
       }
@@ -626,8 +672,9 @@ export function createGuard({ home, usage, platform, launch, finish = finishHand
       void sync.poll().catch(logError)
     }
     if (!read || inFlight) return inFlight
+    checkBackground()
     for (const [id,ticket] of handoffs) {
-      if (Date.now()>=ticket.expires) cancelHandoff(id)
+      if (Date.now()>=ticket.expires) { cancelHandoff(id); void archiveStatus(ticket,'receipt-expired') }
       else if (durable && !ticket.checking && Date.now()>=(ticket.nextCheck||0)) {
         ticket.nextCheck=Date.now()+15000
         scheduleCleanup(ticket.reader,ticket.belay?'belay':ticket.desktop?'desktop':'codexhost')

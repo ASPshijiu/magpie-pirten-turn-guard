@@ -1064,3 +1064,57 @@ test('an external response without parentThreadId is accepted, an ambiguous runt
   assert.equal(await invoke(true),'codexhost-started')
   assert.equal(calls.filter(a=>a[1]==='send').length,1)
 })
+
+// 与真实工具记录同形。只允许这个已核对的临时目录占位命令，额外的工作不能靠超时结束。
+function holding(id='17', extra='', inUse=false) {
+  const script='python3 -u -c \'\nimport tempfile\nwith tempfile.TemporaryDirectory(prefix="check.",dir="/private/tmp") as d:\n    print("output="+d)\n    '+extra+'input()\n\''
+  const call=event('response_item',{type:'custom_tool_call',name:'exec',call_id:'hold',
+    input:'const r=await tools.exec_command({cmd:'+String.fromCharCode(96)+script+String.fromCharCode(96)+',tty:true,yield_time_ms:350})'})
+  const result=event('response_item',{type:'custom_tool_call_output',call_id:'hold',output:[{type:'input_text',
+    text:JSON.stringify({session_id:Number(id),output:'output=/private/tmp/check.abcdefgh\r\n'})}]})
+  return call+result+event('world_state',{full:false,state:{command_sessions:{sessions:{
+    [id]:{session_id:Number(id),status:'Running',in_use:inUse}}}}})
+}
+
+test('CodexHost 仅在最终接手方连续空闲五分钟且旧线程只剩临时目录占位时归档',async t=>{
+  const {archiveOriginal}=await import('../codexhost.mjs')
+  for(const mode of ['ok','chain','busy','pending','goal','stop','changed','in-use','build','unknown','interrupted','recheck','reader-job']){
+    const job=await accepted(t,true,holding('17',mode==='build'?'build(); ':'',mode==='in-use')+
+      commandSessions(mode==='unknown'?'running 17 18':'running 17'))
+    const {home,ticket,cwd,receiver,prefix,read,usage,readerTurn,file}=job
+    await writeFile(receiver,prefix+read+usage+event('event_msg',{type:'task_complete',turn_id:readerTurn}))
+    assert.equal(await cleanupReadBrief(home,child,'codexhost'),'removed')
+    if(mode==='reader-job') await appendFile(receiver,event('world_state',{state:{command_sessions:{sessions:{22:{session_id:22,status:'Running',in_use:false}}}}}))
+    const tail=id.slice(0,-1)+'3'
+    if(mode==='chain'){
+      const folder=path.join(home,'pirten-handoff',child)
+      await mkdir(folder)
+      await writeFile(path.join(folder,'launch.lock'),JSON.stringify({reader:tail,digest:'f'.repeat(64)}),{mode:0o600})
+      await writeFile(receiver.replace(child,tail),event('session_meta',{...job.meta,id:tail})+event('turn_context',{turn_id:'last'})+
+        msg(promptFor(child,path.join(folder,'brief.json')))+event('event_msg',{type:'task_complete',turn_id:'last'}))
+      await rm(receiver)
+    }
+    let clock=+date,checks=0,active=true,reads=0
+    const calls=[]
+    const run=async args=>{
+      const key=args[2],root=key===id
+      if(!root) reads++
+      const status=root || (mode==='chain' && key===child)?'failed':mode==='busy' || (mode==='recheck' && reads>=3)?'running':mode==='interrupted'?'interrupted':'completed'
+      return {threadId:key,harnessId:'codex',cwd,status,turn:{turnId:root?'t1':key===tail?'last':readerTurn,status},
+        refs:['codex://threads/'+(key===tail?child:id)],pendingQuestions:mode==='pending'?[{}]:[]}
+    }
+    const channel=async()=>({getGoal:async key=>mode==='goal' && key!==id?{status:'active'}:null,
+      queueEmpty:async()=>true,archive:async key=>calls.push(key),confirmed:async()=>true})
+    Object.assign(ticket,{archive:true,verifiedReader:true,claimArchive:async()=>true,allowIdleClose:()=>mode!=='stop',
+      waitForCommands:async()=>{
+        assert.equal(calls.length,0)
+        checks++;clock+=checks===2?299000:30000
+        if(checks===2 && mode==='changed')await appendFile(file,msg('我已经继续'))
+        if(checks>=5)active=false
+      }})
+    const status=await archiveOriginal(home,ticket,()=>active,run,channel,()=>clock)
+    if(['ok','chain'].includes(mode)) {
+      assert.equal(status,'codexhost-archived',mode);assert.deepEqual(calls,[id]);assert.equal(checks,3)
+    } else assert.deepEqual(calls,[],mode)
+  }
+})

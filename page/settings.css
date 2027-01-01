@@ -36,6 +36,11 @@ p { color: var(--muted); margin: 10px 0 22px }
 #client-method { color: var(--tint); font-size: 14px }
 #client-detail { font-size: 14px; margin: 6px 0 0; color: var(--ink); overflow-wrap: anywhere }
 #pause-time { display: block; font-size: 12px; font-variant-numeric: tabular-nums }
+#notices { display: grid; gap: 8px; margin: 0 0 18px }
+#notices > div { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 2px 12px; padding: 10px 14px; border: 1px solid var(--line); border-radius: 10px; font-size: 14px }
+#notices p { margin: 0; color: var(--ink) }
+#notices small { overflow-wrap: anywhere }
+#notices button { grid-column: 2; grid-row: 1; align-self: start; font: inherit; font-size: 13px; color: inherit; background: transparent; border: 1px solid var(--line); border-radius: 6px; padding: 2px 8px; cursor: pointer }
 #review-unavailable { color: light-dark(#925307, #f0bf7d) }
 .heading, #pause { display: flex; align-items: center; justify-content: space-between; gap: 8px 16px; flex-wrap: wrap }
 #runtime-state { display: inline-flex; align-items: center; gap: 7px; font-size: 14px; color: var(--muted) }

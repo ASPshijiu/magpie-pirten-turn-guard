@@ -19,7 +19,7 @@ export async function manualCandidates(home,usage,settings,now=Date.now()) {
       const file=await findRollout(home,id,target==='codexhost' && settings.desktop?'desktop':target)
       if (!file) continue
       const result=await readHandoff(home,file,{...request,desktop:settings.desktop})
-      if (!result || result.goal.triggered || result.goal.updated || result.goal.status && result.goal.status!=='complete') continue
+      if (!result || result.status || result.goal.triggered || result.goal.updated || result.goal.status && result.goal.status!=='complete') continue
       const {turn,brief,surface:client}=result
       const key=digest(JSON.stringify([id,turn.turn_id,ended,provider,client,turn.model,brief.cwd]))
       const project=encodeURIComponent(Array.from(path.basename(brief.cwd)).slice(0,48).join(''))
@@ -47,8 +47,8 @@ export async function claimManual(home,usage,settings,action,now=Date.now()) {
     return {status:previous?.status || 'checking'}
   }
   async function finish(result) {
-    const status=['codexhost-started','codexhost-started-with-questions','belay-started','desktop'].includes(result) ? 'started' :
-      /unconfirmed|desktop-not-opened/.test(result) ? 'unconfirmed' : result==='duplicate' ? 'duplicate' : 'changed'
+    const status=['codexhost-started','codexhost-started-with-questions','belay-started','desktop','resumed-background','forwarded'].includes(result) ? 'started' :
+      /unconfirmed|desktop-not-opened|needs-open/.test(result) ? 'unconfirmed' : result==='duplicate' ? 'duplicate' : 'changed'
     await writeFile(receipt,JSON.stringify({status}),{mode:0o600})
     return status
   }

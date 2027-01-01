@@ -98,6 +98,6 @@
     "test:corpus": "node --experimental-sqlite test/replay-corpus.local.mjs",
     "test:idle-history": "python3 -B test/idle-history.local.py"
   },
-  "upstreamVersion": "1.12.0",
+  "upstreamVersion": "1.13.0",
   "license": "MIT"
 }

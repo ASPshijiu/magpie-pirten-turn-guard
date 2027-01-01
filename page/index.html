@@ -22,6 +22,7 @@
       </div>
       <p id="client-detail" hidden></p>
     </div>
+    <div id="notices" aria-live="polite" hidden></div>
     <div id="pause" hidden>
       <div><strong id="pause-reason"></strong><span id="pause-time"></span></div>
       <button type="button" id="resumeStopped">恢复自动接续</button>
@@ -64,7 +65,7 @@
         <span>同时支持 Mac 上的 Codex 桌面端</span>
         <input id="desktop" type="checkbox" role="switch" aria-describedby="desktop-note">
       </label>
-      <p class="mac" id="desktop-note">在原项目创建新对话，自动打开并执行排队的交接消息。只接续经 Magpie 转发、无需审批且完全访问的本机普通对话。接续会使用所选供应商的额度。</p>
+      <p class="mac" id="desktop-note">在原项目排队接续。多次打开失败时，仅在无需审批、队列完整且无人接手时尝试后台运行。接续会使用所选供应商的额度。</p>
       <label class="mac">
         <span>同时支持本机 Belay 的 Codex 会话</span>
         <input id="belay" type="checkbox" role="switch">
@@ -98,6 +99,7 @@
         <span>接续成功后自动归档原对话</span>
         <input id="archiveOriginal" type="checkbox" role="switch">
       </label>
+      <p class="mac">CodexHost 会等待原对话的后台命令退出。若只剩已核实的临时目录占位进程，最终接手对话完成并连续空闲 5 分钟后可归档。</p>
         <label class="mac">
           <span>子代理中断后通知主会话补派</span>
           <input id="continueSubagents" type="checkbox" role="switch" aria-describedby="child-note">
@@ -129,7 +131,7 @@
         </details>
         <details>
           <summary>新会话会接到哪些内容？</summary>
-          <p class="mac">自动归档适用于 Codex 桌面端和 CodexHost。确认读完摘要并收到模型响应后，等旧会话释放写入锁和后台命令再归档。目标接续仅用于 CodexHost。Belay 单独设置删除和同步归档。</p>
+          <p class="mac">桌面端交接最多携带 6 张已发送的图片。未发送的草稿不会转交。自动归档适用于 Codex 桌面端和 CodexHost。确认读完摘要并收到模型响应后，等旧会话释放写入锁和后台命令再归档。目标接续仅用于 CodexHost。Belay 单独设置删除和同步归档。</p>
           <p class="mac">Codex 自动加载项目指令和环境信息。插件在本机读取 Git 分支，默认只发一条交接提示。开启额外提问后，先发「查询当前git分支」，等回答结束再发交接提示。</p>
           <p>新会话收到原任务、最新要求、进度和 Git 分支。插件先核对模型、审批和权限，设置一致时才会交接。</p>
           <p class="windows">终端优先在原标签页接续。切换焦点、输入草稿或开始新一轮对话时，插件从后台接续已中断的任务。桌面端优先打开新会话。</p>

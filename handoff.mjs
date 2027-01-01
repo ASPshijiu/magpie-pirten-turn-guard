@@ -1,10 +1,11 @@
 import { createReadStream } from 'node:fs'
 import { createHash } from 'node:crypto'
-import { lstat, readFile, readdir, stat, unlink, writeFile } from 'node:fs/promises'
+import { lstat, open as openFile, readFile, readdir, stat, unlink, writeFile } from 'node:fs/promises'
 import { createInterface } from 'node:readline'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { isDeepStrictEqual } from 'node:util'
 import path from 'node:path'
+import * as zlib from 'node:zlib'
 
 export const sessionId = /^[a-f0-9]{8}-[a-f0-9]{4}-7[a-f0-9]{3}-[a-f0-9]{4}-[a-f0-9]{12}$/i
 // 部分线路在限额和接续指令之间增加计次说明。两端都必须匹配。
@@ -53,13 +54,29 @@ export const surfaceFile = (home, thread) => path.join(home, 'pirten-handoff', '
 export async function threadSurface(home, meta, id, mac = false) {
   const surface = sessionSurface(meta, id, mac)
   if (surface !== 'successor') return surface
-  try {
-    const saved = JSON.parse(await readFile(surfaceFile(home, id), 'utf8'))
-    if (mac && (!sessionId.test(saved.source) || saved.source===id)) return
-    if (['cli','shared','desktop'].includes(saved.surface)) return saved.surface
-  } catch (error) {
-    if (error.code !== 'ENOENT' && !(error instanceof SyntaxError)) throw error
+  // A fork keeps the originator of the thread it came from, so it opens in the
+  // window recorded for that thread.
+  let thread = id, from = meta.forked_from_id
+  for (let hop = 0; hop < 8; hop++) {
+    try {
+      const saved = JSON.parse(await readFile(surfaceFile(home, thread), 'utf8'))
+      if (mac && (!sessionId.test(saved.source) || saved.source===thread)) return
+      if (['cli', 'shared', 'desktop'].includes(saved.surface)) return saved.surface
+      return
+    } catch (error) {
+      if (error instanceof SyntaxError) return
+      if (error.code !== 'ENOENT') throw error
+    }
+    if (!sessionId.test(from)) return
+    thread = from
+    from = (await threadMeta(home, thread))?.forked_from_id
   }
+}
+
+async function threadMeta(home, id) {
+  const file = await findRollout(home, id)
+  if (!file) return
+  try { return await sessionMeta({file}) } catch { /* half written */ }
 }
 
 function matchesSession(meta, id, target) {
@@ -136,31 +153,136 @@ export function candidate(row, now, provider, target, desktop = false, options =
     ...(compact ? { kind: 'compact' } : {}) }
 }
 
-// Codex CLI uses the local date at thread creation, also encoded in its UUIDv7.
-export async function findRollout(home, id, target) {
-  if (!sessionId.test(id)) return
-  const created = new Date(parseInt(id.replaceAll('-', '').slice(0, 12), 16))
-  const date = [created.getFullYear(), created.getMonth() + 1, created.getDate()]
-    .map(n => String(n).padStart(2, '0'))
-  const folder = path.join(home, 'sessions', ...date)
-  let names
-  try { names = await readdir(folder) } catch (error) {
-    if (error.code === 'ENOENT') return
+async function entries(folder) {
+  try { return await readdir(folder) } catch (error) {
+    if (error.code === 'ENOENT' || error.code === 'ENOTDIR') return []
     throw error
   }
-  // Belay 重启 Codex 后以原线程编号加新的会话编号另写一份记录。
-  // 只按前一个编号匹配，最新一段不符合条件时也不能退回到旧的失败轮次。
-  if (target === 'belay' || target === 'desktop') {
-    const matches = names.filter(name => {
-      if (!name.startsWith('rollout-') || !name.endsWith('.jsonl')) return false
-      const [base, suffix, ...rest] = name.slice(0,-6).split('_')
-      return base.endsWith('-'+id) && !rest.length && (suffix === undefined || sessionId.test(suffix))
-    }).sort()
-    if (matches.length) return path.join(folder,matches.at(-1))
+}
+
+// Codex CLI uses the local date at thread creation, also encoded in its UUIDv7.
+// sessions/YYYY/MM/DD folders from the day before that, in case the time zone moved.
+async function* dayFolders(home, id) {
+  const made = new Date(parseInt(id.replaceAll('-', '').slice(0, 12), 16) - 86_400_000)
+  const [y, m, d] = [made.getFullYear(), made.getMonth() + 1, made.getDate()].map(n => String(n).padStart(2, '0'))
+  const root = path.join(home, 'sessions')
+  for (const year of await entries(root)) {
+    if (year < y) continue
+    for (const month of await entries(path.join(root, year))) {
+      if (year + month < y + m) continue
+      for (const day of await entries(path.join(root, year, month))) {
+        if (year + month + day < y + m + d) continue
+        const folder = path.join(root, year, month, day)
+        yield [folder, await entries(folder)]
+      }
+    }
+  }
+}
+
+// A thread's current record. A rewind or revert continues the same thread in
+// rollout-<time>-<thread>_<branch>.jsonl, dated when it happened.
+export async function findRollout(home, id, target) {
+  if (!sessionId.test(id)) return
+  let original, branch, newest = ''
+  for await (const [folder, names] of dayFolders(home, id)) {
+    for (const name of names) {
+      if (!name.startsWith('rollout-') || !name.endsWith('.jsonl')) continue
+      const stem = name.slice(0, -6)
+      if (stem.endsWith('-' + id)) original ??= path.join(folder, name)
+      const at = stem.lastIndexOf('-' + id + '_')
+      const suffix = at < 0 ? '' : stem.slice(at + id.length + 2)
+      // UUIDv7 branch ids sort by the time they were made.
+      if (target !== 'codexhost' && sessionId.test(suffix) && suffix > newest) {
+        newest = suffix
+        branch = path.join(folder, name)
+      }
+    }
+  }
+  return branch || original
+}
+
+// The file behind a history reference: a thread id names that thread's original
+// record, any other id names one branch.
+async function findBase(home, ref) {
+  const named = names => ['.jsonl', '.jsonl.zst'].flatMap(suffix => names.filter(name =>
+    name.startsWith('rollout-') && (name.endsWith('-' + ref + suffix) || name.endsWith('_' + ref + suffix))))[0]
+  for await (const [folder, names] of dayFolders(home, ref)) {
+    const name = named(names)
+    if (name) return path.join(folder, name)
+  }
+  const archive = path.join(home, 'archived_sessions')
+  const name = named(await entries(archive))
+  if (name) return path.join(archive, name)
+}
+
+// The lines of a record, or of its first `end` bytes.
+async function* linesOf(segment, hash) {
+  if (segment.text) return yield* segment.text
+  const input = createReadStream(segment.file, segment.end === undefined ? undefined : {end: segment.end - 1})
+  if (hash) input.on('data', chunk => hash.update(chunk))
+  try { yield* createInterface({input, crlfDelay: Infinity}) } finally { input.destroy() }
+}
+
+async function sessionMeta(segment) {
+  for await (const line of linesOf(segment)) {
+    const record = JSON.parse(line)
+    return record.type === 'session_meta' ? record.payload : undefined
+  }
+}
+
+// A referenced record must reach the referenced byte, at the end of a line.
+async function baseSegment(file, end) {
+  if (file.endsWith('.zst')) {
+    // Node has this from 22.15 and Magpie's Bun has it too.
+    const decompress = zlib.zstdDecompressSync || globalThis.Bun.zstdDecompressSync
+    const data = Buffer.from(decompress(await readFile(file)))
+    if (data[end - 1] !== 10) throw new Error('history-unreadable')
+    return {file, end, text: data.toString('utf8', 0, end - 1).split('\n')}
+  }
+  const handle = await openFile(file)
+  try {
+    const last = Buffer.alloc(1)
+    await handle.read(last, 0, 1, end - 1)
+    if (last[0] !== 10) throw new Error('history-unreadable')
+  } finally { await handle.close() }
+  return {file, end}
+}
+
+// Codex does not copy a fork's or a rewound thread's earlier records.
+// session_meta.history_base names the record holding them and how much of it.
+// Returns the parts oldest first and the thread's own file last, or nothing
+// when a part cannot be read.
+async function historyChain(home, file) {
+  const chain = [{file}], seen = new Set()
+  let base
+  try { base = (await sessionMeta(chain[0]))?.history_base } catch (error) {
+    // The own file may still be half written. Nothing is matched in it then.
+    if (error instanceof SyntaxError) return chain
+    throw error
+  }
+  try {
+    while (base) {
+      const {thread_id: ref, end_byte_offset: end} = base
+      if (!sessionId.test(ref) || !Number.isSafeInteger(end) || end <= 0 || seen.has(ref)) return
+      seen.add(ref)
+      const found = await findBase(home, ref)
+      if (!found) return
+      const segment = await baseSegment(found, end)
+      segment.next = base.end_ordinal_exclusive
+      chain.unshift(segment)
+      base = (await sessionMeta(segment)).history_base
+    }
+  } catch (error) {
+    // A file held open for a moment is worth another try.
+    if (['EBUSY', 'EAGAIN', 'EMFILE', 'ENFILE'].includes(error.code)) throw error
     return
   }
-  const file = names.find(name => name.startsWith('rollout-') && name.endsWith('-' + id + '.jsonl'))
-  if (file) return path.join(folder, file)
+  return chain
+}
+
+// Every record line of a thread, including the history its file points back to.
+export async function* threadLines(home, file) {
+  for (const segment of await historyChain(home, file) || [{file}]) yield* linesOf(segment)
 }
 
 function messageText(item) {
@@ -170,9 +292,30 @@ function messageText(item) {
 
 // Codex supplies fresh project instructions and environment for the new thread.
 // Filter individual parts so a real request in the same record survives.
-const context = /^(?:# AGENTS\.md instructions(?: for |\s*<INSTRUCTIONS>)|<environment_context>|<turn_aborted>|<subagent_notification>|<external_browser_tabs|<codex_internal_context\b)/
+const context = /^(?:# AGENTS\.md instructions(?: for |\s*<INSTRUCTIONS>)|<environment_context>|<turn_aborted>|<subagent_notification>|<external_browser_tabs|<codex_internal_context\b|【Pirten 接续恢复】)/
 export function userText(item) {
   return messageText({ content: item.content.filter(part => !context.test(part.text?.trimStart() || '')) })
+}
+
+// Pictures travel to the successor as input, capped in number and size.
+const maxImages = 6, maxImageChars = 10_000_000
+
+function imagesOf(item) {
+  return item.content.filter(part => part.type === 'input_image' && typeof part.image_url === 'string' &&
+    part.image_url.startsWith('data:image/'))
+    .map(part => ({url: part.image_url, ...(part.detail && {detail: part.detail})}))
+}
+
+// The first picture usually shows the task. After it the newest matter most.
+function withinCaps(images) {
+  const kept = new Set()
+  let size = 0
+  for (const image of [...images.slice(0, 1), ...images.slice(1).reverse()]) {
+    if (kept.size >= maxImages || size + image.url.length > maxImageChars) continue
+    size += image.url.length
+    kept.add(image)
+  }
+  return images.filter(image => kept.has(image))
 }
 
 function clip(text, max) {
@@ -189,7 +332,7 @@ const bookkeeping = new Set(['thread_settings_applied', 'token_count', 'thread_n
 // The idle review this plugin sends is not a requirement of the user's.
 const idleReviewPrompt = /^review [0-9a-f]{40}(?:[0-9a-f]{24})?，仓库「/
 // Windows paths compare without case.
-const samePath = (a, b) => process.platform === 'win32'
+export const samePath = (a, b) => process.platform === 'win32'
   ? path.resolve(a || '').toLowerCase() === path.resolve(b || '').toLowerCase()
   : a === b
 
@@ -275,7 +418,7 @@ async function readerFolder(home, source, reader) {
   }
 }
 
-async function previousBrief(home, id, cwd, reader, recorded) {
+async function previousBrief(home, id, cwds, reader, recorded) {
   if (!sessionId.test(id)) return
   const folder = await readerFolder(home, id, reader)
   let body
@@ -294,7 +437,7 @@ async function previousBrief(home, id, cwd, reader, recorded) {
     if (!body) return
   }
   const prior = JSON.parse(body)
-  if (prior.source === id && samePath(prior.cwd, cwd)) return prior
+  if (prior.source === id && cwds.some(cwd => cwd && samePath(prior.cwd, cwd))) return prior
 }
 
 // Never remove the brief just because a tab opened or the prompt was submitted.
@@ -409,7 +552,7 @@ export async function confirmedGoalTurn(home, ticket, active) {
 // CodexHost reports command sessions independently of a turn's task_complete.
 // Archiving a thread can terminate its processes. Unknown formats must block
 // archival, but never stop the new thread from receiving its brief.
-function commandSessions(text) {
+export function commandSessions(text) {
   const status = text.trim().match(/^<command_sessions>(.*)<\/command_sessions>$/)?.[1]
   if (status === 'none' || /^exited; poll to collect \d+(?: \d+)*$/.test(status)) return new Set()
   const ids = status?.match(/^running (\d+(?: \d+)*)(?: \(in use\))?(?: \| exited; poll to collect \d+(?: \d+)*)?$/)?.[1]
@@ -417,7 +560,7 @@ function commandSessions(text) {
 }
 
 // 命令失败也可以确认进程已退出。状态与退出码矛盾时保留原对话。
-function commandExited(item) {
+export function commandExited(item) {
   return Number.isInteger(item.exit_code) &&
     (item.status === 'completed' ? item.exit_code === 0 : item.status === 'failed' && item.exit_code !== 0)
 }
@@ -486,7 +629,7 @@ async function readExits(file,sourceBytes,size,remaining,sourceTurn,commandTurns
 
 export async function sourceSnapshot(home, ticket, active, archiving = false, idleCheck) {
   const {source,sourceBytes,sourceMtime} = ticket
-  const file = await findRollout(home, source, ticket.belay ? 'belay' : ticket.desktop ? 'desktop' : undefined)
+  const file = await findRollout(home, source, ticket.belay ? 'belay' : ticket.desktop ? 'desktop' : 'codexhost')
   const proof = ticket.belay || ticket.desktop
   if (!file || (proof && file !== proof.sourceFile)) return false
   let info = await lstat(file)
@@ -501,7 +644,7 @@ export async function sourceSnapshot(home, ticket, active, archiving = false, id
       const next = await lstat(file)
       if (!next.isFile() || next.ino !== info.ino || next.dev !== info.dev || next.size < info.size) return false
       if (next.size === info.size && next.mtimeMs === info.mtimeMs) {
-        if (ticket.belay && idleCheck && await idleCheck()) {
+        if (idleCheck && await idleCheck(file,info)) {
           const pending=await commandExitState(file,ticket,info,true)
           if (pending==='changed') return false
           if (pending instanceof Set && active()) return {file,info,pending}
@@ -519,18 +662,10 @@ export async function sourceSnapshot(home, ticket, active, archiving = false, id
 // Read public dialogue only. Tool output, reasoning and system prompts stay in the original log.
 export async function readHandoff(home, file, request) {
   const version = await stat(file)
-  const input = createReadStream(file)
-  const lines = createInterface({ input, crlfDelay: Infinity })
+  const chain = await historyChain(home, file)
   const mac = request.target === 'codexhost' || request.target === 'belay'
   const hash = mac ? createHash('sha256') : null
-  if (hash) input.on('data', chunk => hash.update(chunk))
-  let meta, surface, turn, started, end, parent, line = 0
-  let turnStart, applied, compactContext, advanced=false, replies=0, idleReview=false
   const desktopQuestions = new Set()
-  const recorded = new Set()
-  const user = [], progress = [], proposed = new Set()
-  let changedFiles
-  let lastTool, lastCommand
   const goal = { triggered: false, updated: false }
   // A Host may still list unanswered async questions from earlier turns.
   // Keep only their call IDs in memory, never the tool arguments or answers.
@@ -540,187 +675,300 @@ export async function readHandoff(home, file, request) {
   const commandOwners = new Map()
   let belayAgents = []
   let goalResponse = false
-  // Settings changed since the inherited turn_context are only recorded as
-  // thread_settings_applied, which wins.
-  function settings() {
-    if (!compactContext || turn !== compactContext || !applied) return turn
+  let meta, surface, turn, started, turnStart, end, parent, line = 0, replies = 0
+  // Never continue from part of a conversation.
+  let unreadable = !chain
+  const recorded = new Set()
+  const user = [], progress = [], proposed = new Set()
+  // Sub-agent notices that no turn has finished with, and the pictures of user messages.
+  let notices = [], carried = [], answered = false, textOnly = false, newImage = false
+  const pictures = new Map()
+  let recordMeta, reader
+  let changedFiles, applied, compactContext, advanced = false
+  let lastTool, lastCommand, idleReview = false
+  // Settings are recorded apart from turn_context. Record order tells which is newer.
+  let contextLine, contextAt, contextSettings, appliedLine, appliedAtEnd, failedMode, completedLine
+  const appliedByMode = new Map()
+  // A compaction without its own turn_context runs with the thread settings of
+  // that moment.
+  const inherited = () => Boolean(compactContext && turn === compactContext)
+  function matchesFailure() {
+    const at = Date.parse(end?.timestamp)
+    if (!(meta && started && end?.payload.error && started === end.payload.turn_id &&
+      (turn?.turn_id === started || inherited()) && turnStart <= request.ended &&
+      at >= (request.startedAt ?? request.ended - 10 * seconds) && Math.abs(at - request.ended) <= 10 * seconds)) return false
+    // Focus and /new recovery save the successor's model, which can be a later choice.
+    return (inherited() && appliedAtEnd?.model || turn.model) === request.model ||
+      (request.startedAt === undefined && applied?.model === request.model)
+  }
+  // The user's latest model, effort, approval and permission choices replace
+  // what the failed turn ran with.
+  function latestChoice() {
+    if (!applied || !(inherited() || appliedLine > contextLine)) return turn
     const next = {...turn}
     if (applied.model) next.model = applied.model
     if (applied.approval_policy) next.approval_policy = applied.approval_policy
-    if (applied.reasoning_effort) next.effort = applied.reasoning_effort
+    // Switching to plan mode brings the preset's effort along, so take the
+    // effort last chosen in the failed turn's own mode.
+    const same = appliedByMode.get(failedMode?.mode ?? 'default')
+    if (same && (inherited() || same.line > contextLine)) {
+      // A default effort is left out of the record. Null keeps a later mode's
+      // preset from standing in for it.
+      next.effort = same.settings.reasoning_effort ?? turn.effort ?? null
+    }
     const type = {':danger-full-access': 'danger-full-access', ':workspace': 'workspace-write',
       ':read-only': 'read-only'}[applied.active_permission_profile?.id]
-    if (type && applied.permission_profile && !isDeepStrictEqual(applied.permission_profile, turn.permission_profile)) {
+    // Only built-in profiles can be reproduced. Older contexts record no profile.
+    const switched = turn.permission_profile
+      ? !isDeepStrictEqual(applied.permission_profile, turn.permission_profile)
+      : type !== turn.sandbox_policy?.type
+    // Reloading a thread with an unnamed policy can record the configured default
+    // as its settings. Without a named profile, only take a switch that cannot widen.
+    // A switch recorded while the failed turn still ran cannot be a reload.
+    const midTurn = applied !== contextSettings && appliedLine < completedLine && applied.active_permission_profile
+    const chosenByUser = midTurn || turn.active_permission_profile || contextSettings?.active_permission_profile ||
+      type === 'read-only' || turn.sandbox_policy?.type === 'danger-full-access'
+    if (type && applied.permission_profile && switched && chosenByUser) {
       next.permission_profile = applied.permission_profile
+      // A switch records no sandbox expansion. Only the type is known here; the
+      // permission profile itself is compared on the successor.
       next.sandbox_policy = {type}
+      next.derived_sandbox = true
       delete next.file_system_sandbox_policy
     }
     return next
   }
-  function matchesFailure() {
-    const at = Date.parse(end?.timestamp)
-    return Boolean(meta && started && end?.payload.error && started === end.payload.turn_id &&
-      (turn?.turn_id === started || (compactContext && turn === compactContext)) &&
-      settings().model === request.model && turnStart <= request.ended &&
-      at >= (request.startedAt ?? request.ended - 10 * seconds) && Math.abs(at - request.ended) <= 10 * seconds)
-  }
-  for await (const raw of lines) {
-    line++
-    if (!raw.trim()) continue
-    let record
-    try { record = JSON.parse(raw) } catch { if (mac) return; continue }
-    const p = record.payload
-    if (end && belayLimitNotice(record,belayAgents)) continue
-    if (!mac && end && request.queue !== false && matchesFailure()) {
-      const lateExit = record.type === 'event_msg' && p.type === 'item_completed' && p.item?.type === 'CommandExecution' &&
-        p.turn_id === started && Number.isInteger(p.item.exit_code)
-      if (!lateExit && !(record.type === 'event_msg' && bookkeeping.has(p.type))) { advanced=true; break }
-    }
-    if (record.type === 'session_meta') {
-      meta = p
-      surface = mac ? request.target : await threadSurface(home,meta,request.id)
-      if (mac && !matchesSession(meta,request.id,request.target)) {
-        if (request.target!=='codexhost' || !request.desktop || await threadSurface(home,meta,request.id,true)!=='desktop') return
-        surface='desktop'
-      }
-      if (!surface || (request.desktopOnly && surface!=='desktop')) return
-    }
-    if (record.type === 'turn_context') turn = p
-    if (record.type==='event_msg' && p.type==='thread_settings_applied' && p.thread_id===request.id) applied=p.thread_settings
-    if (parent && record.type==='token_usage_record') replies++
-    if (record.type === 'event_msg') {
-      if (p.type === 'task_started') {
-        compactContext = request.compact ? turn : undefined
-        turnStart = Date.parse(record.timestamp)
-        started = p.turn_id
-        belayAgents = []
-        questionCalls = []
-        userInTurn = false
-        goal.triggered = p.turn_attribution?.turn_trigger === 'goal'
-        goal.updated = false
-      }
-      if (p.type === 'task_complete' && started && p.turn_id === started) {
-        for (const call of questionCalls) questionTurns.set(call, started)
-      }
-      if (p.type === 'thread_goal_updated' && p.threadId === request.id && p.goal?.threadId === request.id) {
-        goal.objective = p.goal.objective
-        goal.status = p.goal.status
-        goal.updated = p.goal.status === 'active' && !!started && !end
-      }
-      if (p.type === 'thread_goal_cleared' && p.threadId === request.id) {
-        delete goal.objective
-        delete goal.status
-        goal.updated = false
-      }
-      if (p.type === 'turn_aborted' && (!p.turn_id || p.turn_id === started)) started = undefined
-      if (request.target==='belay' && started && p.turn_id===started && p.type==='item_completed' &&
-          p.item?.type==='CollabAgentToolCall' && p.item.tool==='spawn_agent' && p.item.status==='completed' &&
-          p.item.sender_thread_id===request.id && Array.isArray(p.item.receiver_thread_ids)) {
-        for (const id of p.item.receiver_thread_ids) {
-          if (sessionId.test(id) && id!==request.id && !belayAgents.includes(id)) belayAgents.push(id)
+  for (const segment of chain || [{file}]) {
+    const own = segment.end === undefined
+    let ordinal
+    for await (const raw of linesOf(segment, own && hash)) {
+      line++
+      if (!raw.trim()) continue
+      let record
+      // Codex may still be writing the last line.
+      try { record = JSON.parse(raw) } catch { if (mac) return; continue }
+      const p = record.payload
+      ordinal = record.ordinal ?? ordinal
+      // Correlate the gateway error with its own completed turn. A later message
+      // belongs to the next turn and must never enter the earlier brief.
+      if (mac && own && end && belayLimitNotice(record,belayAgents)) continue
+      if (!mac && end && request.queue !== false && matchesFailure()) {
+        const lateExit = record.type === 'event_msg' && p.type === 'item_completed' &&
+          p.item?.type === 'CommandExecution' && p.turn_id === started && Number.isInteger(p.item.exit_code)
+        if (!lateExit && record.type !== 'session_meta' && !(record.type === 'event_msg' && bookkeeping.has(p.type))) {
+          advanced = true
+          break
         }
       }
-      // A completed tool can wrap a failed command. Keep the exit code from
-      // the command event, without copying the command or its output.
-      const processId = String(p.item?.process_id)
-      const owner = commandOwners.get(processId) ?? started
-      if (p.type === 'item_completed' && p.item?.type === 'CommandExecution' &&
-          p.turn_id === owner && Number.isInteger(p.item.exit_code)) {
-        if ((end || runningCommands.has(processId)) && !commandExited(p.item)) {
-          runningCommands.add('unconfirmed')
-        } else if (/^\d+$/.test(p.item.process_id)) {
-          runningCommands.delete(processId)
-          commandOwners.delete(processId)
+      // Opening a record is not activity.
+      if (record.type === 'session_meta') {
+        recordMeta = p
+        if (!own) continue
+        meta = p
+        surface = mac ? request.target : await threadSurface(home,meta,request.id)
+        if (mac && !matchesSession(meta,request.id,request.target)) {
+          if (request.target!=='codexhost' || !request.desktop || await threadSurface(home,meta,request.id,true)!=='desktop') return
+          surface='desktop'
         }
-        lastCommand = { exitCode: p.item.exit_code, at: record.timestamp }
-        // 后台命令可以跨轮运行，退出事件仍归启动它的轮次。
-        if (end && end.payload.turn_id === started) continue
+        if (!surface || (request.desktopOnly && surface!=='desktop')) return
+        continue
       }
-      if (p.type === 'item_completed' && p.item?.type === 'FileChange') {
-        changedFiles ??= new Set()
-        if (p.item.status === 'completed') {
-          for (const [name, change] of Object.entries(p.item.changes || {})) {
-            changedFiles.add(name)
-            if (typeof change?.move_path === 'string' && change.move_path) changedFiles.add(change.move_path)
+      if (record.type === 'turn_context') {
+        // A compaction inside a turn records its context again. The mode, and
+        // what changed since, count from the turn's first one.
+        if (!p.turn_id || turn?.turn_id !== p.turn_id) {
+          contextLine = line
+          contextAt = Date.parse(record.timestamp)
+          contextSettings = applied
+          failedMode = applied?.collaboration_mode
+        }
+        turn = p
+      }
+      if (record.type === 'event_msg' && p.type === 'thread_settings_applied' && p.thread_id === request.id) {
+        applied = p.thread_settings
+        appliedLine = line
+        appliedByMode.set(applied.collaboration_mode?.mode ?? 'default', {line, settings: applied})
+        // Codex writes a turn's own settings right after its turn_context.
+        // A later change, such as a switch into plan mode, is not the turn's.
+        if (Date.parse(record.timestamp) - contextAt <= seconds) {
+          contextSettings = applied
+          failedMode = applied.collaboration_mode ?? failedMode
+        }
+        contextAt = undefined
+      }
+      if (parent && record.type === 'token_usage_record') replies++
+      if (record.type === 'event_msg') {
+        if (p.type === 'task_started') {
+          // A standalone compact may end before it writes turn_context. It runs
+          // with the last one, also after an interrupted turn.
+          compactContext = request.compact ? turn : undefined
+          started = p.turn_id
+          turnStart = Date.parse(record.timestamp)
+          belayAgents = []
+          questionCalls = []
+          userInTurn = false
+          goal.triggered = p.turn_attribution?.turn_trigger === 'goal'
+          goal.updated = false
+          failedMode = applied?.collaboration_mode
+          contextAt = undefined
+        }
+        if (own && p.type === 'task_complete' && started && p.turn_id === started) {
+          for (const call of questionCalls) questionTurns.set(call, started)
+        }
+        if (own && p.type === 'thread_goal_updated' && p.threadId === request.id && p.goal?.threadId === request.id) {
+          goal.objective = p.goal.objective
+          goal.status = p.goal.status
+          goal.updated = p.goal.status === 'active' && !!started && !end
+        }
+        if (own && p.type === 'thread_goal_cleared' && p.threadId === request.id) {
+          delete goal.objective
+          delete goal.status
+          goal.updated = false
+        }
+        if (p.type === 'turn_aborted') {
+          // The user stopped that turn, so its notice is not carried on.
+          notices = notices.filter(notice => notice.turn !== (p.turn_id || started))
+          if (!p.turn_id || p.turn_id === started) started = undefined
+        }
+        if (p.type === 'task_complete') {
+          contextAt = undefined
+          appliedAtEnd = applied
+          if (p.turn_id && p.turn_id === turn?.turn_id) completedLine = line
+          if (!p.error) {
+            notices = []
+            answered = true
+            // A picture sent since then got through, so pictures are accepted again.
+            if (newImage) textOnly = false
+          } else if (p.error.message?.includes('只收文本')) textOnly = true
+          newImage = false
+        }
+        if (own && request.target==='belay' && started && p.turn_id===started && p.type==='item_completed' &&
+            p.item?.type==='CollabAgentToolCall' && p.item.tool==='spawn_agent' && p.item.status==='completed' &&
+            p.item.sender_thread_id===request.id && Array.isArray(p.item.receiver_thread_ids)) {
+          for (const id of p.item.receiver_thread_ids) {
+            if (sessionId.test(id) && id!==request.id && !belayAgents.includes(id)) belayAgents.push(id)
+          }
+        }
+        // A completed tool can wrap a failed command. Keep the exit code from
+        // the command event, without copying the command or its output.
+        const processId = String(p.item?.process_id)
+        const owner = commandOwners.get(processId) ?? started
+        if (p.type === 'item_completed' && p.item?.type === 'CommandExecution' &&
+            p.turn_id === owner && Number.isInteger(p.item.exit_code)) {
+          if ((end || runningCommands.has(processId)) && !commandExited(p.item)) {
+            runningCommands.add('unconfirmed')
+          } else if (/^\d+$/.test(p.item.process_id)) {
+            runningCommands.delete(processId)
+            commandOwners.delete(processId)
+          }
+          lastCommand = { exitCode: p.item.exit_code, at: record.timestamp }
+          // 后台命令可以跨轮运行，退出事件仍归启动它的轮次。
+          if (end && end.payload.turn_id === started) continue
+        }
+        if (p.type === 'item_completed' && p.item?.type === 'FileChange') {
+          changedFiles ??= new Set()
+          if (p.item.status === 'completed') {
+            for (const [name, change] of Object.entries(p.item.changes || {})) {
+              changedFiles.add(name)
+              if (typeof change?.move_path === 'string' && change.move_path) changedFiles.add(change.move_path)
+            }
           }
         }
       }
-    }
-    if (record.type === 'token_usage_record' && p.turn_id === started &&
-        (goal.triggered || goal.updated)) goalResponse = true
-    if ((!mac || surface==='desktop') && record.type === 'event_msg' && bookkeeping.has(p.type)) continue
-    end = record.type === 'event_msg' && p.type === 'task_complete' ? record : undefined
-    if (record.type !== 'response_item') continue
-    if (mac && p.type === 'message' && p.role === 'developer') {
-      for (const part of p.content || []) {
-        if (!part.text?.startsWith('<command_sessions>')) continue
-        runningCommands = commandSessions(part.text)
-        if (request.target === 'belay' || surface === 'desktop') {
+      if (record.type === 'token_usage_record' && p.turn_id === started &&
+          (goal.triggered || goal.updated)) goalResponse = true
+      if ((!mac || surface==='desktop') && record.type === 'event_msg' && bookkeeping.has(p.type)) continue
+      end = record.type === 'event_msg' && p.type === 'task_complete' ? record : undefined
+      if (record.type !== 'response_item') continue
+      if (mac && own && p.type === 'message' && p.role === 'developer') {
+        for (const part of p.content || []) {
+          if (!part.text?.startsWith('<command_sessions>')) continue
+          runningCommands = commandSessions(part.text)
           for (const id of commandOwners.keys()) if (!runningCommands.has(id)) commandOwners.delete(id)
           for (const id of runningCommands) {
             if (started && /^\d+$/.test(id) && !commandOwners.has(id)) commandOwners.set(id,started)
           }
         }
       }
-    }
-    if (parent) collectBriefs(p, parent, recorded)
-    if (p.type === 'message' && p.role === 'user') {
-      const text = userText(p)
-      if (text) idleReview=idleReviewPrompt.test(text)
-      if (surface==='desktop' && text.startsWith('<send_user_message_question_reply>')) {
-        try {
-          const replies=JSON.parse(text.slice(text.indexOf('>')+1,text.lastIndexOf('</')))
-          for (const answer of replies) {
-            const [name,id]=JSON.parse(answer.questionItemId)
-            if(name==='request_user_input_async' && answer.answer) desktopQuestions.delete(id)
-          }
-        } catch { /* 无法核对的问题继续保留。 */ }
-      }
-      const match = text.match(handoffTag)
-      // Only discard the branch check when the following message proves
-      // this is one of our handoffs. A standalone branch question is real work.
-      const prefixed = user.length === 1 && user[0].text === branchPrompt && !user[0].images
-      if (match && !parent && (!user.length || prefixed)) {
-        if (prefixed) {
-          user.length = 0
-          progress.length = 0
-          proposed.clear()
-          changedFiles = undefined
-          lastTool = undefined
-          lastCommand = undefined
+      if (parent) collectBriefs(p, parent, recorded)
+      if (p.type === 'message' && p.role === 'user') {
+        const text = userText(p)
+        if (text) idleReview = idleReviewPrompt.test(text)
+        if (own && surface==='desktop' && text.startsWith('<send_user_message_question_reply>')) {
+          try {
+            const replies=JSON.parse(text.slice(text.indexOf('>')+1,text.lastIndexOf('</')))
+            for (const answer of replies) {
+              const [name,id]=JSON.parse(answer.questionItemId)
+              if(name==='request_user_input_async' && answer.answer) desktopQuestions.delete(id)
+            }
+          } catch { /* 无法核对的问题继续保留。 */ }
         }
-        parent = match[1]
-        continue
+        const match = text.match(handoffTag)
+        // Only discard the branch check when the following message proves
+        // this is one of our handoffs. A standalone branch question is real work.
+        const prefixed = user.length === 1 && user[0].text === branchPrompt && !user[0].images
+        if (match && !parent && (!user.length || prefixed)) {
+          if (prefixed) {
+            user.length = 0
+            progress.length = 0
+            proposed.clear()
+            changedFiles = undefined
+            lastTool = undefined
+            lastCommand = undefined
+          }
+          parent = match[1]
+          // The thread that received this brief, and the pictures sent with it.
+          reader = recordMeta
+          carried = imagesOf(p)
+          answered = false
+          continue
+        }
+        if (childNotice.test(text)) {
+          notices.push({line, text: clip(text, 16000), images: false, turn: started})
+          continue
+        }
+        const images = p.content.some(part => part.type === 'input_image')
+        if (own && text && text !== branchPrompt && !match) userInTurn = true
+        if ((text && !idleReviewPrompt.test(text)) || images) {
+          const item = { line, text: clip(text, 16000), images }
+          user.push(item)
+          if (images) {
+            pictures.set(item, imagesOf(p))
+            newImage = true
+          }
+        }
       }
-      const images = p.content.some(part => part.type === 'input_image')
-      if (text && text !== branchPrompt && !match) userInTurn = true
-      if ((text && !idleReviewPrompt.test(text) && !childNotice.test(text)) || images) user.push({ line, text: clip(text, 16000), images })
-    }
-    if (p.type === 'message' && p.role === 'assistant' && ['commentary', 'final_answer'].includes(p.phase)) {
-      progress.push({ line, text: clip(messageText(p), 2000) })
-    }
-    if (['custom_tool_call', 'function_call'].includes(p.type)) {
-      if (request.target === 'codexhost' && p.name === 'request_user_input_async') {
-        if (surface==='desktop') desktopQuestions.add(p.call_id)
-        if (typeof p.call_id === 'string' && p.call_id) questionCalls.push(p.call_id)
-        continue
+      if (p.type === 'message' && p.role === 'assistant' && ['commentary', 'final_answer'].includes(p.phase)) {
+        progress.push({ line, text: clip(messageText(p), 2000) })
       }
-      lastTool = { name: p.name, line, resultLine: null, id: p.call_id }
-      // Older logs may have patch text but no structured FileChange events.
-      const input = typeof p.input === 'string' ? p.input : ''
-      for (const match of input.matchAll(/^\*\*\* (?:Add|Delete|Update) File: (.{1,320})$/gm)) {
-        proposed.add(match[1])
+      if (['custom_tool_call', 'function_call'].includes(p.type)) {
+        if (own && request.target === 'codexhost' && p.name === 'request_user_input_async') {
+          if (surface==='desktop') desktopQuestions.add(p.call_id)
+          if (typeof p.call_id === 'string' && p.call_id) questionCalls.push(p.call_id)
+          continue
+        }
+        lastTool = { name: p.name, line, resultLine: null, id: p.call_id }
+        // Older logs may have patch text but no structured FileChange events.
+        const input = typeof p.input === 'string' ? p.input : ''
+        for (const match of input.matchAll(/^\*\*\* (?:Add|Delete|Update) File: (.{1,320})$/gm)) {
+          proposed.add(match[1])
+        }
       }
+      if (lastTool && p.call_id === lastTool.id && p.type.endsWith('_output')) lastTool.resultLine = line
     }
-    if (lastTool && p.call_id === lastTool.id && p.type.endsWith('_output')) lastTool.resultLine = line
+    // A referenced record must end just before the ordinal the reference names.
+    if (segment.next !== undefined && ordinal !== undefined && ordinal !== segment.next - 1) unreadable = true
   }
+  // The gateway supplies the upstream status. Codex must independently record
+  // a failed final turn. The supplier's message may be empty or absent.
   if (!mac && !matchesFailure()) return
-  if (request.background && (meta.originator!=='pirten_guard' || !parent || idleReview)) return
+  if (request.background && meta?.originator !== 'pirten_guard') return
+  if (unreadable) return {status: 'history-unreadable', version, advanced}
+  if (request.background && (!parent || idleReview)) return
+
   const error = end?.payload.error?.message || ''
-  const limit = request.limit || limitMessage(error)
-  const earlyLimit = Boolean(parent) && !user.length && replies<3 && !limit
-  if (turn && turn === compactContext) turn = {...settings(),turn_id:started}
-  if (turn && applied) turn={...turn,applied}
+  const failedTurn = turn
+  if (mac && inherited()) turn = {...latestChoice(), turn_id: started}
   if (mac && request.kind==='other400' && (!end?.payload.error || !Number.isFinite(request.startedAt) ||
       !(turnStart<=request.ended) || Date.parse(end.timestamp)<request.startedAt || unsafeFailure(error))) return
   const expectedError = (mac || request.kind !== 'compact') && handoffError(error,request.kind)
@@ -736,20 +984,28 @@ export async function readHandoff(home, file, request) {
   const cwd = turn.cwd || meta.cwd
   if (mac) {
     // The external CLI has no flags to carry over a restricted permission profile.
-    if (turn.sandbox_policy?.type !== 'danger-full-access' || turn.approval_policy !== 'never' ||
+    if ((surface!=='desktop' && (turn.sandbox_policy?.type !== 'danger-full-access' || turn.approval_policy !== 'never')) ||
         !path.isAbsolute(cwd) || cwd !== meta.cwd || /[\r\n\0]/.test(cwd)) return
     // A rejected initial branch query or an unread handoff must never spawn a chain.
     if ((!parent && user.length === 1 && user[0].text === branchPrompt) ||
         (parent && !recorded.size && !user.length)) return
   }
+  // Only count replies after the handoff. The optional branch check precedes
+  // it, and an automatic review is not a user taking over this chain.
+  const limit = request.limit || limitMessage(end.payload.error.message)
+  const earlyLimit = Boolean(parent) && !user.length && replies < 3 && !limit
+  // A sub-agent notice the failed work never finished with is part of it.
+  user.push(...notices.map(({turn, ...notice}) => notice))
+  user.sort((a, b) => a.line - b.line)
   const files = changedFiles ?? proposed
-  const prior = parent && await previousBrief(home, parent, cwd, meta.id, recorded)
+  const prior = parent && await previousBrief(home, parent, [cwd, reader?.cwd], reader?.id ?? meta.id, recorded)
   if (parent && !prior) return
   // Don't spin up a succession of new threads if the very first request
   // under the restored goal also fails, before any progress or user input.
   if (prior?.goalHandoff && goal.triggered && !goalResponse && !user.length) return
   if (prior) {
-    user.unshift(...prior.user.filter(item => !context.test(item.text?.trimStart() || '')))
+    user.unshift(...prior.user.filter(item => !context.test(item.text?.trimStart() || '') &&
+      !(answered && childNotice.test(item.text || ''))))
     progress.unshift(...prior.progress)
     for (const name of prior.files) files.add(name)
   }
@@ -760,11 +1016,35 @@ export async function readHandoff(home, file, request) {
       item.text = item.text.replace(/pirten_ref:v[0-9]+:[A-Za-z0-9_-]+={0,2}/g, '[已移除历史引用]')
     }
   }
+  const kept = user.length > 24 ? [user[0], ...user.slice(-23)] : user
+  // The successor sees a picture only when it comes with its own input. A
+  // supplier that refused non-text input gets none.
+  const shown = [...new Map([...carried, ...kept.flatMap(item => pictures.get(item) || [])]
+    .map(image => [image.url, image])).values()]
+  const attachments = textOnly || (mac && surface!=='desktop') ? [] : withinCaps(shown)
   const brief = {
     source: meta.id, cwd, parent, stoppedAt: end.timestamp,
-    user: user.length > 24 ? [user[0], ...user.slice(-23)] : user,
+    user: kept,
     omittedMessages: (prior?.omittedMessages || 0) + Math.max(0, user.length - 24),
-    progress: progress.slice(-12), files: [...files].slice(0, 80), lastTool, lastCommand
+    progress: progress.slice(-12), files: [...files].slice(0, 80), lastTool, lastCommand,
+    ...(shown.length > attachments.length && {omittedImages: shown.length - attachments.length})
+  }
+  // The successor keeps the failed turn's collaboration mode. A later switch
+  // into plan mode is never carried over.
+  const mode = failedMode ?? (applied?.collaboration_mode?.mode === 'plan' ? undefined : applied?.collaboration_mode)
+  const chosen = mac && surface!=='desktop' ? turn : latestChoice()
+  // 不能根据一次重新加载的默认配置，把原会话的受限权限放宽为完全访问。
+  if (mac && surface==='desktop' &&
+      (chosen.approval_policy==='never' && failedTurn.approval_policy!=='never' ||
+       chosen.sandbox_policy?.type!==failedTurn.sandbox_policy?.type && chosen.sandbox_policy?.type!=='read-only' &&
+       failedTurn.sandbox_policy?.type!=='danger-full-access')) return
+  if (mac && surface==='desktop' && chosen.model !== turn.model &&
+      (chosen.model?.split('/')[0] !== turn.model?.split('/')[0] || !isModelRoute(chosen.model))) return
+  turn = {...chosen, ...(inherited() && {turn_id: started}), ...(attachments.length && {attachments})}
+  // The service tier and active profile are recorded separately from turn_context.
+  if (applied) {
+    turn.applied = {...applied, model: turn.model, collaboration_mode: mode,
+      reasoning_effort: turn.effort === undefined ? applied.reasoning_effort : turn.effort}
   }
   if (mac && prior?.pendingQuestions?.length) brief.pendingQuestions = prior.pendingQuestions
   if (mac && surface==='desktop' && (desktopQuestions.size || brief.pendingQuestions?.length)) return
