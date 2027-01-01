@@ -33,9 +33,12 @@ export function archiveQueue(home, config = path.join(os.homedir(), '.config', '
   const root = path.join(home,'pirten-handoff')
   const suffix = belay => belay ? '.belay-delete-wait.json' : '.archive-wait.json'
   const file = (source,belay) => path.join(root,source+suffix(belay))
-  function revision() {
+  function revision(previous) {
     const info = statSync(config,{throwIfNoEntry:false})
-    if (info) {
+    // Pre-button records bind to the exact config file. Never convert a stale
+    // wait to the new format or relax its existing authorization on upgrade.
+    const legacy=info && [info.ino,info.size,info.mtimeMs].join('/')
+    if (info && !previous?.includes?.('/')) {
       const spec=path.join(os.homedir(),'.local/share/magpie-pirten-codexhost')
       const plugin=JSON.parse(readFileSync(config,'utf8')).plugins?.find(p=>p.spec===spec)
       if (plugin) {
@@ -44,8 +47,9 @@ export function archiveQueue(home, config = path.join(os.homedir(), '.config', '
         return digest(JSON.stringify([!!plugin.off,!!plugin.disabled,Object.entries(options).sort(([a],[b])=>a.localeCompare(b))]))
       }
     }
-    return info && [info.ino,info.size,info.mtimeMs].join('/')
+    return legacy
   }
+  const current=record=>typeof record.version==='string' && !!record.version && record.version===revision(record.version)
   async function read(name) {
     const handle = await open(name,constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
     try {
@@ -123,7 +127,7 @@ export function archiveQueue(home, config = path.join(os.homedir(), '.config', '
       if (!sessionId.test(id)) continue
       try {
         const record=await read(beforeFile(id))
-        if (record.source===id && record.version && record.version===revision() && validFields(record,true) &&
+        if (record.source===id && current(record) && validFields(record,true) &&
             record.expires>Date.now() && record.expires<=Date.now()+1200000 &&
             (!record.belay || !!await belayProof(record,record.digest)) &&
             (!record.desktop || record.desktop.briefDigest===record.digest)) {
@@ -136,7 +140,7 @@ export function archiveQueue(home, config = path.join(os.homedir(), '.config', '
     return result
   }
   async function valid(record) {
-    return record.version && record.version === revision() && validFields(record) &&
+    return current(record) && validFields(record) &&
       (!record.belay || !!await belayProof(record,record.digest)) &&
       (!record.desktop || record.desktop.briefDigest===record.digest) &&
       record.digest === await proof(record.source,record.reader)
@@ -174,7 +178,7 @@ export function archiveQueue(home, config = path.join(os.homedir(), '.config', '
       return false
     }
   }
-  return {save,pending,claim,awaiting,forget,remember:ticket=>save(ticket,true),current:record=>record.version === revision()}
+  return {save,pending,claim,awaiting,forget,remember:ticket=>save(ticket,true),current}
 }
 
 // 等待期间即使没有新请求，也要以本机插件当前的显式授权为准。

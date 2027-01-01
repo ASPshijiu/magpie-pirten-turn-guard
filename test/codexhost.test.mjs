@@ -792,6 +792,24 @@ test('a waiting archive can be recovered only from its own receipt and unchanged
   assert.deepEqual(await next.pending(),[])
 })
 
+test('升级后只恢复配置文件仍原样保留的旧版等待记录',async t=>{
+  const {archiveQueue}=await import('../pirten.hooks.mjs')
+  const {home,ticket,receiver,prefix,read,usage}=await accepted(t,true,commandSessions('running 17'))
+  await writeFile(receiver,prefix+read+usage)
+  await cleanupReadBrief(home,child,'codexhost')
+  const config=path.join(home,'plugins.json'),spec=path.join(os.homedir(),'.local/share/magpie-pirten-codexhost')
+  await writeFile(config,JSON.stringify({plugins:[{spec,options:{archiveOriginal:true}}]}))
+  const queue=archiveQueue(home,config),info=await stat(config)
+  const record=await queue.save({...ticket,archive:true})
+  record.version=[info.ino,info.size,info.mtimeMs].join('/')
+  await writeFile(path.join(home,'pirten-handoff',id+'.archive-wait.json'),JSON.stringify(record))
+  assert.equal(queue.current(record),true)
+  assert.equal((await queue.pending())[0]?.source,id)
+  await writeFile(config,JSON.stringify({plugins:[{spec,options:{archiveOriginal:false}}]}))
+  assert.equal(queue.current(record),false)
+  assert.deepEqual(await queue.pending(),[])
+})
+
 test('手动接续另一条对话不影响已确认的归档等待，关闭自动归档时撤销等待',async t=>{
   const {archiveQueue}=await import('../pirten.hooks.mjs')
   const {home,ticket,receiver,prefix,read,usage}=await accepted(t,true,commandSessions('running 17'))
