@@ -35,7 +35,12 @@
     "successor.mjs",
     "stop.mjs",
     "idle_review.py",
-    "desktop.mjs"
+    "desktop.mjs",
+    "usage.mjs",
+    "runtime.mjs",
+    "subagent.mjs",
+    "mac-guard.mjs",
+    "LICENSE"
   ],
   "magpie": {
     "name": "Pirten百轮守护 · CodexHost",
@@ -61,7 +66,6 @@
       "deleteBelayOriginal": false,
       "archiveClosedBelay": false,
       "belayIdleMinutes": 0,
-      "queueHandoff": true,
       "stopOnRejection": true,
       "resumeAfterStop": 0,
       "rewriteToolCalls": false,
@@ -70,7 +74,8 @@
       "protectMagpie": false,
       "idleReview": false,
       "reviewRepo": "",
-      "reviewSince": 0
+      "reviewSince": 0,
+      "continueSubagents": false
     },
     "page": {
       "title": "Pirten百轮守护 · CodexHost",
@@ -78,7 +83,7 @@
         "zh": "Pirten百轮守护 · CodexHost",
         "zh-TW": "Pirten百輪守護 · CodexHost"
       },
-      "file": "page/providers.html"
+      "file": "page/index.html"
     }
   },
   "scripts": {
@@ -92,5 +97,6 @@
     "test:corpus": "node --experimental-sqlite test/replay-corpus.local.mjs",
     "test:idle-history": "python3 -B test/idle-history.local.py"
   },
-  "upstreamVersion": "1.9.0"
+  "upstreamVersion": "1.12.0",
+  "license": "MIT"
 }

@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto'
 import { lstat, readFile, readdir, stat, unlink, writeFile } from 'node:fs/promises'
 import { createInterface } from 'node:readline'
 import { setTimeout as sleep } from 'node:timers/promises'
+import { isDeepStrictEqual } from 'node:util'
 import path from 'node:path'
 
 export const sessionId = /^[a-f0-9]{8}-[a-f0-9]{4}-7[a-f0-9]{3}-[a-f0-9]{4}-[a-f0-9]{12}$/i
@@ -14,10 +15,17 @@ export const isLimitError = text => callLimitError.test(text) || contextLimitErr
 export const handoffTag = /^【Pirten 自动接续 ([0-9a-f-]+)】/
 // Also recognize this optional opening question in older handoff chains.
 export const branchPrompt = '查询当前git分支'
+// The message asking a root agent to replace a rejected subagent.
+export const childNotice = /^【Pirten 子代理接续】/
 const seconds = 1000
 
+// Request kinds where an agent does the user's work. Titles, memory and other
+// background calls stay out.
+export const agentKinds = new Set(['collab_spawn', 'review', 'compact'])
+
 export function isLocalCodexUsage(row, target, desktop = false) {
-  const prepared = desktop && target==='codexhost' && row?.agent==='pirten_guard'
+  if (target?.includeGuard) desktop=true
+  const prepared = desktop && (target==='codexhost' || target?.includeGuard) && row?.agent==='pirten_guard'
   return (prepared || row?.agent === (target === 'belay' ? 'belay' : 'codex')) && sessionId.test(row.session) &&
     (!row.client_ip || ['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(row.client_ip)) &&
     (!row.native_session || row.native_session === row.session)
@@ -35,19 +43,20 @@ export function sessionSurface(meta, id, mac = false) {
       (meta.thread_source && meta.thread_source !== 'user')) return
   if (meta.source === 'cli' && meta.originator === 'codex-tui') return 'cli'
   if (meta.source !== 'vscode') return
+  if (!mac && meta.originator === 'codex-tui') return 'shared'
   if (meta.originator === 'Codex Desktop' || meta.originator === 'codex_work_desktop') return 'desktop'
   if (meta.originator === 'pirten_guard') return 'successor'
 }
 
 export const surfaceFile = (home, thread) => path.join(home, 'pirten-handoff', 'successors', thread + '.json')
 
-async function threadSurface(home, meta, id, mac = false) {
+export async function threadSurface(home, meta, id, mac = false) {
   const surface = sessionSurface(meta, id, mac)
   if (surface !== 'successor') return surface
   try {
     const saved = JSON.parse(await readFile(surfaceFile(home, id), 'utf8'))
     if (mac && (!sessionId.test(saved.source) || saved.source===id)) return
-    if (saved.surface === 'cli' || saved.surface === 'desktop') return saved.surface
+    if (['cli','shared','desktop'].includes(saved.surface)) return saved.surface
   } catch (error) {
     if (error.code !== 'ENOENT' && !(error instanceof SyntaxError)) throw error
   }
@@ -70,29 +79,59 @@ export function isModelRoute(model) {
 }
 
 export function handoffError(message, kind) {
+  if (kind === 'other400') return !unsafeFailure(message)
   return typeof message === 'string' && (kind === 'compact' ? compactRefusal.test(message) :
     isLimitError(message))
 }
 
 // Match the supplier that served the request and keep the model Codex asked for.
-export function candidate(row, now, provider, target, desktop = false) {
+function limitMessage(text) {
+  return /(?:累计调用已达|当前会话已达)\s*100\s*(?:次|轮)上限|上下文已接近\s*250\s*K\s*上限/i.test(text || '')
+}
+
+// Match the supplier that served the request and keep the model Codex asked for.
+function upstreamCandidate(row, now, provider, includeGuard = false, unread = false) {
+  if (!provider || (row?.kind && row.kind !== 'compact') || row?.err_type === 'agent_canceled' || !isLocalCodexUsage(row, {includeGuard}) || row.provider !== provider ||
+      row.status !== 400 || row.upstream_status !== 400 || (row.ep || '').split(' → ')[0] !== '/v1/responses') return
+  const model = row.req || (row.model && provider + '/' + row.model)
+  if (!isModelRoute(model)) return
+  const startedAt = Date.parse(row.t)
+  const ended = startedAt + Number(row.ms)
+  if (!Number.isFinite(ended) || ended < startedAt || ended > now + 60 * seconds) return
+  if (!unread && now - ended > 60 * seconds) return
+  return { id: row.session, provider, model, startedAt, ended, limit: limitMessage(row.err),
+    ...(row.kind === 'compact' && {compact: true}), ...(row.agent === 'pirten_guard' && {background: true}) }
+}
+
+// 未知 400 仅在网关和客户端同时确认失败时接续。权限、取消和安全拦截不走此路径。
+export function unsafeFailure(text) {
+  return /敏感|违规|风控|真实密钥|密钥泄露|凭据泄露|脱敏代理|攻击行为|账[号户].*停用|权限不足|认证失败|取消|安全策略|content[_ -]?filter|policy[_ -]?violation|invalid[_ -]?api[_ -]?key|unauthori[sz]ed|forbidden|agent[_ -]?cancell?ed|safety[_ -]?(?:violation|policy)|credential[_ -]?leak/i.test(text || '')
+}
+
+export function candidate(row, now, provider, target, desktop = false, options = {}) {
+  if (typeof target !== 'string') return upstreamCandidate(row, now, provider, target, desktop)
+  if (row?.err_type==='agent_canceled') return
   if (!provider || !isLocalCodexUsage(row,target,desktop) || row.provider !== provider ||
       row.status !== 400 || row.upstream_status !== 400) return
   const mac = target === 'codexhost' || target === 'belay'
-  if (target === 'belay' && !handoffError(row.err,row.kind)) return
+  const extended = mac && options.extended
+  if (extended && unsafeFailure([row.err,row.err_type,row.err_code].join(' '))) return
+  if (!extended && target === 'belay' && !handoffError(row.err,row.kind)) return
   // CodexHost tags automatic compaction separately, even when it ends the
   // user's current turn. Other background work and generic 400s stay excluded.
   const compact = mac && row.kind === 'compact' &&
     typeof row.err === 'string' && compactRefusal.test(row.err)
-  if (row.kind && !compact) return
+  if (row.kind && !compact && !(extended && row.kind==='compact')) return
   const endpoint = typeof row.ep === 'string' ? row.ep.split(' → ')[0] : ''
   if (endpoint !== '/v1/responses' && !(mac && endpoint === '/backend-api/codex/responses')) return
   const model = row.req || (row.model && provider + '/' + row.model)
   const bare = desktop && target==='codexhost' && typeof row.req==='string' && /^[\w.-]+$/.test(row.req)
   if (!isModelRoute(model) && !bare) return
   const ended = Date.parse(row.t) + Number(row.ms)
-  if (!Number.isFinite(ended) || Math.abs(now - ended) > 60 * seconds) return
+  if (!Number.isFinite(ended) || Number(row.ms)<0 || ended>now+60000 || (!options.unread && now-ended>60000)) return
   return { id: row.session, provider, model, ended, ...(mac ? { target } : {}),
+    ...(extended ? {startedAt:Date.parse(row.t), compact:row.kind==='compact', limit:limitMessage(row.err),
+      ...(!compact && !isLimitError(row.err) ? {kind:'other400'} : {})} : {}),
     ...(bare || row.agent==='pirten_guard' ? {desktopOnly:true} : {}),
     ...(compact ? { kind: 'compact' } : {}) }
 }
@@ -207,9 +246,38 @@ export function digest(text) {
   return createHash('sha256').update(text).digest('hex')
 }
 
+// The same source may hit the limit in multiple turns. The receiving thread
+// keeps the key of its own immutable snapshot, even after a later handoff.
+export function handoffFolder(home, source, key) {
+  if (!sessionId.test(source) || (key !== undefined && !/^[a-f0-9]{24}$/.test(key))) throw new Error('bad-handoff')
+  return path.join(home, 'pirten-handoff', key ? source + '.' + key : source)
+}
+
+export async function turnKey(home, source, turn) {
+  // An upgrade must recognize a thread the old host already prepared.
+  try {
+    const prior = JSON.parse(await readFile(path.join(handoffFolder(home, source), 'successor.json'), 'utf8'))
+    if (prior.turn === turn && sessionId.test(prior.thread)) return
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error
+  }
+  return digest(turn).slice(0, 24)
+}
+
+async function readerFolder(home, source, reader) {
+  try {
+    const link = JSON.parse(await readFile(surfaceFile(home, reader), 'utf8'))
+    if (link.key !== undefined && link.source !== source) throw new Error('bad-handoff')
+    return handoffFolder(home, source, link.key)
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error
+    return handoffFolder(home, source)
+  }
+}
+
 async function previousBrief(home, id, cwd, reader, recorded) {
   if (!sessionId.test(id)) return
-  const folder = path.join(home, 'pirten-handoff', id)
+  const folder = await readerFolder(home, id, reader)
   let body
   try {
     body = await readFile(path.join(folder, 'brief.json'), 'utf8')
@@ -251,7 +319,7 @@ export async function cleanupReadBrief(home, reader, target, onReceipt) {
     }
     if (record.type === 'turn_context') turn = p.turn_id
     if (recorded.size && record.type === 'token_usage_record') {
-      const folder = path.join(home, 'pirten-handoff', parent)
+      const folder = await readerFolder(home, parent, reader)
       const saved = path.join(folder, 'brief.json')
       const lock = path.join(folder, 'launch.lock')
       let brief, fingerprint
@@ -457,6 +525,7 @@ export async function readHandoff(home, file, request) {
   const hash = mac ? createHash('sha256') : null
   if (hash) input.on('data', chunk => hash.update(chunk))
   let meta, surface, turn, started, end, parent, line = 0
+  let turnStart, applied, compactContext, advanced=false, replies=0, idleReview=false
   const desktopQuestions = new Set()
   const recorded = new Set()
   const user = [], progress = [], proposed = new Set()
@@ -471,6 +540,30 @@ export async function readHandoff(home, file, request) {
   const commandOwners = new Map()
   let belayAgents = []
   let goalResponse = false
+  // Settings changed since the inherited turn_context are only recorded as
+  // thread_settings_applied, which wins.
+  function settings() {
+    if (!compactContext || turn !== compactContext || !applied) return turn
+    const next = {...turn}
+    if (applied.model) next.model = applied.model
+    if (applied.approval_policy) next.approval_policy = applied.approval_policy
+    if (applied.reasoning_effort) next.effort = applied.reasoning_effort
+    const type = {':danger-full-access': 'danger-full-access', ':workspace': 'workspace-write',
+      ':read-only': 'read-only'}[applied.active_permission_profile?.id]
+    if (type && applied.permission_profile && !isDeepStrictEqual(applied.permission_profile, turn.permission_profile)) {
+      next.permission_profile = applied.permission_profile
+      next.sandbox_policy = {type}
+      delete next.file_system_sandbox_policy
+    }
+    return next
+  }
+  function matchesFailure() {
+    const at = Date.parse(end?.timestamp)
+    return Boolean(meta && started && end?.payload.error && started === end.payload.turn_id &&
+      (turn?.turn_id === started || (compactContext && turn === compactContext)) &&
+      settings().model === request.model && turnStart <= request.ended &&
+      at >= (request.startedAt ?? request.ended - 10 * seconds) && Math.abs(at - request.ended) <= 10 * seconds)
+  }
   for await (const raw of lines) {
     line++
     if (!raw.trim()) continue
@@ -478,6 +571,11 @@ export async function readHandoff(home, file, request) {
     try { record = JSON.parse(raw) } catch { if (mac) return; continue }
     const p = record.payload
     if (end && belayLimitNotice(record,belayAgents)) continue
+    if (!mac && end && request.queue !== false && matchesFailure()) {
+      const lateExit = record.type === 'event_msg' && p.type === 'item_completed' && p.item?.type === 'CommandExecution' &&
+        p.turn_id === started && Number.isInteger(p.item.exit_code)
+      if (!lateExit && !(record.type === 'event_msg' && bookkeeping.has(p.type))) { advanced=true; break }
+    }
     if (record.type === 'session_meta') {
       meta = p
       surface = mac ? request.target : await threadSurface(home,meta,request.id)
@@ -488,8 +586,12 @@ export async function readHandoff(home, file, request) {
       if (!surface || (request.desktopOnly && surface!=='desktop')) return
     }
     if (record.type === 'turn_context') turn = p
+    if (record.type==='event_msg' && p.type==='thread_settings_applied' && p.thread_id===request.id) applied=p.thread_settings
+    if (parent && record.type==='token_usage_record') replies++
     if (record.type === 'event_msg') {
       if (p.type === 'task_started') {
+        compactContext = request.compact ? turn : undefined
+        turnStart = Date.parse(record.timestamp)
         started = p.turn_id
         belayAgents = []
         questionCalls = []
@@ -564,6 +666,7 @@ export async function readHandoff(home, file, request) {
     if (parent) collectBriefs(p, parent, recorded)
     if (p.type === 'message' && p.role === 'user') {
       const text = userText(p)
+      if (text) idleReview=idleReviewPrompt.test(text)
       if (surface==='desktop' && text.startsWith('<send_user_message_question_reply>')) {
         try {
           const replies=JSON.parse(text.slice(text.indexOf('>')+1,text.lastIndexOf('</')))
@@ -591,7 +694,7 @@ export async function readHandoff(home, file, request) {
       }
       const images = p.content.some(part => part.type === 'input_image')
       if (text && text !== branchPrompt && !match) userInTurn = true
-      if ((text && !idleReviewPrompt.test(text)) || images) user.push({ line, text: clip(text, 16000), images })
+      if ((text && !idleReviewPrompt.test(text) && !childNotice.test(text)) || images) user.push({ line, text: clip(text, 16000), images })
     }
     if (p.type === 'message' && p.role === 'assistant' && ['commentary', 'final_answer'].includes(p.phase)) {
       progress.push({ line, text: clip(messageText(p), 2000) })
@@ -611,16 +714,24 @@ export async function readHandoff(home, file, request) {
     }
     if (lastTool && p.call_id === lastTool.id && p.type.endsWith('_output')) lastTool.resultLine = line
   }
+  if (!mac && !matchesFailure()) return
+  if (request.background && (meta.originator!=='pirten_guard' || !parent || idleReview)) return
   const error = end?.payload.error?.message || ''
+  const limit = request.limit || limitMessage(error)
+  const earlyLimit = Boolean(parent) && !user.length && replies<3 && !limit
+  if (turn && turn === compactContext) turn = {...settings(),turn_id:started}
+  if (turn && applied) turn={...turn,applied}
+  if (mac && request.kind==='other400' && (!end?.payload.error || !Number.isFinite(request.startedAt) ||
+      !(turnStart<=request.ended) || Date.parse(end.timestamp)<request.startedAt || unsafeFailure(error))) return
   const expectedError = (mac || request.kind !== 'compact') && handoffError(error,request.kind)
   // Belay 使用本机默认模型时，Magpie 可能只在请求日志里补上供应商前缀。
   const bareModel = (request.target === 'belay' || surface==='desktop') && /^[\w.-]+$/.test(turn?.model || '') &&
     request.model === request.provider + '/' + turn.model
-  if (!meta || !turn || !started || !end || started !== end.payload.turn_id ||
+  if (mac && (!meta || !turn || !started || !end || started !== end.payload.turn_id ||
       turn.turn_id !== started || (turn.model !== request.model && !bareModel) ||
       !expectedError ||
       !Number.isFinite(Date.parse(end.timestamp)) ||
-      Math.abs(Date.parse(end.timestamp) - request.ended) > 10 * seconds) return
+      Math.abs(Date.parse(end.timestamp) - request.ended) > 10 * seconds)) return
 
   const cwd = turn.cwd || meta.cwd
   if (mac) {
@@ -658,6 +769,8 @@ export async function readHandoff(home, file, request) {
   if (mac && prior?.pendingQuestions?.length) brief.pendingQuestions = prior.pendingQuestions
   if (mac && surface==='desktop' && (desktopQuestions.size || brief.pendingQuestions?.length)) return
   const earlier = [...commandOwners].filter(([,owner])=>owner!==started)
+  if (!mac) return {brief,turn,version,surface,earlyLimit,advanced}
+  if (request.kind==='other400' && (goal.triggered || goal.updated || earlyLimit && !compactRefusal.test(error))) return
   return { brief, turn, version, surface, goal, runningCommands: [...runningCommands], sourceDigest: hash?.digest('hex'),
     ...(mac && surface==='desktop' ? {modelProvider:meta.model_provider,originator:meta.originator} : {}),
     ...(earlier.length ? {commandTurns:Object.fromEntries(earlier)} : {}),

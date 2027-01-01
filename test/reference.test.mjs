@@ -450,3 +450,73 @@ test('New sessions mask values nested under credential keys and stay fast on dee
   onProvider({input: [{type: 'message', role: 'user', content: '<subagent_notification> token=x\n'.repeat(20000)}]}, current)
   assert.ok(Date.now() - started < 5000, 'slow: ' + (Date.now() - started))
 })
+
+
+// Threads started after the inline-key release, and one from between the two releases.
+const recent = {...context, session: '01b00000-0000-7000-8000-000000000001'}
+const between = '01a2c81b-e100-7000-8000-000000000001'
+const remoteHost = ['git', 'example', 'invalid'].join('.')
+const listing = ['fetch', 'push'].map(way => 'origin\tgit@' + remoteHost + ':team/app.git (' + way + ')').join('\n')
+const vendorKey = ['sk', 'Qm9x7Kp2Lr8Vt4Nw6Zb3'].join('-')
+const plainKey = ['Qm9x7Kp2', 'Lr8Vt4Nw6'].join('')
+const notification = status => ({type: 'message', role: 'user', content: [{type: 'input_text',
+  text: '<subagent_notification>\n' + JSON.stringify({agent_path: 'child', status}) + '\n</subagent_notification>'}]})
+const agentMessage = text => ({type: 'agent_message', author: '/root/a', recipient: '/root', content: [
+  {type: 'input_text', text: 'Message Type: FINAL_ANSWER\nPayload:\n' + text}, {type: 'encrypted_content', encrypted_content: own}]})
+
+test('New sessions clean remote listings and keys in every form of subagent delivery', () => {
+  const body = {input: [
+    notification({completed: listing}), notification({errored: listing}),
+    {type: 'function_call_output', call_id: 'w', output: JSON.stringify({status: {child: {completed: listing}}, timed_out: false})},
+    agentMessage(listing + '\n' + vendorKey)
+  ]}
+  assert.ok(onProvider(body, recent))
+  const sent = JSON.stringify(body)
+  assert.ok(!sent.includes(remoteHost) && !sent.includes(vendorKey))
+  const inner = /<subagent_notification>([\s\S]*)<\/subagent_notification>/.exec(body.input[0].content[0].text)[1]
+  assert.equal(JSON.parse(inner).agent_path, 'child')
+  assert.equal(JSON.parse(body.input[2].output).timed_out, false)
+  assert.equal(body.input[3].author, '/root/a')
+  assert.equal(body.input[3].content[1].encrypted_content, own)
+  assert.equal(onProvider(body, recent), undefined)
+})
+
+test('New sessions mask keys inside a sentence and leave ordinary identifiers alone', () => {
+  const run = output => {
+    const body = {input: [{type: 'function_call_output', output}]}
+    const changed = onProvider(body, recent)
+    assert.equal(onProvider(body, recent), undefined, output)
+    return changed ? body.input[0].output : output
+  }
+  for (const output of [
+    vendorKey, 'call it with ' + vendorKey + ' today', JSON.stringify({note: 'here\n' + vendorKey}),
+    'call it with api_key=' + plainKey + ' today', 'the API Key: ' + plainKey + '.', '测试密钥是 ' + plainKey + ' ，别外传', '秘钥：' + plainKey + ' 在此',
+    'token is ' + plainKey, 'GET /v1?page=2&api_key=' + plainKey,
+    'set OPENAI_TOKEN=' + plainKey + ' first', 'with accessToken: "' + plainKey + '" here'
+  ]) assert.ok(!run(output).includes(vendorKey) && !run(output).includes(plainKey), output)
+  assert.ok(run('the API Key: ' + plainKey + '.').endsWith('.'))
+  for (const output of [
+    'commit 3f2a9c1d8e7b6a5f4c3d2e1f0a9b8c7d6e5f4a3b', 'the token is 3f2a9c1d8e7b6a5f4c3d2e1f0a9b8c7d6e5f4a3b',
+    'request token: 123e4567-e89b-12d3-a456-426614174000', 'the secret: src/config2/v3/loader.ts',
+    'const token = getSha256TokenValue(input2)', 'read token: config.oauth2.clientV2Value',
+    'the secret is refresh_token_provider_v2', 'if (token==expectedSessionValue2x3) retry()',
+    'class="sk-loading-spinner-animation-2"', 'the task-' + plainKey + ' job', 'max_tokens: 4096000000000000',
+    'Version=4.0.0.0, PublicKeyToken=' + plainKey, 'nextPageToken: ' + plainKey
+  ]) assert.equal(run(output), output)
+})
+
+test('Threads from before the inline rules keep their bytes, and a child follows its root', () => {
+  const input = () => [notification({completed: listing}), agentMessage(vendorKey),
+    {type: 'function_call_output', output: 'call it with api_key=' + plainKey}]
+  const keeps = (extra, ctx) => {
+    const body = {...extra, input: input()}
+    assert.equal(onProvider(body, ctx), undefined)
+    assert.deepEqual(body.input, input())
+  }
+  keeps({}, {...recent, session: between})
+  // Codex names the root in prompt_cache_key and the session header of a child.
+  const child = {session_id: between, thread_id: recent.session}
+  keeps({prompt_cache_key: between, client_metadata: child}, {...recent, session: between})
+  keeps({prompt_cache_key: recent.session}, {...recent, session: between})
+  keeps({prompt_cache_key: between}, recent)
+})

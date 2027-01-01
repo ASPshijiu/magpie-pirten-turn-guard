@@ -2,13 +2,13 @@
 // 避免准备线程的进程直接执行交接，也不向当前窗口发送按键。
 import {execFile} from 'node:child_process'
 import {createReadStream,existsSync} from 'node:fs'
-import {lstat,readFile} from 'node:fs/promises'
+import {lstat,readFile,readdir,writeFile} from 'node:fs/promises'
 import {createInterface} from 'node:readline'
 import path from 'node:path'
 import {promisify} from 'node:util'
 import {lookupThread} from './belay-sync.mjs'
 import {branchPrompt,findRollout,handoffError,sessionId,sourceSnapshot,surfaceFile} from './handoff.mjs'
-import {prepareSuccessor,successorFor,withServer} from './successor.mjs'
+import {handoffStarted,successorFor,withServer,withdrawHandoff} from './successor.mjs'
 
 const run=promisify(execFile)
 const origins=new Set(['Codex Desktop','codex_work_desktop','pirten_guard'])
@@ -75,9 +75,9 @@ export function createMacDesktop(home,{codex=macCodex(),server=withServer,open=o
     const check=rpc=>inspect(rpc,source,cwd,proof,turn.turn_id)
     const original=await use(check)
     if (!original || !await options.current()) return 'desktop-source-changed'
-    const desktop={modelProvider,projectId:original.projectId,askBranch:options.askBranch,current:options.current}
-    const next=await successorFor(home,{turn,brief,prompt,surface:'desktop'},codex,
-      (cmd,root,args)=>prepareSuccessor(cmd,root,{...args,desktop},(bin,_env,work)=>server(bin,env,work)))
+    const desktop={modelProvider,provider:options.provider,projectId:original.projectId,askBranch:options.askBranch,current:options.current}
+    const next=await successorFor(home,{turn,brief,prompt,surface:'desktop',desktop,current:options.current},codex,
+      (bin,_env,work)=>server(bin,env,work))
     const reader=next.thread
     if (next.started) return 'already-continued'
     if (source===reader || !sessionId.test(reader)) return 'desktop-invalid-target'
@@ -96,12 +96,17 @@ export function createMacDesktop(home,{codex=macCodex(),server=withServer,open=o
         return item.clientUserMessageId===key && item.input?.length===1 && item.input[0].type==='text' && item.input[0].text===text
       })
     })
-    if (!ready) return 'desktop-queue-changed'
-    return launch(home,brief,reader,{current:options.current,active:options.active,opened:()=>locked(reader),claim(){
+    if (!ready) {
+      if (!next.confirming) await next.cancel()
+      return next.confirming ? 'desktop-unconfirmed' : 'desktop-queue-changed'
+    }
+    const status = await launch(home,brief,reader,{current:options.current,active:options.active,opened:()=>locked(reader),claim(){
       if (!options.claimTab()) return false
       options.onHandoff(reader,undefined,proof)
       return true
     }},id=>open(id,codex),pause)
+    if (status==='session-changed') await next.cancel()
+    return status
   }
 
   async function archive(ticket,active) {
@@ -148,5 +153,26 @@ export function createMacDesktop(home,{codex=macCodex(),server=withServer,open=o
       })
     } catch {return sent?'desktop-archive-unconfirmed':skip}
   }
-  return {start,archive}
+  async function withdraw(keep) {
+    const root=path.join(home,'pirten-handoff')
+    if (!codex || !existsSync(root)) return
+    for (const entry of await readdir(root,{withFileTypes:true})) {
+      const source=entry.name
+      if (!entry.isDirectory() || !sessionId.test(source)) continue
+      const saved=path.join(root,source,'successor.json')
+      if (!existsSync(saved)) continue
+      try {
+        const record=JSON.parse(await readFile(saved,'utf8'))
+        const reader=record.thread
+        if (!record.macProvider || keep(record.macProvider) || !sessionId.test(reader) || reader===source || record.cancelled) continue
+        const meta=JSON.parse(await readFile(surfaceFile(home,reader),'utf8'))
+        if (meta.source!==source || meta.surface!=='desktop' || await handoffStarted(home,reader,source)) continue
+        await withdrawHandoff(codex,home,reader,source,(_bin,_env,work)=>use(work))
+        await writeFile(saved,JSON.stringify({...record,cancelled:true}),{mode:0o600})
+      } catch (error) {
+        if (error.code!=='ENOENT') console.warn('[pirten-handoff]',source.slice(0,8),'withdraw-failed')
+      }
+    }
+  }
+  return {start,archive,withdraw}
 }

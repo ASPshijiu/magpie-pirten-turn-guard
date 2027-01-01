@@ -11,6 +11,10 @@ const assignment = /^([ \t]*(?:[-*+|>][ \t]+)?(?:export[ \t]+|set[ \t]+)?["']?(?
 const sshTarget = /(\b(?:ssh|scp|sftp|rsync)[ \t]+[^\r\n|;&]{0,240}?\b)([a-z0-9_.-]+@[a-z0-9_.-]+)(?=[:\s'"]|$)/gi
 const remote = /^([ \t]*[\w.-]+[ \t]+)(\S+)([ \t]+\((?:fetch|push)\)[ \t]*\r?$)/gim
 const privateKey = /-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?(?:-----END (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----|$)/g
+// Vendor keys anywhere in a line, also right after an escaped \n or \t.
+const bareKey = /(^|\\[nrt]|[^A-Za-z0-9_-])(sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{40,}|glpat-[A-Za-z0-9_-]{20,}|AIza[0-9A-Za-z_-]{35}|(?:AKIA|ASIA)[0-9A-Z]{16}|(?:sk|rk)_live_[0-9A-Za-z]{20,}|xox[abposr]-[0-9A-Za-z-]{10,}|eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})(?![A-Za-z0-9_-])/g
+// A credential name followed by a literal value in the middle of a line.
+const namedValue = /(api[ _-]?key|access[ _-]?key|client[ _-]?secret|secret[ _-]?(?:access[ _-]?)?key|(?:access|refresh|auth|bearer|session)[ _-]?token|passw(?:or)?d|token|secret|pwd|密钥|秘钥|令牌|密码|口令)((?:\\?["'])?[ \t]*(?:[=:：]|是|为|\bis\b)[ \t]*(?:\\?["'\x60])?)([A-Za-z0-9_+\/.-]{16,}={0,2})(?![A-Za-z0-9_+\/.=([-])/gi
 
 // Keep reversible mappings through the normal tool pass. The optional final
 // pass can then omit them from the selected provider's copy only.
@@ -156,11 +160,64 @@ function jsonBlocks(text) {
 // Cheap test before reading anything as JSON.
 const sensitiveWord = /secret|passw|passphrase|pwd|token|api[_-]?key|private[_-]?key|access[_-]?key|client[_-]?secret|connection[_-]?string|database[_-]?url|db[_-]?(?:host|user|url)|ssh[_-]?(?:host|user)|redis|cookie|authori[sz]ation|x-auth|密码|密钥|口令|账号|地址/i
 
+// A vendor prefix alone is not enough: class names can start with sk- too.
+const keyLike = key => !key.startsWith('sk-') ||
+  key.slice(3).split(/[-_]/).some(part => part.length >= 12 && /\d/.test(part))
+
+// Words, identifiers, UUIDs, git object ids and paths are not credentials.
+function secretLike(value) {
+  if (value.length < 16 || !/[A-Za-z]/.test(value) || (value.match(/\d+/g) || []).length < 2) return false
+  if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value)) return false
+  if (/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(value)) return false
+  // A leading dot or slash, or a file extension after a slash, is a path.
+  const slash = value.indexOf('/')
+  if (/^[./]/.test(value) || (slash >= 0 && /\.[a-z0-9]{1,8}$/i.test(value.slice(slash)))) return false
+  if (/^[A-Za-z_]\w{0,39}(?:\.[A-Za-z_]\w{0,39})+$/.test(value)) return false
+  if (/^-?\d+(?:\.\d+)?e[+-]?\d+$/i.test(value)) return false
+  return !value.split(/[_.\/-]/).every(part => /^[A-Za-z]*\d{0,4}$/.test(part))
+}
+
+// token, secret and pwd glued to a word are some other name (PublicKeyToken).
+// An escaped \n or \t before them in serialized text is not a word.
+const generic = /^(?:token|secret|pwd)$/i
+const glued = (text, at) => /[A-Za-z]/.test(text.charAt(at - 1)) && text.charAt(at - 2) !== '\\'
+
+// Literal markers keep the two passes off text that cannot match them.
+const keyMarks = ['sk-', 'ghp_', 'gho_', 'ghu_', 'ghs_', 'ghr_', 'github_pat_', 'glpat-', 'AIza', 'AKIA', 'ASIA', '_live_', 'xox', 'eyJ']
+const nameMark = /key|secret|token|passw|pwd|钥|密码|令牌|口令/i
+
+function maskInline(text) {
+  if (keyMarks.some(mark => text.includes(mark))) {
+    text = text.replace(bareKey, (all, lead, key, at, whole) => {
+      if (!keyLike(key)) return all
+      // \t, \n or \r inside a Windows path is a separator, not an escape.
+      if (lead.length === 2 && /[A-Za-z]:\\[^\s"'<>|]*$/.test(whole.slice(Math.max(0, at - 260), at))) return all
+      // Locale chunks such as sk-SK.1a2b.js are file names.
+      if (key.startsWith('sk-') && /^(?:\.[\w-]+)*\.(?:js|css|map)\b/.test(whole.slice(at + all.length))) return all
+      return lead + hidden
+    })
+  }
+  if (!nameMark.test(text)) return text
+  return text
+    .replace(namedValue, (all, name, sep, value, at, whole) => {
+      if (generic.test(name) && glued(whole, at)) return all
+      if (sep === ':' && whole.charAt(at - 1) === ':') return all // an ARN segment
+      // An unquoted camel-case name before code punctuation is an identifier.
+      if (!/["'`]\s*$/.test(sep) && /^[ \t]*[,;)}\]{=|&<>?]/.test(whole.slice(at + all.length)) &&
+          (value.match(/[A-Z][a-z]{2,}|[a-z]{3,}/g) || []).join('').length >= value.length * 0.65) return all
+      const core = value.replace(/\.+$/, '') // a sentence's full stop stays
+      return secretLike(core) ? name + sep + hidden + value.slice(core.length) : all
+    })
+}
+
+// A git remote listing needs its own lines, which serialized JSON hides.
+const remoteListing = text => text.includes('(fetch)') || text.includes('(push)')
+
 // Tool results of threads started after this release. Structured results are
 // read as JSON even without an authentication header in them.
-function protectStrict(text) {
-  if (!sensitiveWord.test(text)) return text
-  const clean = value => protect(value, true, true)
+function protectStrict(text, inline) {
+  if (!sensitiveWord.test(text) && !(inline && remoteListing(text))) return text
+  const clean = value => protect(value, true, true, inline)
   const whole = maskHeaderJson(text, clean, true)
   if (whole !== undefined) return whole
   let result = '', end = 0
@@ -174,7 +231,7 @@ function protectStrict(text) {
   }
   let out = result + text.slice(end)
   out = out.replace(/^.*[\]}][ \t]*,?[ \t]*\r?$/gm, line => {
-    if (!sensitiveWord.test(line)) return line
+    if (!sensitiveWord.test(line) && !(inline && remoteListing(line))) return line
     // A log prefix can come before the record on the same line.
     const end = line.replace(/[ \t]*,?[ \t]*\r?$/, '').length
     for (let at = 0, tries = 0; at < end && tries < 4; at++) {
@@ -267,35 +324,37 @@ function maskHeaderJson(text, cleanString = maskHeaders, strict = false) {
   }
 }
 
-function protect(text, maskSecrets, strict) {
+function protect(text, maskSecrets, strict, inline) {
   if (typeof text !== 'string' || !text) return text
   if (text.includes('pirten_ref:')) text = text.replace(copiedReference, '[已移除历史引用]')
   if (!maskSecrets) return text
   let out = text.includes('PRIVATE KEY') ? text.replace(privateKey, maskValue) : text
-  out = strict ? protectStrict(out) : maskHeaders(out)
+  // Before reading JSON, so an indented document keeps its lines.
+  if (inline) out = maskInline(out)
+  out = strict ? protectStrict(out, inline) : maskHeaders(out)
   // Keep the closing bracket of a one-line member such as "token": "x"},
   out = out.replace(assignment, strict ? maskMember : maskAssignment)
   if (out.includes('@')) out = out.replace(sshTarget, '$1' + hidden)
   if (out.includes('(fetch)') || out.includes('(push)')) {
     out = out.replace(remote, (_, prefix, url, suffix) => prefix + maskValue(url) + suffix)
   }
-  return out
+  return inline ? maskInline(out) : out
 }
 
 // The same literal may appear in a later assertion without the header name.
 // Native masking may already have replaced the first copy, so hiding the
 // complete script is safer than trying to reconstruct a value from a marker.
-function protectCommand(text) {
+function protectCommand(text, inline) {
   if (headerAssignment.test(text) || headerSetter.test(text)) return maskValue(text)
-  return protect(text, true)
+  return protect(text, true, false, inline)
 }
 
 // Operate on decoded command strings, not on the serialized argument envelope.
-function protectArguments(text, jsonRequired) {
+function protectArguments(text, jsonRequired, inline) {
   if (typeof text !== 'string' || !text) return text
-  const parsed = maskHeaderJson(text, protectCommand)
+  const parsed = maskHeaderJson(text, value => protectCommand(value, inline))
   if (parsed !== undefined) return parsed
-  const next = protectCommand(text)
+  const next = protectCommand(text, inline)
   if (!jsonRequired || next === text) return next
   return JSON.stringify({ redacted: maskValue(text) })
 }
@@ -322,7 +381,7 @@ function childRequest(body, ctx) {
 
 // Codex puts the assignment and the result notification in user-role items.
 // Redact the decoded result, keeping the notification envelope and agent ID.
-function delegatedText(text, child, secrets, strict) {
+function delegatedText(text, child, secrets, strict, inline) {
   if (typeof text !== 'string') return text
   if (strict && secrets && text.includes('<subagent_notification>')) {
     const open = '<subagent_notification>', close = '</subagent_notification>'
@@ -330,11 +389,11 @@ function delegatedText(text, child, secrets, strict) {
     for (let start = text.indexOf(open); start >= 0; start = text.indexOf(open, end)) {
       const stop = text.indexOf(close, start + open.length)
       if (stop < 0) break
-      result += protect(text.slice(end, start), true, true) + open +
-        protect(text.slice(start + open.length, stop), true, true) + close
+      result += protect(text.slice(end, start), true, true, inline) + open +
+        protect(text.slice(start + open.length, stop), true, true, inline) + close
       end = stop + close.length
     }
-    if (end) return result + protect(text.slice(end), true, true)
+    if (end) return result + protect(text.slice(end), true, true, inline)
   }
   const notice = /^(\s*<subagent_notification>\s*)([\s\S]*?)(\s*<\/subagent_notification>\s*)$/.exec(text)
   if (notice) {
@@ -343,7 +402,7 @@ function delegatedText(text, child, secrets, strict) {
     return notice[1] + (result ?? clean(notice[2])) + notice[3]
   }
   if (!child) return text
-  if (strict) return protect(text, secrets, true)
+  if (strict) return protect(text, secrets, true, inline)
   const structured = secrets ? maskHeaderJson(text, value => protect(value, true)) : undefined
   return structured ?? protect(text, secrets)
 }
@@ -408,20 +467,28 @@ function protectMagpieValues(body) {
 // Threads started before this release keep the earlier rewriting, so history
 // already sent for them does not change under the new defaults.
 const earlierDefaultsBefore = Date.UTC(2026, 11, 30, 17)
+// Inline keys and subagent deliveries are masked in threads started after this.
+// Set it to the release time and never move it earlier.
+const inlineRulesFrom = Date.UTC(2026, 11, 31, 7, 30)
 
-// Codex thread ids are UUIDv7; prompt_cache_key carries the thread id.
-function threadOf(body, ctx) {
-  for (const id of [body?.prompt_cache_key, ctx.session]) {
-    if (typeof id === 'string' && /^[a-f0-9]{8}-[a-f0-9]{4}-7[a-f0-9]{3}-/i.test(id)) return id
-  }
+// Codex thread ids are UUIDv7. A subagent request names its root conversation
+// in prompt_cache_key and in the session header, so it follows that thread.
+function threadIds(body, ctx) {
+  return [body?.prompt_cache_key, ctx.session]
+    .filter(id => typeof id === 'string' && /^[a-f0-9]{8}-[a-f0-9]{4}-7[a-f0-9]{3}-/i.test(id))
 }
+
+const startedAt = id => parseInt(id.replace(/-/g, '').slice(0, 12), 16)
 
 export function onProvider(body, ctx) {
   const options = ctx.options || {}
   // "pirten_guard" is this plugin's own app-server client (idle review).
   if (ctx.protocol !== 'responses' || (ctx.agent !== 'codex' && ctx.agent !== 'pirten_guard' && !(ctx.agent === 'belay' && options.belay === true))) return
-  const thread = threadOf(body, ctx)
-  const earlier = !!thread && parseInt(thread.replace(/-/g, '').slice(0, 12), 16) < earlierDefaultsBefore
+  const known = threadIds(body, ctx)
+  const thread = known[0]
+  const earlier = !!thread && startedAt(thread) < earlierDefaultsBefore
+  // Every known id must be recent: a child never switches before its parent.
+  const inline = !!thread && known.every(id => startedAt(id) >= inlineRulesFrom)
   // Tool results originate here and are cleaned before they are first sent, the
   // same way every time. Model output is returned as received unless asked.
   const maskTools = options.protectTools !== false
@@ -441,16 +508,18 @@ export function onProvider(body, ctx) {
   const changed = { results: 0, calls: 0, replies: 0, delegated: 0 }
   // Handoff still removes copied references from results and delegated text.
   const filters = {
-    results: text => protect(text, maskTools, !earlier),
-    calls: (text, field) => protectArguments(text, field === 'arguments'),
-    replies: text => protect(text, true),
-    delegated: text => delegatedText(text, child, maskSubagents, !earlier)
+    results: text => protect(text, maskTools, !earlier, inline),
+    calls: (text, field) => protectArguments(text, field === 'arguments', inline),
+    replies: text => protect(text, true, false, inline),
+    delegated: text => delegatedText(text, child, maskSubagents, !earlier, inline),
+    // Delegated in both directions, so no child check.
+    agent: text => protect(text, maskSubagents, true, inline)
   }
   const clean = (holder, field, kind) => {
     const next = filters[kind](holder[field], field)
     if (next === holder[field]) return
     holder[field] = next
-    changed[kind]++
+    changed[kind === 'agent' ? 'delegated' : kind]++
   }
   const cleanText = (item, field, kind) => {
     const value = item[field]
@@ -463,6 +532,10 @@ export function onProvider(body, ctx) {
     if (!item) continue
     if (item.type === 'function_call_output' || item.type === 'custom_tool_call_output') {
       if (maskTools || handoff) cleanText(item, 'output', 'results')
+    } else if (inline && item.type === 'agent_message') {
+      // Codex multi_agent_v2 delivers tasks and results this way. Sealed parts
+      // are not text parts and stay as they are.
+      if (maskSubagents || handoff) cleanText(item, 'content', 'agent')
     } else if (item.role === 'user') {
       if (maskSubagents || handoff) cleanText(item, 'content', 'delegated')
     } else if (maskCalls && item.type === 'custom_tool_call') {

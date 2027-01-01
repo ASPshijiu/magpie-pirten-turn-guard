@@ -1,0 +1,593 @@
+import { randomUUID } from 'node:crypto'
+import { constants, readFileSync, statSync } from 'node:fs'
+import { open, readdir, rename, unlink, writeFile } from 'node:fs/promises'
+import os from 'node:os'
+import path from 'node:path'
+import { cleanupReadBrief, selectedProviders, sessionId } from './handoff.mjs'
+import { transfer } from './launch.mjs'
+import { finishHandoff } from './codexhost.mjs'
+import { finishBelayDeletion } from './belay.mjs'
+import { createBelaySync } from './belay-sync.mjs'
+import { createMacDesktop,macCodex,openMacThread } from './desktop.mjs'
+import { isStopped,recordStop,supplierStop } from './stop.mjs'
+import { followUsage,pauseUsage,requestKey } from './usage.mjs'
+import { continueSubagents,withdrawSubagents } from './subagent.mjs'
+import { startStatus } from './runtime.mjs'
+
+function logError(error) {
+  const code = error.code || error.message
+  console.warn('[pirten-handoff]', /^[a-zA-Z_-]+$/.test(code) ? code : 'read-error')
+}
+
+// The usage watcher can see an error up to a poll interval after it ended.
+// Count that interval toward the configured delay, not on top of it.
+export function handoffDelay(ended, seconds, now = Date.now()) {
+  const delay = Math.max(1, Math.min(30, Number(seconds) || 1)) * 1000
+  return Math.max(0, delay - Math.max(0, now - ended))
+}
+
+// 只保存已经核实接手轮次、仍在等待命令退出的交接。两种操作不共用文件，
+// 单独的 launch.lock 不能授权归档或删除，也不保存消息、命令或连接凭据。
+export function archiveQueue(home, config = path.join(os.homedir(), '.config', 'magpie', 'plugins.json')) {
+  const root = path.join(home,'pirten-handoff')
+  const suffix = belay => belay ? '.belay-delete-wait.json' : '.archive-wait.json'
+  const file = (source,belay) => path.join(root,source+suffix(belay))
+  function revision() {
+    const info = statSync(config,{throwIfNoEntry:false})
+    return info && [info.ino,info.size,info.mtimeMs].join('/')
+  }
+  async function read(name) {
+    const handle = await open(name,constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
+    try {
+      const info = await handle.stat()
+      if (!info.isFile() || info.size > 32768 || info.uid !== process.getuid() || info.mode & 0o077) throw new Error('archive-record')
+      return JSON.parse(await handle.readFile('utf8'))
+    } finally { await handle.close() }
+  }
+  async function proof(source,reader) {
+    const receipt = await read(path.join(root,source,'launch.lock'))
+    if (receipt.reader !== reader || !/^[0-9a-f]{64}$/.test(receipt.digest)) throw new Error('archive-receipt')
+    return receipt.digest
+  }
+  function validFields(r,awaiting=false) {
+    return sessionId.test(r.source) && sessionId.test(r.reader) && r.reader !== r.source && !r.goal &&
+      [r.sourceTurn,awaiting && (r.desktop || r.belay) ? 'pending' : r.readerTurn,r.provider].every(value=>typeof value === 'string' && value.length) &&
+      typeof r.cwd === 'string' && path.isAbsolute(r.cwd) && Number.isSafeInteger(r.sourceBytes) &&
+      r.sourceBytes > 0 && Number.isFinite(r.sourceMtime) && /^[0-9a-f]{64}$/.test(r.sourceDigest) &&
+      Array.isArray(r.runningCommands) && (awaiting || r.runningCommands.length > 0 || !!r.desktop) &&
+      (!r.desktop || (!r.belay && /^[0-9a-f]{64}$/.test(r.desktop.briefDigest) &&
+        typeof r.desktop.sourceFile==='string' && path.isAbsolute(r.desktop.sourceFile))) &&
+      (r.idleMinutes===undefined || (r.belay && [5,15,30,60].includes(r.idleMinutes))) &&
+      (r.belayAgents===undefined || (r.belay && Array.isArray(r.belayAgents) &&
+        r.belayAgents.every(id=>typeof id==='string' && sessionId.test(id) && id!==r.source))) &&
+      (r.commandTurns===undefined || ((r.belay || r.desktop) && r.commandTurns && typeof r.commandTurns==='object' &&
+        !Array.isArray(r.commandTurns) && Object.entries(r.commandTurns).every(([id,turn])=>
+          r.runningCommands.includes(id) && typeof turn==='string' && /^[\w-]{1,100}$/.test(turn)))) &&
+      r.runningCommands.every(id=>typeof id === 'string' && /^\d+$/.test(id))
+  }
+  async function belayProof(ticket,digest) {
+    const {ws,sourceId,readerId,entryId,entryTurn,sourceFile,kind,briefDigest,endpoint,settings}=ticket.belay
+    const {receiptReader,receiptDigest}=ticket.belay
+    if (receiptReader!==undefined || receiptDigest!==undefined) {
+      if (!sessionId.test(receiptReader) || [ticket.source,ticket.reader].includes(receiptReader) ||
+          await proof(ticket.reader,receiptReader)!==receiptDigest) throw new Error('belay-successor-receipt')
+    }
+    if (!ws || !sourceId || !readerId || !entryId || !Number.isSafeInteger(entryTurn) || !path.isAbsolute(sourceFile) ||
+        !settings?.model || settings.approvals!=='full' || briefDigest!==digest) throw new Error('belay-receipt')
+    const {model,effort,approvals,extended_context,speed}=settings
+    return {ws,sourceId,readerId,entryId,entryTurn,sourceFile,kind,briefDigest,endpoint,receiptReader,receiptDigest,
+      settings:{model,effort,approvals,extended_context,speed}}
+  }
+  const beforeFile=source=>path.join(root,source+'.reader-wait.json')
+  // 尚未取得回执时只登记接手会话，恢复后必须重新读到完整摘要和同轮响应。
+  // 这个记录不授予删除或归档权限，不能用于恢复原生目标。
+  async function save(ticket,awaiting=false) {
+    const {source,sourceTurn,reader,readerTurn,provider,cwd,sourceBytes,sourceMtime,sourceDigest,runningCommands} = ticket
+    const version = revision()
+    if (!version || !validFields(ticket,awaiting) || (ticket.belay ? ticket.archive || !awaiting && !ticket.verifiedReader : !ticket.archive)) {
+      throw new Error('archive-ticket')
+    }
+    const digest = awaiting ? (ticket.belay||ticket.desktop)?.briefDigest : await proof(source,reader)
+    const record = {source,sourceTurn,reader,readerTurn,provider,cwd,sourceBytes,sourceMtime,sourceDigest,runningCommands,version,digest}
+    if (ticket.belay) record.belay = await belayProof(ticket,digest)
+    if (ticket.desktop) {
+      const {sourceFile,originator,modelProvider,model,kind,briefDigest}=ticket.desktop
+      if (briefDigest!==digest) throw new Error('desktop-receipt')
+      record.desktop={sourceFile,originator,modelProvider,model,kind,briefDigest}
+    }
+    if (ticket.idleMinutes) record.idleMinutes=ticket.idleMinutes
+    if (ticket.commandTurns) record.commandTurns = ticket.commandTurns
+    if (ticket.belayAgents) record.belayAgents = ticket.belayAgents
+    if (awaiting) record.expires=ticket.expires
+    await writeFile(awaiting?beforeFile(source):file(source,ticket.belay),JSON.stringify(record),{flag:'wx',mode:0o600})
+    return record
+  }
+  async function forget(source) {
+    if (sessionId.test(source)) await unlink(beforeFile(source)).catch(error=>{if (error.code!=='ENOENT') throw error})
+  }
+  async function awaiting() {
+    const result=[]
+    for (const name of await readdir(root).catch(error=>{if(error.code==='ENOENT')return [];throw error})) {
+      if (!name.endsWith('.reader-wait.json')) continue
+      const id=name.slice(0,-'.reader-wait.json'.length)
+      if (!sessionId.test(id)) continue
+      try {
+        const record=await read(beforeFile(id))
+        if (record.source===id && record.version && record.version===revision() && validFields(record,true) &&
+            record.expires>Date.now() && record.expires<=Date.now()+1200000 &&
+            (!record.belay || !!await belayProof(record,record.digest)) &&
+            (!record.desktop || record.desktop.briefDigest===record.digest)) {
+          result.push(record)
+          continue
+        }
+      } catch(error) { if(error.code!=='ENOENT') logError(error) }
+      await forget(id)
+    }
+    return result
+  }
+  async function valid(record) {
+    return record.version && record.version === revision() && validFields(record) &&
+      (!record.belay || !!await belayProof(record,record.digest)) &&
+      (!record.desktop || record.desktop.briefDigest===record.digest) &&
+      record.digest === await proof(record.source,record.reader)
+  }
+  async function pending() {
+    const jobs=[]
+    for (const name of await readdir(root).catch(error=>{
+      if (error.code === 'ENOENT') return []
+      throw error
+    })) {
+      const belay=name.endsWith(suffix(true))
+      if (!belay && !name.endsWith(suffix(false))) continue
+      const source=name.slice(0,-suffix(belay).length)
+      if (!sessionId.test(source)) continue
+      try {
+        const entry = await read(file(source,belay))
+        if (!!entry.belay===belay && entry.source === source && await valid(entry)) { jobs.push(entry); continue }
+      } catch (error) { if (error.code !== 'ENOENT') logError(error) }
+      await unlink(file(source,belay)).catch(error=>{ if (error.code !== 'ENOENT') logError(error) })
+    }
+    return jobs
+  }
+  // 并发 unlink 在 Mac 上可能多次返回成功。只有能读到自己移走的
+  // 那份等待项的实例才可提交，归档结果不明时也不再重放。
+  async function claim(record) {
+    try {
+      const name = file(record.source,record.belay)
+      const owned = name + '.' + randomUUID()
+      await rename(name,owned)
+      try {
+        return JSON.stringify(await read(owned)) === JSON.stringify(record) && !!await valid(record)
+      } finally { await unlink(owned) }
+    } catch (error) {
+      if (error.code !== 'ENOENT') logError(error)
+      return false
+    }
+  }
+  return {save,pending,claim,awaiting,forget,remember:ticket=>save(ticket,true),current:record=>record.version === revision()}
+}
+
+// 等待期间即使没有新请求，也要以本机插件当前的显式授权为准。
+function liveBelayOptions() {
+  const spec=path.join(os.homedir(),'.local/share/magpie-pirten-codexhost')
+  const file=path.join(os.homedir(),'.config/magpie/plugins.json')
+  try {
+    const plugin=JSON.parse(readFileSync(file,'utf8')).plugins.find(p=>p.spec===spec)
+    const options=plugin?.options
+    if (!plugin?.off && options?.enabled!==false && options?.belay===true) return options
+  } catch (error) {
+    logError(error)
+  }
+}
+
+function belayDeleteEnabled(provider) {
+  const options=liveBelayOptions()
+  return options?.deleteBelayOriginal===true && selectedProviders(options).has(provider)
+}
+
+export function createGuard({ home, usage, platform, launch, finish = finishHandoff, connect, queue, belayConnect, macDesktop,
+  durable=false, childLaunch=continueSubagents, verifyDelete = belayDeleteEnabled, startSync = createBelaySync,
+  verifyIdle = minutes => liveBelayOptions()?.belayIdleMinutes===minutes }) {
+  const target = platform==='darwin' ? 'codexhost' : undefined
+  let timer, current, settings, read, inFlight, watcher, refreshStatus
+  const observed={}
+  const children = new Map()
+  function observe(client,delivery) {
+    if (client) observed.client=client
+    observed.delivery=delivery
+    refreshStatus?.()
+  }
+  let seenBelay=false, paused=false
+  let sync,nextSync=0
+  const pending = new Map()
+  const running = new Map()
+  const checked = new Set()
+  const cleaning = new Map()
+  // 恢复期间原对话一旦有新请求，尚未读出的等待项也必须撤销。
+  let resuming
+  const handoffs = new Map()
+  function cancelHandoff(id) {
+    const ticket=handoffs.get(id)
+    handoffs.delete(id)
+    if (durable && ticket && !ticket.goal) void Promise.resolve(ticket.saving).then(()=>queue?.forget?.(id)).catch(logError)
+  }
+
+  async function received(receipt, pendingRecord) {
+    const ticket = handoffs.get(receipt.source)
+    if (!ticket || ticket.checking || ticket.reader !== receipt.reader ||
+        ticket.cwd !== receipt.cwd || ticket.sourceBytes !== receipt.sourceBytes) return
+    if (ticket.belay) {
+      if (!receipt.belayDigest || receipt.belayDigest !== ticket.belay.briefDigest || !receipt.readerTurn) return
+      ticket.readerTurn = receipt.readerTurn
+      if (ticket.idleMinutes) ticket.allowIdleClose=()=>active() &&
+        settings.idleMinutes===ticket.idleMinutes && verifyIdle(ticket.idleMinutes)
+    } else if (ticket.desktop) {
+      if (!receipt.readerTurn || !receipt.desktopDigest || receipt.desktopDigest!==ticket.desktop.briefDigest) return
+      ticket.readerTurn=receipt.readerTurn
+    } else if (receipt.belayDigest || receipt.desktopDigest || ticket.readerTurn !== receipt.readerTurn) return
+    ticket.checking = true
+    if (durable && !pendingRecord && !ticket.goal) {
+      await ticket.saving
+      await queue?.forget?.(ticket.source)
+    }
+    const active = () => handoffs.get(ticket.source) === ticket && Date.now() < ticket.expires &&
+      settings.enabled && (!ticket.desktop || settings.desktop) && settings.providers.has(ticket.provider) && (!pendingRecord || queue.current(pendingRecord)) &&
+      (ticket.belay ? settings.deleteBelayOriginal && verifyDelete(ticket.provider) :
+        ticket.goal ? settings.continueGoal : ticket.archive && settings.archiveOriginal)
+    if (!ticket.goal && (ticket.archive || ticket.belay)) {
+      // 20 分钟只限制取得收据的时间，收到后可以在本地等待命令退出。
+      let waitingHost=false
+      ticket.waitForCommands = async stage => {
+        if (ticket.expires !== Infinity) {
+          ticket.expires = Infinity
+          if (queue && !pendingRecord) pendingRecord = await queue.save(ticket).catch(error=>{
+            logError(error)
+            throw error
+          })
+          console.info('[pirten-handoff]',ticket.source.slice(0,8),ticket.belay ? 'belay-delete-waiting' :
+            stage==='desktop' ? 'desktop-waiting-writer' : 'archive-waiting-commands')
+        }
+        if (stage==='host' && !waitingHost) {
+          waitingHost=true
+          console.info('[pirten-handoff]',ticket.source.slice(0,8),'belay-delete-waiting-host')
+        }
+        return new Promise(resolve => setTimeout(resolve,5000).unref?.())
+      }
+      const claim = async () => {
+        if (!pendingRecord) return true
+        const record = pendingRecord
+        pendingRecord = undefined
+        return queue.claim(record)
+      }
+      if (ticket.belay) ticket.claimDelete = claim
+      else ticket.claimArchive = claim
+    }
+    try {
+      const status = ticket.belay ? await finishBelayDeletion(home,ticket,active,belayConnect) :
+        ticket.desktop ? await (macDesktop || createMacDesktop(home)).archive(ticket,active) :
+        active() ? await finish(home, ticket, active, undefined, connect) : 'handoff-stopped'
+      if (status==='belay-deleted') sync?.removed(ticket)
+      console.info('[pirten-handoff]', ticket.source.slice(0, 8), status)
+    } finally {
+      if (pendingRecord) await queue.claim(pendingRecord)
+      if (handoffs.get(ticket.source) === ticket) handoffs.delete(ticket.source)
+    }
+  }
+
+  async function restore(interrupted) {
+    for (const record of await queue.pending()) {
+      if (interrupted !== resuming) return
+      const permitted = record.belay ? settings.deleteBelayOriginal && verifyDelete(record.provider) : settings.archiveOriginal
+      if (interrupted.has(record.source) || !permitted || !settings.providers.has(record.provider)) {
+        await queue.claim(record)
+        continue
+      }
+      if (handoffs.has(record.source) || running.has(record.source) || pending.has(record.source)) continue
+      handoffs.set(record.source,{...record,verifiedReader:true,archive:!record.belay,expires:Date.now()+1200000})
+      console.info('[pirten-handoff]',record.source.slice(0,8),record.belay ? 'belay-delete-resumed' : 'archive-resumed')
+      void received(record.belay ? {...record,belayDigest:record.digest} :
+        record.desktop ? {...record,desktopDigest:record.digest} : record,record).catch(logError)
+    }
+    if (!durable || !queue.awaiting) return
+    for (const record of await queue.awaiting()) {
+      if (interrupted!==resuming) return
+      if (interrupted.has(record.source) || !settings.providers.has(record.provider) ||
+          (record.belay ? !settings.deleteBelayOriginal : !settings.archiveOriginal || record.desktop && !settings.desktop)) {
+        await queue.forget(record.source)
+        continue
+      }
+      if (handoffs.has(record.source)) continue
+      handoffs.set(record.source,{...record,archive:!record.belay})
+      console.info('[pirten-handoff]',record.source.slice(0,8),'receipt-resumed')
+      scheduleCleanup(record.reader,record.belay?'belay':record.desktop?'desktop':'codexhost')
+    }
+  }
+
+  function scheduleCleanup(reader,client) {
+    if (checked.has(reader) || cleaning.has(reader)) return
+    // The gateway can finish slightly before Codex flushes its usage record.
+    const task = setTimeout(async () => {
+      try {
+        // 不让长时间运行的构建或模拟器占住接手对话的文件流。
+        if (client==='codexhost' && settings.desktop && statSync(path.join(home,'pirten-handoff','successors',reader+'.json'),{throwIfNoEntry:false})?.isFile()) client='desktop'
+        const result = await cleanupReadBrief(home, reader, client, receipt => {
+          void received(receipt).catch(logError)
+        })
+        if (result !== 'waiting') {
+          if (checked.size >= 256) checked.delete(checked.values().next().value)
+          checked.add(reader)
+        }
+      } catch (error) {
+        if (error.code !== 'ENOENT') logError(error)
+      } finally {
+        cleaning.delete(reader)
+      }
+    }, 1500)
+    cleaning.set(reader, task)
+  }
+
+  function scheduleChild(request,origin) {
+    const key=requestKey(request)
+    if (children.has(key)) return
+    const controller=new AbortController()
+    children.set(key,controller)
+    const allowed=async()=>!controller.signal.aborted && settings.enabled && settings.children &&
+      settings.providers.has(request.provider) && (!settings.stopOnRejection || !await isStopped(home,settings.resumeAfterStop))
+    const run=async()=>{
+      let retry=false
+      try {
+        if (!await allowed()) return
+        const codex=macCodex()
+        const status=await childLaunch(home,request,{codex,allowed,signal:controller.signal,
+          desktop:thread=>openMacThread(thread,codex),mac:settings,belayConnect,connect})
+        console.info('[pirten-handoff]',request.id.slice(0,8),status)
+        retry=status==='subagent-waiting' || status==='app-server-failed'
+      } catch (error) { logError(error) }
+      finally {
+        children.delete(key)
+        if (retry && !controller.signal.aborted && (request.retry||0)<3) scheduleChild({...request,retry:(request.retry||0)+1},origin)
+        else origin.complete(request)
+      }
+    }
+    setTimeout(run,request.retry ? request.retry*5000 : handoffDelay(request.ended,settings.delaySeconds)).unref?.()
+  }
+
+  function schedule(request) {
+    const origin=watcher
+    if (request.child) return scheduleChild(request,origin)
+    if (!settings.enabled || !settings.providers.has(request.provider)) return
+    const belay = request.target === 'belay'
+    const deleteRequested = belay && settings.deleteBelayOriginal
+    const minutes=deleteRequested && settings.idleMinutes
+    const prior = running.get(request.id)
+    if (prior && prior.ended >= request.ended) return origin.complete(request)
+    if (prior) prior.cancelled = true
+    const old=pending.get(request.id)
+    if (old) { clearTimeout(old.timer); old.complete() }
+    const job = { ended:request.ended,belay,cancelled:false,complete:()=>origin.complete(request) }
+    job.timer = setTimeout(async () => {
+      // Wait for the previous turn to release its launch.lock. A second 400
+      // from a real follow-up must not be lost as a duplicate.
+      if (prior?.done) await prior.done.catch(() => {}) // logged by the original job
+      if (pending.get(request.id) !== job) return
+      pending.delete(request.id)
+      if (!settings.enabled || !settings.providers.has(request.provider)) return job.complete()
+      job.archive = !belay && settings.archiveOriginal
+      job.goal = !belay && settings.continueGoal
+      job.deleteBelayOriginal = deleteRequested && settings.deleteBelayOriginal
+      running.set(request.id, job)
+      let retry=false
+      try {
+        if (settings.stopOnRejection && await isStopped(home, settings.resumeAfterStop)) {
+          console.info('[pirten-handoff]', request.id.slice(0, 8), 'stopped-after-rejection')
+          return
+        }
+        job.done = transfer(home, { ...request, belayConnect, desktop:settings.desktop,macDesktop,onSurface:client=>observe(client), askBranch: settings.askBranch,
+          continueGoal: job.goal, deleteBelayOriginal: job.deleteBelayOriginal,
+          onHandoff: ticket => {
+            const archive = job.archive && settings.archiveOriginal
+            const wanted = belay ? ticket.belay && job.deleteBelayOriginal && settings.deleteBelayOriginal :
+              ticket.goal ? job.goal && settings.continueGoal : archive
+            if (!job.cancelled && wanted) {
+              const task={...ticket,archive,expires:Date.now()+1200000,
+                ...(minutes && minutes===settings.idleMinutes ? {idleMinutes:minutes} : {})}
+              handoffs.set(request.id,task)
+              if (durable && !task.goal && queue?.remember) task.saving=queue.remember(task).catch(logError)
+            }
+          },
+          active: agents => !job.cancelled && (!job.checkParent || !!agents?.length) &&
+            settings.enabled && settings.providers.has(request.provider) }, launch, connect)
+        const status = await job.done
+        retry = ['codexhost-unavailable','belay-unavailable','desktop-unconfirmed'].includes(status)
+        observe(undefined,status)
+        console.info('[pirten-handoff]', request.id.slice(0, 8), status)
+      } catch (error) {
+        logError(error)
+        observe(undefined,error.message==='app-server-profile'?'app-server-profile':'app-server-failed')
+        retry = ['app-server-closed','app-server-timeout','app-server-refused','app-server-missing','EBUSY'].includes(error.message || error.code)
+      } finally {
+        if (running.get(request.id) === job) running.delete(request.id)
+        if (retry && !job.cancelled && origin===watcher && (request.retry||0)<3 && !pending.has(request.id)) {
+          schedule({...request,retry:(request.retry||0)+1})
+        } else job.complete()
+      }
+    }, request.retry ? 5000*request.retry : handoffDelay(request.ended, settings.delaySeconds))
+    pending.set(request.id, job)
+  }
+
+  function cancelQueued(keep=()=>false,keepDesktop=keep) {
+    for (const child of children.values()) child.abort()
+    if (!durable) return
+    void withdrawSubagents(home,macCodex,keep).catch(logError)
+    void (macDesktop || createMacDesktop(home)).withdraw?.(keepDesktop).catch(logError)
+  }
+
+  async function judge(row) {
+    const restriction=supplierStop(row,settings.providers,settings.resumeAfterStop,settings)
+    if (!restriction) return
+    if (!settings.stopOnRejection) return true
+    for (const job of pending.values()) {clearTimeout(job.timer);job.complete()}
+    pending.clear()
+    for (const job of running.values()) job.cancelled=true
+    if (!await isStopped(home,settings.resumeAfterStop)) {
+      await recordStop(home,restriction)
+      cancelQueued()
+      refreshStatus?.()
+      console.warn('[pirten-handoff]',restriction.session.slice(0,8),'stopped-after-rejection',restriction.category)
+    }
+    return true
+  }
+
+  function stop() {
+    watcher=undefined
+    for (const child of children.values()) child.abort()
+    sync=undefined
+    nextSync=0
+    resuming = undefined
+    current = undefined
+    read = undefined
+    clearInterval(timer)
+    timer = undefined
+    for (const job of pending.values()) clearTimeout(job.timer)
+    pending.clear()
+    for (const job of running.values()) job.cancelled = true
+    for (const task of cleaning.values()) clearTimeout(task)
+    cleaning.clear()
+    handoffs.clear()
+  }
+
+  function onRequest(_body, ctx) {
+    const belay = target === 'codexhost' && ctx.options?.belay === true
+    if (!target || ctx.protocol !== 'responses') return
+    const prepared = target==='codexhost' && ctx.options?.desktop===true && ctx.agent==='pirten_guard'
+    if (ctx.agent && ctx.agent !== 'codex' && !prepared && !(ctx.agent === 'belay' && target === 'codexhost' && (belay || timer))) return
+    if (!belay) seenBelay=false
+    if (belay && !seenBelay && ctx.agent === 'belay' && sessionId.test(ctx.session) && ctx.options?.enabled !== false) {
+      seenBelay=true
+      console.info('[pirten-handoff]', 'belay-request-seen')
+    }
+    // Belay 的子任务沿用主会话编号，入口请求未必带有 kind。仅当日志能证明
+    // 本轮启动过子任务时才继续核实原失败轮次。用户新消息仍会使记录或客户端检查失败。
+    if (ctx.session && !ctx.kind) {
+      resuming?.add(ctx.session)
+      const checkParent = belay && ctx.agent==='belay'
+      const waiting = pending.get(ctx.session)
+      if (checkParent && waiting?.belay) waiting.checkParent = true
+      else if (waiting) {
+        clearTimeout(waiting.timer)
+        waiting.complete()
+        pending.delete(ctx.session)
+      }
+      if (!checkParent || !handoffs.get(ctx.session)?.belayAgents?.length) cancelHandoff(ctx.session)
+      const job = running.get(ctx.session)
+      if (checkParent && job?.belay) job.checkParent = true
+      else if (job) job.cancelled = true
+    }
+    const providers = selectedProviders(ctx.options)
+    settings = {
+      providers,
+      enabled: ctx.options?.enabled !== false,
+      desktop: target==='codexhost' && ctx.options?.desktop===true,
+      delaySeconds: ctx.options?.delaySeconds,
+      belay,children:ctx.options?.continueSubagents===true,
+      stopOnRejection: ctx.options?.stopOnRejection !== false,
+      resumeAfterStop: ctx.options?.resumeAfterStop,
+      askBranch: ctx.options?.askBranch === true,
+      deleteBelayOriginal: belay && ctx.options?.deleteBelayOriginal === true,
+      idleMinutes: [5,15,30,60].includes(ctx.options?.belayIdleMinutes) ? ctx.options.belayIdleMinutes : 0,
+      continueGoal: target === 'codexhost' && ctx.options?.continueGoal === true,
+      archiveOriginal: target === 'codexhost' && ctx.options?.archiveOriginal === true
+    }
+    for (const [id,ticket] of handoffs) {
+      if (ticket.belay) {
+        if (!settings.deleteBelayOriginal) handoffs.delete(id)
+        continue
+      }
+      if (!settings.archiveOriginal) ticket.archive = false
+      if (ticket.goal ? !settings.continueGoal : !ticket.archive) handoffs.delete(id)
+    }
+    for (const job of running.values()) {
+      if (!settings.deleteBelayOriginal) job.deleteBelayOriginal = false
+      if (!settings.archiveOriginal) job.archive = false
+      if (job.goal && !settings.continueGoal) job.cancelled = true
+    }
+    if (!providers.size || !settings.enabled) {
+      stop()
+      if (paused) return
+      paused=true
+      if (durable) {
+        // Serialize with any in-progress cursor write. A plain reload or
+        // dispose keeps the pending queue so it can resume after a crash.
+        const reset=Promise.resolve(inFlight).then(()=>pauseUsage(home)).catch(error=>{
+          paused=false
+          logError(error)
+        }).finally(()=>{if (inFlight===reset) inFlight=undefined})
+        inFlight=reset
+      }
+      cancelQueued()
+      refreshStatus?.()
+      return
+    }
+    paused=false
+    const archiveClosed=belay && ctx.options.archiveClosedBelay===true
+    const key = JSON.stringify([belay,archiveClosed,settings.desktop,settings.children,...providers])
+    if (timer && current === key) return
+    stop()
+    current = key
+    cancelQueued(provider=>providers.has(provider) && settings.children,provider=>providers.has(provider) && settings.desktop)
+
+    try {
+      if (archiveClosed) {
+        sync=startSync(home,()=>current===key && liveBelayOptions()?.archiveClosedBelay===true)
+        void sync.poll().catch(logError)
+        console.info('[pirten-handoff]','belay-codex-sync-on')
+      }
+      const deliver = fn => (...args) => { if (key === current) fn(...args) }
+      const tail=watcher=followUsage(usage,deliver(schedule),deliver(scheduleCleanup),judge,home,
+        {durable,mac:{...settings,strict:!durable}})
+      read=()=>tail(Date.now(),settings.providers,Number(settings.resumeAfterStop)||0)
+      if (queue) {
+        const interrupted = resuming = new Set(ctx.kind ? [] : [ctx.session])
+        void restore(interrupted).catch(logError).finally(()=>{
+          if (resuming === interrupted) resuming = undefined
+        })
+      }
+      console.info('[pirten-handoff]', 'codexhost-ready', 'external-client', 'compact-guard', 'async-questions', 'deferred-archive',
+        belay ? 'belay-on' : 'belay-off', settings.desktop ? 'desktop-on' : 'desktop-off',
+        settings.deleteBelayOriginal ? 'belay-delete-on' : 'belay-delete-off',
+        settings.continueGoal ? 'goal-on' : 'goal-off',
+        settings.archiveOriginal ? 'archive-on' : 'archive-off',
+        settings.children ? 'subagent-on' : 'subagent-off')
+      timer = setInterval(poll, 1000)
+      timer.unref?.()
+    } catch (error) {
+      stop()
+      logError(error)
+    }
+  }
+
+  function poll() {
+    if (sync && Date.now()>=nextSync) {
+      nextSync=Date.now()+5000
+      void sync.poll().catch(logError)
+    }
+    if (!read || inFlight) return inFlight
+    for (const [id,ticket] of handoffs) {
+      if (Date.now()>=ticket.expires) cancelHandoff(id)
+      else if (durable && !ticket.checking && Date.now()>=(ticket.nextCheck||0)) {
+        ticket.nextCheck=Date.now()+15000
+        scheduleCleanup(ticket.reader,ticket.belay?'belay':ticket.desktop?'desktop':'codexhost')
+      }
+    }
+    const scan=read().catch(logError).finally(()=>{if (inFlight===scan) inFlight=undefined})
+    return inFlight=scan
+  }
+
+  function start(options) {
+    refreshStatus??=startStatus(home,()=>Boolean(timer),observed)
+    onRequest(null,{protocol:'responses',kind:'startup',options})
+    refreshStatus()
+    return poll()
+  }
+  return {onRequest,poll,start,dispose:stop}
+}

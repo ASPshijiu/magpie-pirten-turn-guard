@@ -50,7 +50,8 @@ const knownBuilds = new Set([
   'b65c5e0c0e809a48b23ec23edf71c7a4012251f00d308b7ed56985e89e495e32',
   '545d66adbb72720591c387a6eae84d3cb8fe23c98e591f45116465848eb6d509',
   '8a3593f8f12bb63dc055b70c888e78719d06655506fd52debfd50eff6e553723',
-  'd0051747f5dee05996a12578f9912713940a7fd91faa9af17eab8fc901bab914'
+  'd0051747f5dee05996a12578f9912713940a7fd91faa9af17eab8fc901bab914',
+  '98a8c91513f5cff7aae2ceb0c1e4274d5b2bc07db1d0afa91b7a4489f5a2a6a7'
 ])
 async function upgradeKnownBuild(pkg) {
   const files = ['package.json', ...pkg.files]
@@ -63,7 +64,7 @@ async function upgradeKnownBuild(pkg) {
       if (error.code !== 'ENOENT') throw error
     })
     // 旧版清单不含新增模块，校验原有全部文件后才添加新模块。
-    if (!info && ['belay.mjs','belay-sync.mjs','successor.mjs','stop.mjs','idle_review.py','desktop.mjs'].includes(name) && updates.length) {
+    if (!info && ['belay.mjs','belay-sync.mjs','successor.mjs','stop.mjs','idle_review.py','desktop.mjs','runtime.mjs','usage.mjs','subagent.mjs','mac-guard.mjs','LICENSE'].includes(name) && updates.length) {
       updates.unshift({file,next:await readFile(path.join(source,name))})
       continue
     }

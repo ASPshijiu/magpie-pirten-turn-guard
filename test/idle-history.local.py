@@ -15,6 +15,16 @@ file = Path.home() / ".config" / "magpie" / "usage.jsonl"
 rows = [r for r in review.records(file) if r.get("kind") == "collab_spawn"
         and r.get("status") == 200 and r.get("response_id")]
 assert rows, "missing local subagent history"
+guard = [r for source in [file, *sorted((file.parent / "usage-archive").glob("*.jsonl*"))]
+         for r in review.gateway_rows(source) if r.get("agent") == "pirten_guard" and
+         r.get("status") == 200 and r.get("response_id") and not r.get("kind") and
+         r.get("ep") == "/v1/responses" and r.get("t", "").startswith("2026-12-30T20:56:")]
+assert len(guard) >= 3, "missing Dec 30 idle review replies"
+guard_index = review.usage_index(guard)
+for row in guard:
+    entry = guard_index.get(row["response_id"])
+    assert entry and entry[:2] == (row["session"], row["provider"]), "review reply lost"
+print("matched recorded guard replies:", len(guard_index))
 providers = {row["provider"] for row in rows}
 index = review.usage_index(rows, providers)
 combined = {row["response_id"]:row["provider"] for row in rows}

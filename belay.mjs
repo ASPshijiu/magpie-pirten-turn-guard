@@ -111,6 +111,22 @@ function eligible(session,turn) {
     !session.questions?.length && !session.approvals?.length && !session.compacting_since
 }
 
+// 子代理通知只交给刚完成该轮的同一个独立会话。Belay 没有可撤回的原生队列，
+// 因此等到会话空闲、确认轮次及权限后才发送。发送结果不明时由调用方停止重发。
+export async function notifyBelayParent(id,turn,text,allowed,connect=belayChannel) {
+  const client=await connect()
+  const found=await locate(client,id)
+  if (!found) return false
+  const {ws,session}=found
+  if (!eligible(session,turn) || session.status!=='idle' || session.last_turn?.status!=='completed') return false
+  const entries=await client.entries(ws,session.id)
+  const last=entries.at(-1),user=entries.findLast(e=>e.body?.type==='user')
+  if (last?.body?.type!=='turn' || last.body.status!=='completed' || user?.turn!==last.turn ||
+      user.body.provider_turn!==turn.turn_id || !await allowed()) return false
+  const sent=await client.send(ws,session.id,text)
+  return !!sent?.id && sent.session_id===session.id && sent.body?.type==='user' && sent.body.text===text
+}
+
 function sameSettings(a,b) {
   return a.endpoint===b.endpoint && ['model','effort','approvals','extended_context','speed'].every(k=>a.settings[k]===b.settings[k])
 }

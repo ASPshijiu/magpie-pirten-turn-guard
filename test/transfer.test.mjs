@@ -1,12 +1,15 @@
+import { fresh } from '../usage.mjs'
 import { spawnSync } from 'node:child_process'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { appendFile, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
-import { branchPrompt, candidate, cleanupReadBrief, promptFor } from '../handoff.mjs'
-import { followUsage, handoffDelay } from '../pirten.hooks.mjs'
-import { helperResult, launchHandoff, launchPending, recoverFocus, recoverWaiting, transfer } from '../launch.mjs'
+import { branchPrompt, candidate, cleanupReadBrief, promptFor, readHandoff } from '../handoff.mjs'
+import { followUsage, handoffDelay, rescan } from '../pirten.hooks.mjs'
+import { childCandidate } from '../subagent.mjs'
+import { isStopped } from '../stop.mjs'
+import { helperResult, launchHandoff, launchPending, recoverFocus, recoverWaiting, transfer, withdrawPending } from '../launch.mjs'
 
 const time = new Date(2026, 0, 1, 12)
 const stamp = time.getTime().toString(16).padStart(12, '0')
@@ -54,7 +57,7 @@ test('Only recent local Codex rejections from the selected supplier qualify', ()
   assert.equal(candidate(row, +time), undefined)
   assert.equal(candidate(row, +time, ''), undefined)
   assert.equal(candidate(row, +time, '我的供应商'), undefined)
-  for (const patch of [{agent:'other'}, {provider:'other'}, {status:200}, {upstream_status:429},
+  for (const patch of [{agent:'other'}, {provider:'other'}, {status:200}, {upstream_status:429}, {err_type:'agent_canceled'},
     {ep:'/v1/responses/compact'}, {session:'invalid'}, {client_ip:'192.0.2.1'}, {native_session:'child'}]) {
     assert.equal(candidate({...row, ...patch}, +time, row.provider), undefined)
   }
@@ -87,6 +90,37 @@ test('Start at EOF, handle split writes, ignore success and malformed records', 
   assert.deepEqual(found, [event])
 })
 
+test('brief cleanup follows local Codex replies across providers without reporting supplier activity', async t => {
+  const {home} = await fixture(t)
+  const file = path.join(home, 'usage.jsonl')
+  await writeFile(file, '')
+  const seen = []
+  const read = followUsage(file, () => assert.fail('unexpected launch'), (...args) => seen.push(args))
+  const replies = [{provider:'other'}, {kind:'collab_spawn'}, {agent:'pirten_guard'},
+    {ep:'/v1/responses/compact'}, {req:'group/coding'}, {client_ip:'192.0.2.1'}]
+  await appendFile(file, replies.map(patch => JSON.stringify({...row, status:200, upstream_status:200, ...patch}) + '\n').join(''))
+  await read(+time, new Set(['pirten']))
+  assert.deepEqual(seen, [[id], [id], [id]])
+})
+
+test('restarting around an unknown 400 recovers only a fresh, unsuperseded failure once', async t => {
+  const {home} = await fixture(t)
+  const usage = path.join(home, 'usage.jsonl')
+  const providers = new Set([row.provider])
+  const recover = async (rows, now = +time) => {
+    await writeFile(usage, rows.map(item => JSON.stringify(item)).join('\n') + '\n')
+    return rescan(usage, item => item.blocked, +time - 600000, undefined, providers, now)
+  }
+  const spawned = {...row, kind:'collab_spawn'}
+  assert.deepEqual(await recover([row, row, spawned]), [event, childCandidate(spawned, +time, row.provider)])
+  assert.deepEqual(await recover([row], +time + 61000), [])
+  const limited = {...row, err:limit}
+  assert.deepEqual(await recover([limited, {...row, status:200}]), [candidate(limited, +time, row.provider)])
+  for (const patch of [{status:200}, {status:499}, {blocked:true}, {provider:'other'}, {agent:'pirten_guard'}]) {
+    assert.deepEqual(await recover([row, {...row, ...patch}]), [])
+  }
+})
+
 test('Selected supplier can hand off its own model or the original routing group', async t => {
   for (const model of ['alternate/gpt-6.3-astra', 'group/coding']) {
     const {home, file, log} = await fixture(t, model)
@@ -102,7 +136,7 @@ test('Selected supplier can hand off its own model or the original routing group
     assert.deepEqual(found, [{...event, provider: 'alternate', model}])
 
     const alternateLimit = limit.replace('pirten: ', '')
-    await writeFile(file, log + ended('HTTP 400: invalid request'))
+    await writeFile(file, log + record('event_msg', {type:'task_complete', turn_id:'task'}))
     assert.equal(await transfer(home, {...found[0], queue: false}, () => assert.fail('unexpected launch')), 'skipped')
     await writeFile(file, log + ended(alternateLimit))
     assert.equal(await transfer(home, {...found[0], queue: false}, turn => {
@@ -111,12 +145,37 @@ test('Selected supplier can hand off its own model or the original routing group
   }
 })
 
+test('each upstream 400 ending a local turn triggers once regardless of either error message', async t => {
+  const notice = 'pirten: 本会话累计调用已达 100 次上限，跨日不清零，重发也可能计次。请新开会话继续，已有合格记录不受影响。'
+  for (const message of [notice, 'X01', 'unrecognized', '任意错误', 'HTTP 400', '', undefined]) {
+    const {home, file, log} = await fixture(t)
+    const usage = path.join(home, 'usage.jsonl')
+    await writeFile(usage, '')
+    const found = []
+    const read = followUsage(usage, item => found.push({...item, queue:false}))
+    await appendFile(usage, JSON.stringify({...row, err:'opaque'}) + '\n')
+    await read(+time, new Set([row.provider]))
+    assert.equal(found.length, 1)
+    await writeFile(file, log + ended(message))
+    let launches = 0
+    const launch = (turn, brief) => {
+      assert.equal(brief.source, id)
+      assert.equal(brief.user.at(-1).text, '继续检查，不要推送')
+      launches++
+    }
+    const results = await Promise.all([transfer(home, found[0], launch), transfer(home, found[0], launch)])
+    assert.deepEqual(results.sort(), ['duplicate', 'launched'], String(message))
+    assert.equal(await transfer(home, found[0], launch), 'duplicate')
+    assert.equal(launches, 1)
+  }
+})
+
 test('p2 can require a new session at the 250K context limit before 100 calls', async t => {
   const model = 'p2/gpt-6.2-sol'
   const {home, file, log} = await fixture(t, model)
   const message = 'p2: 当前会话上下文已接近 250K 上限，请直接新开一个会话继续（此前已完成的轮次会自动保留计入通过率） (HTTP 400, invalid_request_error)'
   const rejected = {...candidate({...row, provider:'p2', req:model}, +time, 'p2'), queue: false}
-  await writeFile(file, log + ended('p2: 当前会话上下文已接近 250K 上限'))
+  await writeFile(file, log + record('event_msg', {type:'task_complete', turn_id:'task', error:null}))
   assert.equal(await transfer(home, rejected, () => assert.fail('unexpected launch')), 'skipped')
   await writeFile(file, log + ended(message))
   const status = await transfer(home, rejected, (turn, brief) => {
@@ -146,11 +205,13 @@ test('Concurrent and repeated events produce one launch, with a local brief only
   assert.equal(count, 1)
 })
 
-test('Ordinary failure, interruption, later activity, other model and subagent do not launch', async t => {
+test('Success, interruption, later activity, other model and subagent do not launch', async t => {
   const {home, file, log} = await fixture(t)
   const blocked = () => assert.fail('unexpected launch')
   for (const content of [
-    log + ended('HTTP 400'), log + ended(''), log + ended(limit) + started,
+    log + record('event_msg', {type:'task_complete', turn_id:'task', error:null}),
+    log + record('event_msg', {type:'task_complete', turn_id:'another', error:{message:'anything'}}),
+    log + ended(limit) + started,
     log + record('event_msg', {type:'turn_aborted'}), log.replace('codex-tui','other') + ended(limit),
     log + record('event_msg', {type:'turn_aborted', turn_id:'task'}) + ended(limit),
     log.replace('pirten/gpt','other/gpt') + ended(limit), log.replace('"cli"', '"agent"') + ended(limit)
@@ -162,6 +223,26 @@ test('Ordinary failure, interruption, later activity, other model and subagent d
 
 const lateCommand = (turn_id = 'task', exit_code = 0) => record('event_msg', {
   type:'item_completed', turn_id, item:{type:'CommandExecution', status:'completed', exit_code}
+})
+
+test('a slow final error write is picked up once without reusing the previous failed turn', async t => {
+  const {home, file, log} = await fixture(t)
+  const now = Date.now()
+  const previous = log + ended('old failure')
+  const delayed = {...request, startedAt: now - 100, ended: now, active: () => true}
+  const currentLog = log.replaceAll(time.toISOString(), new Date(now - 200).toISOString())
+  const failure = ended('unfamiliar').replace(time.toISOString(), new Date(now + 50).toISOString())
+  await writeFile(file, previous + currentLog)
+  const pending = transfer(home, delayed, (turn, brief) => {
+    assert.equal(Date.parse(brief.stoppedAt), now + 50)
+  })
+  await new Promise(resolve => setTimeout(resolve, 100))
+  await appendFile(file, failure)
+  assert.equal(await pending, 'launched')
+  const forbidden = () => assert.fail('wrong request')
+  await writeFile(file, currentLog + failure)
+  assert.equal(await transfer(home, {...request, startedAt:now + 100, ended:now + 200}, forbidden), 'skipped')
+  assert.equal(await transfer(home, {...request, startedAt:now - 600, ended:now - 500}, forbidden), 'skipped')
 })
 
 test('Only a delayed command completion from the failed turn may follow the limit', async t => {
@@ -294,6 +375,25 @@ test('Upgrading mid-chain removes copied references and injected rules even afte
     assert.match(brief.user[1].text, /^继续 /)
     assert.match(brief.progress[0].text, /^检查中 /)
   }), 'launched')
+})
+
+test('limits continue immediately while repeated ordinary errors stop an unattended chain', async t => {
+  const {home, file, log} = await fixture(t)
+  let saved
+  await transfer(home, request, (turn, brief, path) => { saved = path })
+  const reader = id.slice(0, -1) + '6'
+  const reply = record('token_usage_record', {})
+  const start = log.replace(id, reader).replace(user('继续检查，不要推送'),
+    user(branchPrompt) + reply + user(promptFor(id, saved)))
+  const incoming = {...request, id: reader}
+  await writeFile(file.replace(id, reader), start + reply.repeat(2) + ended('ordinary failure'))
+  assert.equal(await transfer(home, incoming, () => assert.fail('unexpected launch')), 'early-limit')
+  await writeFile(file.replace(id, reader), start + reply.repeat(2) + ended('unknown'))
+  assert.equal(await transfer(home, {...incoming, stopOnRejection:false}, () => assert.fail('loop')), 'early-limit')
+  assert.equal(await isStopped(home), false)
+  await assert.rejects(readFile(path.join(home, 'pirten-handoff', reader, 'brief.json')), {code:'ENOENT'})
+  await writeFile(file.replace(id, reader), start + ended(limit))
+  assert.equal(await transfer(home, incoming, () => 'launched'), 'launched')
 })
 
 test('a branch question without an automatic handoff remains a user requirement', async t => {
@@ -795,4 +895,127 @@ test('Reload can resume only the original unsent focus wait, never a draft, chan
     if (end === 'ready') assert.deepEqual(await recoverFocus(home, providers), [])
     if (end === 'started') await assert.rejects(readFile(unsent), {code:'ENOENT'})
   }
+})
+
+
+test('cold start reads past a busy 256 KB and refuses unrelated records', async t => {
+  const {home} = await fixture(t)
+  const file = path.join(home, 'usage.jsonl')
+  const filler = JSON.stringify({...row, agent:'other', status:200, padding:'x'.repeat(4096)}) + '\n'
+  await writeFile(file, JSON.stringify(row) + '\n' + filler.repeat(90))
+  assert.deepEqual(await rescan(file, () => false, +time-60000, undefined, new Set([row.provider]), +time), [event])
+})
+
+test('a restart consumes old unread rows and restores delayed work without replaying the rest', async t => {
+  const {home} = await fixture(t)
+  const file = path.join(home, 'usage.jsonl')
+  const line = JSON.stringify({...row, kind:'compact', err:'private content'}) + '\n'
+  const received = []
+  const boot = () => followUsage(file, r => received.push(r), undefined, undefined, home, {durable:true})
+  const providers = new Set([row.provider])
+  await writeFile(file, line)
+  await boot()(+time+61000, providers)
+  assert.equal(received.length, 0, 'a fresh installation cannot replay old failures')
+  const next = line.replace(row.t, new Date(+time+62000).toISOString())
+  await appendFile(file, next.slice(0, 34))
+  await boot()(+time+66000, providers)
+  await appendFile(file, next.slice(34))
+  const now = +time+3600000
+  await boot()(now, providers)
+  assert.deepEqual(received.map(r => [r.ended,r.compact]), [[+time+62000,true]])
+  const restarted = boot()
+  await restarted(now+60000, providers)
+  assert.equal(received.length, 2, 'host exited during the configured delay')
+  restarted.complete(received[1])
+  await restarted(now+61000, providers)
+  await boot()(now+62000, providers)
+  assert.equal(received.length, 2)
+  const saved = await readFile(path.join(home,'pirten-handoff','usage-cursor.json'),'utf8')
+  assert.ok(!saved.includes('private content'))
+})
+
+test('a failed read does not commit an offset, and replacing the log cannot splice partial lines', async t => {
+  const {home} = await fixture(t)
+  const file = path.join(home, 'usage.jsonl')
+  const line = JSON.stringify(row) + '\n'
+  const providers = new Set([row.provider])
+  const found = []
+  let busy = false
+  const poll = followUsage(file, req => found.push(req), undefined, () => {
+    if (busy) throw new Error('busy')
+  }, home, {durable:true})
+  await writeFile(file, 'unrelated\n')
+  await poll(+time,providers)
+  await appendFile(file, line + '{"offset":')
+  busy = true
+  await assert.rejects(poll(+time,providers), /busy/)
+  busy = false
+  await poll(+time,providers)
+  assert.deepEqual(found,[event])
+  poll.complete(event)
+  await writeFile(file, JSON.stringify({...row,ms:1000,padding:'a'.repeat(200)})+'\n')
+  await poll(+time+1500,providers)
+  assert.deepEqual(found.map(r=>r.ended),[+time,+time+1000])
+})
+
+
+test('a transient missing writer retries in the original tab only before a key', async () => {
+  for (const claimed of [false, true]) {
+    let calls = 0
+    const options = {singleAttempt:true, current: () => true, claimed: () => claimed && calls > 0}
+    const run = () => ++calls === 1 ? 'terminal-unavailable' : 'resumed'
+    const result = await launchPending({}, {}, '', options, run, async () => {})
+    assert.equal(result, claimed ? 'terminal-unavailable' : 'resumed')
+    assert.equal(calls, claimed ? 1 : 2)
+  }
+})
+
+test('a compaction after Esc or a settings change inherits the latest settings', async t => {
+  const {home, file, log, turn} = await fixture(t)
+  const compact = candidate({...row, kind: 'compact'}, +time, row.provider)
+  const applied = record('event_msg', {type: 'thread_settings_applied', thread_id: id, thread_settings: {
+    model: request.model, approval_policy: 'never', approvals_reviewer: 'user', disabled_plugin_ids: ['p'],
+    active_permission_profile: {id: ':read-only'}, permission_profile: {type: 'managed'}}})
+  await writeFile(file, log + record('event_msg', {type: 'task_started', turn_id: 'second'}) +
+    record('turn_context', {...turn, turn_id: 'second', approvals_reviewer: 'auto_review'}) +
+    record('event_msg', {type: 'turn_aborted', turn_id: 'second'}) + applied +
+    record('event_msg', {type: 'task_started', turn_id: 'compaction'}) +
+    record('event_msg', {type: 'task_complete', turn_id: 'compaction', error: {message: limit}}))
+  const result = await readHandoff(home, file, compact)
+  assert.equal(result.turn.turn_id, 'compaction')
+  assert.equal(result.turn.approval_policy, 'never')
+  assert.deepEqual(result.turn.sandbox_policy, {type: 'read-only'})
+  assert.equal(result.turn.applied.approvals_reviewer, 'user')
+})
+
+test('an old failure is not repeated once its thread has moved on', async t => {
+  const {home, file, log} = await fixture(t)
+  await writeFile(file, log + ended(limit) + user('我手动继续做完了') +
+    record('event_msg', {type: 'task_started', turn_id: 'next'}))
+  const forbidden = () => assert.fail('no continuation')
+  assert.equal(await transfer(home, {...request, queue: true, late: true}, forbidden, forbidden, forbidden), 'continued')
+  const day = 86_400_000
+  assert.deepEqual(fresh([{ended: 0}, {ended: 6 * day}, {ended: 8 * day}], 8 * day + 60_000),
+    [{ended: 6 * day, late: true}, {ended: 8 * day}])
+})
+
+test('switching off withdraws queued handoffs that have not run', async t => {
+  const {home} = await fixture(t)
+  const folder = path.join(home, 'pirten-handoff', id + '.' + 'a'.repeat(24))
+  await mkdir(folder, {recursive: true})
+  await writeFile(path.join(folder, 'pending.json'), JSON.stringify({provider: 'pirten'}))
+  await writeFile(path.join(folder, 'successor.json'), JSON.stringify({thread: id, turn: 'task'}))
+  const deleted = []
+  const open = async (codex, env, work) => work({async call(method, params) {
+    if (method === 'thread/queue/list') return {data: [{id: 'q', clientUserMessageId: 'pirten-' + id,
+      input: [{text: promptFor(id, 'brief.json')}]}]}
+    deleted.push(params.queuedSubmissionId)
+    return {}
+  }})
+  const codex = async () => ['codex']
+  assert.equal(await withdrawPending(home, codex, provider => provider === 'pirten', open), 0)
+  assert.equal(await withdrawPending(home, codex, () => false, open), 1)
+  assert.deepEqual(deleted, ['q'])
+  await assert.rejects(readFile(path.join(folder, 'pending.json')), {code: 'ENOENT'})
+  assert.equal(JSON.parse(await readFile(path.join(folder, 'successor.json'), 'utf8')).cancelled, true)
 })

@@ -13,7 +13,7 @@ test('local CodexHost limit failures qualify only at the failed turn', async t =
   const home = process.env.CODEX_HOME || path.join(os.homedir(),'.codex')
   const usage = path.join(os.homedir(),'.config','magpie','usage.jsonl')
   const history = createInterface({input:createReadStream(usage),crlfDelay:Infinity})
-  let hits = 0, resumed = 0, compact = 0
+  let hits = 0, resumed = 0, compact = 0, foreign = 0
   for await (const line of history) {
     if (!line.includes('新开')) continue
     const r = JSON.parse(line)
@@ -52,7 +52,24 @@ test('local CodexHost limit failures qualify only at the failed turn', async t =
       const snapshot = path.join(dir,'snapshot.jsonl')
       await writeFile(snapshot, lines.slice(0,end+1).join('\n')+'\n', {mode:0o600})
       const matched = await readHandoff(home,snapshot,request)
+      const live = candidate(r,ended,'pirten','codexhost',true,{extended:true})
+      assert.ok(live,'live guard omitted the gateway event')
+      const actual = await readHandoff(home,snapshot,{...live,desktop:true})
+      const meta = JSON.parse(lines.find(line=>line.trim()))
+      assert.equal(meta.type,'session_meta')
+      assert.equal(meta.payload.id,r.session)
+      // A background Codex compact request can reuse a Belay session ID.
+      // It must not be replayed in CodexHost or the desktop app.
+      if (meta.payload.originator === 'belay') {
+        assert.equal(matched,undefined,'Belay activity treated as a Host turn')
+        assert.equal(actual,undefined,'Belay activity crossed Mac clients')
+        foreign++
+        continue
+      }
+      assert.equal(meta.payload.originator,'codexhost_identity_reader')
       assert.ok(matched && matched.brief.user.length)
+      assert.ok(actual?.brief.user.length)
+      assert.equal(actual.turn.turn_id,matched.turn.turn_id)
       assert.equal(matched.turn.turn_id,JSON.parse(lines[end]).payload.turn_id)
       assert.equal(matched.turn.model,r.req)
       assert.ok(!JSON.stringify(matched.brief).includes('pirten_ref:v'))
@@ -62,6 +79,7 @@ test('local CodexHost limit failures qualify only at the failed turn', async t =
       }
       if (lines.slice(end+1).some(line=>line.includes('"type":"task_started"'))) {
         assert.ok(!await readHandoff(home,file,request),'old error replayed after new activity')
+        assert.ok(!await readHandoff(home,file,{...live,desktop:true}),'live guard replayed an old error')
         resumed++
       }
       hits++
@@ -69,6 +87,6 @@ test('local CodexHost limit failures qualify only at the failed turn', async t =
       await rm(dir,{recursive:true,force:true})
     }
   }
-  t.diagnostic('matched failures: '+hits+' / compression refusals: '+compact+' / suppressed after further activity: '+resumed)
+  t.diagnostic('matched failures: '+hits+' / compression refusals: '+compact+' / suppressed after further activity: '+resumed+' / excluded Belay: '+foreign)
   assert.ok(hits > 0,'no real CodexHost limit errors available')
 })

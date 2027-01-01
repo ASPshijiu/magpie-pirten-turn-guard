@@ -30,6 +30,15 @@ function sameTurn(state, id, cwd, turn, status) {
   return matchesTurn(state, id, cwd, turn, status) && !state.pendingQuestions.length
 }
 
+export async function notifyHostParent(home,id,turn,text,allowed,connect=archiveChannel,run=runHost) {
+  const channel=await connect(home)
+  if (!await channel.queueEmpty(id) || await channel.getGoal(id)!==null) return false
+  const state=await run(['thread','read',id])
+  if (!sameTurn(state,id,turn.cwd,turn.turn_id,'completed') || !await allowed()) return false
+  const sent=await run(['thread','send',id,'--watch','false','--message',text])
+  return sent?.threadId===id && sent.harnessId==='codex' && !!sent.turnId && sent.turnId!==turn.turn_id
+}
+
 // Only a later user turn can continue around an older non-blocking question.
 // Keep the source visible and never infer an answer from a newer message.
 async function earlierQuestions(state, options) {
