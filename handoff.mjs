@@ -341,6 +341,23 @@ function messageText(item) {
     .map(part => part.text).join('\n').trim()
 }
 
+// A successful turn can already have delivered its answer. Use Codex's
+// structured markers, never words like "done" in progress or tool output.
+export function finalReply({type, payload}, turn) {
+  if (!payload || (payload.turn_id && payload.turn_id !== turn)) return false
+  if (type === 'event_msg') {
+    if (payload.type === 'task_complete') {
+      return typeof payload.last_agent_message === 'string' && !!payload.last_agent_message.trim()
+    }
+    return payload.type === 'item_completed' && payload.item?.type === 'AgentMessage' &&
+      payload.item.phase === 'final_answer'
+  }
+  if (type !== 'response_item' || payload.type !== 'message' || payload.role !== 'assistant') return false
+  // Older clients can omit phase on a visible assistant reply.
+  return payload.phase === 'final_answer' ||
+    (!payload.phase && Array.isArray(payload.content) && !!messageText(payload))
+}
+
 // Codex supplies fresh project instructions and environment for the new thread.
 // Filter individual parts so a real request in the same record survives.
 // Also this plugin's own note after restarting a cut-off background turn.
@@ -808,6 +825,8 @@ export async function readHandoff(home, file, request) {
         continue
       }
       const p = record.payload
+      // Recheck here as well: a previous version may have persisted the job.
+      if (request.preemptive && started === request.turn && finalReply(record, started)) return
       if (mac && end && belayLimitNotice(record, belayAgents)) continue
       ordinal = record.ordinal ?? ordinal
       // Correlate the gateway error with its own completed turn. A later message

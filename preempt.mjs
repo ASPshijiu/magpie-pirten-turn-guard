@@ -1,6 +1,6 @@
 import { open } from 'node:fs/promises'
 import { inScope } from './config.mjs'
-import { digest, findRollout, isLocalCodexUsage, isModelRoute, threadLines } from './handoff.mjs'
+import { digest, finalReply, findRollout, isLocalCodexUsage, isModelRoute, threadLines } from './handoff.mjs'
 
 // The gateway records model round trips, not individual tools in a parallel batch.
 // Keep only counters and fingerprints, committed together with the usage offset.
@@ -68,7 +68,9 @@ async function completion(home, request, seen) {
       const ended = Date.parse(timestamp)
       if (payload.type === 'task_complete' && !payload.error && typeof payload.turn_id === 'string' &&
           payload.turn_id && ended >= request.startedAt && Math.abs(ended - request.ended) <= 10_000) {
-        const preemptive = await ownUsage(home, file, request, seen)
+        if (finalReply({type, payload}, payload.turn_id)) return null
+        const preemptive = await ownUsage(home, file, request, seen, payload.turn_id)
+        if (preemptive === null) return null
         if (preemptive) return {...request, preemptive, turn:payload.turn_id, ended}
       }
       return
@@ -83,12 +85,16 @@ async function completion(home, request, seen) {
 
 // Some gateway records carry only a session ID. Match every successful
 // response to the thread that actually received it, including after a restart.
-async function ownUsage(home, file, request, seen) {
+async function ownUsage(home, file, request, seen, turn) {
   const own = new Set()
-  let last
+  let last, inTurn = false
   for await (const line of threadLines(home, file)) {
-    if (!line.includes('token_usage_record')) continue
-    const {type, payload} = JSON.parse(line)
+    if (!line.includes('token_usage_record') && !line.includes('task_started') &&
+        !(inTurn && (line.includes('"message"') || line.includes('AgentMessage')))) continue
+    const record = JSON.parse(line)
+    const {type, payload} = record
+    if (type === 'event_msg' && payload?.type === 'task_started') inTurn = payload.turn_id === turn
+    if (inTurn && finalReply(record, turn)) return null
     if (type !== 'token_usage_record' || payload?.thread_id !== request.id || typeof payload.response_id !== 'string') continue
     last = digest(payload.response_id)
     own.add(last.slice(0, 16))
@@ -110,8 +116,10 @@ export async function completedHandoffs(progress, home, now, preferences, collec
     const {waiting, ...counts} = entry
     if (now - waiting.ended <= 10_000 && inScope(preferences, waiting)) {
       const request = await completion(home, waiting, entry.seen)
-      if (!request) continue
-      collect(request)
+      // undefined can mean the rollout is still being flushed. An answered
+      // turn (null) is terminal: clear waiting without persisting a job.
+      if (request === undefined) continue
+      if (request) collect(request)
     }
     progress.set(key, counts)
     changed = true

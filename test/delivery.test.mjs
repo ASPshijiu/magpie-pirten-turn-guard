@@ -178,6 +178,66 @@ const responses = count => Array.from({length:count}, (_, i) => successRow(i + 1
 const token = n => record('token_usage_record', {turn_id:'task', thread_id:source, response_id:'response-' + n})
 const tokens = count => Array.from({length:count}, (_, i) => token(i + 1)).join('')
 const completed = event('task_complete', {turn_id:'task'})
+const assistant = (phase, text) => record('response_item', {type:'message', role:'assistant', phase,
+  content:[{type:'output_text', text}]})
+
+test('a delivered answer at 74 replies neither queues a handoff nor launches one from an older cursor', async t => {
+  const root = await home(t), found = []
+  const usage = path.join(root, 'usage.jsonl'), file = rollout(root, source)
+  const boot = () => followUsage(usage, r => found.push(r), undefined, undefined, root, {durable:true})
+  const request = await stopped(root, {originator:'Codex Desktop', failed:false})
+  const start = (await readFile(file, 'utf8')).replace(completed, '')
+  const final = assistant('final_answer', '已交付。尚未部署生产。')
+  const done = event('task_complete', {turn_id:'task', last_agent_message:'已交付。尚未部署生产。'})
+  const item = event('item_completed', {turn_id:'task', item:{type:'AgentMessage', phase:'final_answer'}})
+  const server = codex(root)
+  for (const [reply, end] of [[item + final, done], [final, completed], [item, completed], ['', done],
+    [assistant(undefined, 'Done.'), completed]]) {
+    await rm(cursorFile(root), {force:true})
+    await writeFile(file, start + tokens(73) + assistant('commentary','正在核对') + reply + token(74) +
+      event('token_count') + end + event('thread_name_updated'))
+    await writeFile(usage, responses(73))
+    const poll = boot()
+    await poll(+time, provider)
+    await appendFile(usage, successRow(74))
+    await poll(+time, provider)
+    assert.equal(found.length, 0)
+    const state = await json(cursorFile(root))
+    assert.equal(state.progress[0].rounds, 74)
+    assert.equal(state.progress[0].waiting, undefined)
+    assert.deepEqual(state.pending, [])
+    // A previous version may already have saved the request before the upgrade.
+    state.pending.push({...request, turn:'task', limit:true, trigger:'turn',
+      preemptive:{rounds:74,calls:74,response:digest('response-74')}})
+    await writeFile(cursorFile(root), JSON.stringify(state))
+    await boot()(+time + 500, provider)
+    assert.equal(found.length, 1)
+    assert.equal(await go(root, found.pop(), server), 'skipped')
+    assert.equal(server.calls.length, 0)
+    assert.equal(existsSync(await folderOf(root)), false)
+  }
+})
+
+test('earlier answers and current progress do not suppress an unanswered turn or actual HTTP 400 recovery', async t => {
+  const root = await home(t), found = []
+  const usage = path.join(root, 'usage.jsonl'), file = rollout(root, source)
+  const poll = followUsage(usage, r => found.push(r), undefined, undefined, root, {durable:true})
+  const request = await stopped(root, {id:'old', failed:false})
+  const old = (await readFile(file, 'utf8')).replace(event('task_complete',{turn_id:'old'}),
+    assistant('final_answer', '上一项已完成') + event('task_complete',{turn_id:'old',last_agent_message:'上一项已完成'}))
+  const start = old + turnRecords(root, {failed:false}).replace(completed, '') +
+    assistant('commentary', '第一步已完成') + tokens(56)
+  await writeFile(usage, responses(55))
+  await writeFile(file, start + completed)
+  await poll(+time, provider)
+  await appendFile(usage, successRow(56))
+  await poll(+time, provider)
+  assert.equal(found.length, 1)
+  assert.equal((await readHandoff(root, file, found[0])).turn.turn_id, 'task')
+  await writeFile(file, start + assistant('final_answer', '尝试交付') +
+    event('task_complete', {turn_id:'task',last_agent_message:'尝试交付',error:{message:limit}}))
+  assert.equal((await readHandoff(root, file, request)).turn.turn_id, 'task')
+})
 
 test('56 replies wait for the exact completed turn, survive restarts and deliver once via App Server', async t => {
   for (const originator of ['codex-tui', 'Codex Desktop']) {

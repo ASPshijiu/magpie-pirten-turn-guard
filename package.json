@@ -1,6 +1,6 @@
 {
   "name": "magpie-pirten-turn-guard",
-  "version": "1.15.1",
+  "version": "1.15.2",
   "private": true,
   "license": "MIT",
   "type": "module",
@@ -61,8 +61,8 @@
   "magpie": {
     "name": "Pirten百轮守护",
     "summary": {
-      "zh": "适配 80 轮 / 95 次调用上限。默认在 56 轮或 67 次调用后提前交接，支持 250K 和其他上游 HTTP 400 接续。",
-      "en": "Hand off Codex sessions at 56 replies or 67 calls by default, with recovery for 80 replies, 95 calls, 250K context and other upstream HTTP 400 errors."
+      "zh": "默认从 56 轮或 67 次调用起检查提前接续，已有最终答复时跳过。支持 80 轮、95 次调用、250K 上限和其他上游 HTTP 400 接续。",
+      "en": "Check for early handoff at 56 replies or 67 calls by default. Skip answered turns and recover from limits of 80 replies, 95 calls, 250K context and other upstream HTTP 400 errors."
     },
     "hooks": "./pirten.hooks.mjs",
     "middleware": "./privacy.middleware.mjs",
@@ -129,7 +129,7 @@
         "zh": "Pirten百轮守护",
         "zh-TW": "Pirten百輪守護"
       },
-      "file": "page/index.html"
+      "file": "page/providers.html"
     }
   },
   "scripts": {
