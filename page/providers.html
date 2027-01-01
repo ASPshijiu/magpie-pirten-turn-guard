@@ -221,6 +221,7 @@
           <input id="idleReview" type="checkbox" role="switch">
         </label>
         <small>主会话和每个子代理独立计数。所有子代理都记录，只有勾选的供应商才会自动补审。审查消耗真实额度。</small>
+        <small>桌面主会话只通过现有连接补审。无法连接时跳过，避免后台占用会话。</small>
         <small id="review-unavailable" hidden>暂时找不到 Codex，仅记录回复次数。</small>
         <div id="review-options">
           <label for="reviewRepo">审查仓库</label>

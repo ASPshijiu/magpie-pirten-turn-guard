@@ -34,8 +34,8 @@ test('automatic archive is a separate, opt-in Mac setting', async () => {
 
 test('the desktop sidebar can still load either cached entry after a plugin upgrade', async () => {
   const pkg = JSON.parse(await read('package.json'))
-  // v1.15.2 used providers.html. Change the entry URL to replace its cached frame.
-  assert.equal(pkg.magpie.page.file, 'page/index.html')
+  // v1.16.0 used index.html. Change the entry URL to replace its cached frame.
+  assert.equal(pkg.magpie.page.file, 'page/providers.html')
   const html = await read(pkg.magpie.page.file)
   assert.equal(pkg.magpie.options.queueHandoff, undefined)
   assert.equal(pkg.magpie.options.askBranch, false)
@@ -85,6 +85,7 @@ test('the desktop sidebar can still load either cached entry after a plugin upgr
   }
   assert.match(html, /<details id="provider-choices"[^>]* hidden>/)
   assert.match(html, /所有子代理都记录，只有勾选的供应商才会自动补审/)
+  assert.match(html, /桌面主会话只通过现有连接补审/)
   assert.match(html, /2 次有效提问和 15 次助手回复/)
   assert.doesNotMatch(html, /tabMode|新标签页/)
   // Magpie retains the parsed sidebar URL while resolving files from the live package.

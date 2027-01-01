@@ -54,6 +54,7 @@ class Target:
     permissions: dict | None = None
     # Codex never accepts direct input for a multi-agent v2 sub-agent.
     direct: bool = True
+    requires_owner: bool = False
 
     @property
     def shortfall(self):
@@ -111,7 +112,7 @@ def question(content):
                if (text := (part.get("text") or "").strip()))
 
 
-def summarize(events, thread, index, observation=None):
+def summarize(events, thread, index, observation=None, home=None):
     """Keep counters, never the text of messages, commands or tool output."""
     meta = turn = started = complete = latest = applied = None
     workspace = restored = None
@@ -240,8 +241,14 @@ def summarize(events, thread, index, observation=None):
             permissions = dict(permissions=profile, approvalPolicy=restored["approval_policy"])
         elif workspace and workspace.get("cwd") == cwd and workspace.get("permission_profile"):
             permissions = review_permissions(workspace, restored)
+    # A desktop handoff has the same originator as a CLI handoff. A missing
+    # window record must never authorize taking a standalone writer.
+    requires_owner = not parent and not cli
+    if not parent and origin == "pirten_guard":
+        requires_owner = home is None or surface(home, thread) not in ("cli", "shared")
     return Target(thread, session, parent, started, latest[2], latest[1], *counts[latest[1]], finished,
-                  cwd, cli, permissions, not (parent and meta.get("multi_agent_version") == "v2"))
+                  cwd, cli, permissions, direct=not (parent and meta.get("multi_agent_version") == "v2"),
+                  requires_owner=requires_owner)
 
 
 def workspace_policy(sandbox):
@@ -595,6 +602,8 @@ def restore_after_review(rpc, target, turn, file):
 
 def direct_review(rpc, target, prompt, claim, shared=False, file=None):
     """Never steer a running turn or fall back to the parent or a new thread."""
+    if target.requires_owner and not shared:
+        return "owner-required"
     if not target.permissions or not file:
         return "settings-unavailable"
     tid = target.thread
@@ -609,12 +618,11 @@ def direct_review(rpc, target, prompt, claim, shared=False, file=None):
         return "owner-busy"
     if not can_restore(rpc, target):
         return "settings-unavailable"
+    if rpc.call("thread/queue/list", {"threadId": tid}).get("data"):
+        return "queued-pending"
     if shared:
         thread = rpc.call("thread/read", {"threadId": tid})["thread"]
     else:
-        # Resuming runs queued messages, and the review would join their turn.
-        if rpc.call("thread/queue/list", {"threadId": tid}).get("data"):
-            return "queued-pending"
         result = rpc.call("thread/resume", {"threadId": tid, "excludeTurns": True})
         thread = result["thread"]
     if (thread.get("id") != tid or thread.get("sessionId") != target.session
@@ -734,9 +742,11 @@ def deliver(home, codex, file, target, prompt, claim, current):
     locks = home / "thread-writer-locks"
     lock = locks / (target.thread + ".lock")
     pid = same_tab.codex_owner(lock)
+    if target.requires_owner and not pid:
+        return "owner-required"
     # The visible CLI can only be used for an exclusively owned main thread.
-    if pid and target.cli and not target.parent and surface(home, target.thread) not in ("desktop", "shared") \
-            and same_tab.codex_owner(file) == pid:
+    if (pid and target.cli and not target.parent and not target.requires_owner
+            and surface(home, target.thread) not in ("desktop", "shared") and same_tab.codex_owner(file) == pid):
         same_tab.kernel.FreeConsole()
         if same_tab.kernel.AttachConsole(pid):
             try:
@@ -799,7 +809,7 @@ def scan(home, folder, settings, cache, now, send, active):
             # history with the latest successful provider, including reroutes.
             if index is None:
                 index = child_usage(folder, cache, usage_version(folder))
-            target = summarize(records(file), tid, index)
+            target = summarize(records(file), tid, index, home=home)
             if version(file) != stamp:
                 continue
             if not target:
@@ -840,7 +850,7 @@ def scan(home, folder, settings, cache, now, send, active):
                 updates[tid] = status
             if status in ("submitted", "already-sent", "unconfirmed"):
                 cache[tid] = stamp
-            elif status in ("no-commit", "owner-busy", "queued-pending"):
+            elif status in ("no-commit", "owner-required", "owner-busy", "queued-pending"):
                 cache["retry", tid] = now + RETRY
             log(tid, status)
             sent += status in ("submitted", "unconfirmed")

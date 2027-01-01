@@ -9,7 +9,7 @@ import { createInterface } from 'node:readline'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { isDeepStrictEqual as equal, promisify } from 'node:util'
 import * as zlib from 'node:zlib'
-import { isLocalCodexUsage, isModelRoute, sessionSurface, samePath } from './handoff.mjs'
+import { isLocalCodexUsage, isModelRoute, sessionSurface, samePath, threadSurface } from './handoff.mjs'
 import { scanLog, usageArchives } from './logs.mjs'
 import { sandboxFor, threadId, withServer, writerHeld } from './successor.mjs'
 import { indexedThreads, parentOf } from './threads.mjs'
@@ -100,7 +100,7 @@ function hasQuestion(content) {
 
 // Counts are per response ID, per provider and per child, even for siblings
 // that share a gateway session. Never retain prompts or tool output.
-export async function summarize(records, id, index, observation = {}) {
+export async function summarize(records, id, index, observation = {}, home) {
   let meta, session, parent, turn, started, complete, latest, applied, restored, workspace
   const counts = new Map(), replies = new Set(), calls = new Map()
   const pending = new Set(), returned = new Set()
@@ -196,8 +196,12 @@ export async function summarize(records, id, index, observation = {}) {
     else if (workspace?.cwd === cwd && workspace.permission_profile) permissions = restoreSettings(workspace, restored)
   }
   Object.assign(observation, {turn: started, finished: complete})
+  // A plugin-created session can belong to either the terminal or the desktop.
+  // Without its original window record, never take its writer in the background.
+  const surface = !parent && (home ? await threadSurface(home, meta, id) : sessionSurface(meta, id))
+  const requiresOwner = !parent && !['cli', 'shared', 'exec'].includes(surface)
   return {thread: id, session, parent, turn: started, model: latest.model, provider: latest.provider, cwd, permissions,
-    finished: complete, direct: !(parent && meta.multi_agent_version === 'v2'), ...counts.get(latest.provider)}
+    requiresOwner, finished: complete, direct: !(parent && meta.multi_agent_version === 'v2'), ...counts.get(latest.provider)}
 }
 
 function reviewStatus(target, record, settings, now) {
@@ -269,6 +273,7 @@ async function finishReview(server, target, turn, file) {
 // Only a checked, idle thread may receive the review. Keep the server
 // until its completion notification, then restore exactly that turn.
 export async function directReview(server, shared, target, file, prompt, claim) {
+  if (target.requiresOwner && !shared) return 'owner-required'
   if (!target.permissions) return 'settings-unavailable'
   const threadId = target.thread
   if (target.permissions.sandboxPolicy) {
@@ -303,7 +308,9 @@ export async function directReview(server, shared, target, file, prompt, claim) 
 }
 
 async function deliver(home, commands, target, file, prompt, claim, claimed) {
-  const shared = await writerHeld(home, target.thread)
+  // The owner can disappear after the scan. Use only the proxy in this case,
+  // never a standalone app-server that would resume and lock the conversation.
+  const shared = target.requiresOwner || await writerHeld(home, target.thread)
   const env = {...process.env, CODEX_HOME: home}
   delete env.CODEX_INTERNAL_ORIGINATOR_OVERRIDE
   for (const command of commands) {
@@ -430,7 +437,7 @@ export function reviewScanner(home, usage, {lookup = indexedThreads, send = deli
         if (prior && prior.file === file && equal(version, prior.version) && prior.updatedAt === updatedAt &&
             !prior.unmatched && time < prior.next) continue
         index ||= await responseIndex(usage, cache)
-        target = await summarize(events(file), id, index, record)
+        target = await summarize(events(file), id, index, record, home)
         if (!equal(version, await stamp(file))) continue
         status = reviewStatus(target, record, settings, time)
         if (child) update(id, {...record, review: status})
@@ -453,7 +460,8 @@ export function reviewScanner(home, usage, {lookup = indexedThreads, send = deli
       }
       try {
         if (!await current()) continue
-        status = await assignReview(target, settings.reviewRepo || target.cwd, ledger, current,
+        if (target.requiresOwner && !await writerHeld(home, id)) status = 'owner-required'
+        else status = await assignReview(target, settings.reviewRepo || target.cwd, ledger, current,
           (prompt, claim, claimed) => send(home, commands, target, file, prompt, claim, claimed))
       } catch { status = 'unavailable' }
       if (status === 'submitted' || status === 'unconfirmed') sent++
