@@ -17,6 +17,21 @@ const usage={t:date,ms:0,ep:'/backend-api/codex/responses',status:400,upstream_s
 const request={...candidate(usage,+date,'pirten','codexhost'),desktop:true}
 const mac={desktop:true,belay:true,children:true}
 const row={...usage,err:''}
+test('80 轮上限在三种 Mac 客户端均属于明确限额，保留新开会话指令校验',async t=>{
+  const failure='pirten: 当前会话已达 80 轮上限，请新开会话继续。上限按历史助手轮数计算，工具调用也可能增加轮数。'
+  for(const [originator,target,surface] of [['Codex Desktop','codexhost','desktop'],['codexhost_identity_reader','codexhost','codexhost'],['belay','belay','belay']]) {
+    const {home,file,log}=await fixture(t,{originator})
+    const event={...usage,agent:target==='belay'?'belay':'codex',err:failure}
+    const r=candidate(event,+date,'pirten',target,true,{extended:true})
+    assert.equal(r.limit,true)
+    assert.equal(r.kind,undefined)
+    await writeFile(file,log.replace(err,failure))
+    assert.equal((await readHandoff(home,file,{...r,desktop:true}))?.surface,surface)
+    await writeFile(file,log.replace(err,'当前会话已达 80 轮上限，等待用户确认'))
+    assert.equal(await readHandoff(home,file,{...r,desktop:true}),undefined)
+  }
+})
+
 test('Mac 游标在重载后恢复两种路径的主任务和子任务，不保存报错正文，完成后不重放',async t=>{
   const {home}=await fixture(t),found=[],log=path.join(home,'usage.jsonl')
   const boot=()=>monitor(log,r=>found.push(r),undefined,undefined,home,{durable:true,mac})

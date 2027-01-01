@@ -8,7 +8,7 @@ import path from 'node:path'
 
 export const sessionId = /^[a-f0-9]{8}-[a-f0-9]{4}-7[a-f0-9]{3}-[a-f0-9]{4}-[a-f0-9]{12}$/i
 // 部分线路在限额和接续指令之间增加计次说明。两端都必须匹配。
-const callLimitError = /(?:本会话累计调用已达\s*100\s*次|当前会话已达\s*100\s*轮)上限[，,]\s*(?:跨日不清零[，,]\s*重发也可能计次[。.]\s*)?请新开会话继续/
+const callLimitError = /(?:本会话累计调用已达\s*100\s*次|当前会话已达\s*(?:80|100)\s*轮)上限[，,]\s*(?:跨日不清零[，,]\s*重发也可能计次[。.]\s*)?请新开会话继续/
 const contextLimitError = /当前会话上下文已接近\s*250\s*K\s*上限[，,]\s*请直接新开一个会话继续/i
 const compactRefusal = /本站不支持上下文压缩[，,]\s*请直接新开一个会话继续/
 export const isLimitError = text => callLimitError.test(text) || contextLimitError.test(text)
@@ -86,7 +86,7 @@ export function handoffError(message, kind) {
 
 // Match the supplier that served the request and keep the model Codex asked for.
 function limitMessage(text) {
-  return /(?:累计调用已达|当前会话已达)\s*100\s*(?:次|轮)上限|上下文已接近\s*250\s*K\s*上限/i.test(text || '')
+  return /当前会话已达\s*80\s*轮上限|(?:累计调用已达|当前会话已达)\s*100\s*(?:次|轮)上限|上下文已接近\s*250\s*K\s*上限/i.test(text || '')
 }
 
 // Match the supplier that served the request and keep the model Codex asked for.
