@@ -6,7 +6,7 @@ import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
 import { createInterface } from 'node:readline'
 import path from 'node:path'
 import { isDeepStrictEqual as equal, promisify } from 'node:util'
-import { findRollout, handoffFolder, handoffTag, samePath, surfaceFile, threadLines, userText } from './handoff.mjs'
+import { branchPrompt, findRollout, handoffFolder, handoffTag, samePath, surfaceFile, threadLines, userText } from './handoff.mjs'
 
 const run = promisify(execFile)
 export const threadId = /^[a-f0-9]{8}-[a-f0-9]{4}-7[a-f0-9]{3}-[a-f0-9]{4}-[a-f0-9]{12}$/
@@ -94,7 +94,7 @@ export function appServer(codex, env, timeout = 60_000, shared = false) {
   }
 }
 
-async function withServer(codex, env, work, shared = false) {
+export async function withServer(codex, env, work, shared = false) {
   const server = appServer(codex, env, shared ? 10_000 : 60_000, shared)
   try {
     try {
@@ -149,14 +149,15 @@ function sandboxFor(policy) {
 }
 
 // The settings readHandoff chose: the failed turn's, with the user's later choices.
-function threadOptions(turn, cwd) {
+function threadOptions(turn, cwd, desktop) {
+  const provider = desktop?.modelProvider || 'magpie'
   const prior = turn.applied || {}
   const policy = sandboxFor(turn.sandbox_policy)
   const model = turn.model
   // A permission that still differs from the latest one could not be
   // reproduced. Never widen it.
   if (!model || !turn.approval_policy || (prior.model && prior.model !== model)) profileError('model')
-  if (prior.model_provider_id && prior.model_provider_id !== 'magpie') profileError('provider')
+  if (prior.model_provider_id && prior.model_provider_id !== provider) profileError('provider')
   if (prior.cwd && !samePath(prior.cwd, cwd)) profileError('cwd')
   if (prior.approval_policy && !equal(prior.approval_policy, turn.approval_policy)) profileError('approval')
   if (prior.permission_profile && turn.permission_profile && !same(prior.permission_profile, turn.permission_profile)) {
@@ -181,7 +182,7 @@ function threadOptions(turn, cwd) {
       exclude_tmpdir_env_var: policy.excludeTmpdirEnvVar, exclude_slash_tmp: policy.excludeSlashTmp
     }
   }
-  const start = {...common, cwd, modelProvider: 'magpie', allowProviderModelFallback: false,
+  const start = {...common, cwd, modelProvider: provider, ...(desktop && {projectId: desktop.projectId}), allowProviderModelFallback: false,
     runtimeWorkspaceRoots: prior.runtime_workspace_roots, threadSource: 'user', config,
     ...(profile ? {permissions: profile} : {sandbox: turn.sandbox_policy.type})}
   // A generic :workspace profile drops custom roots and both temporary-directory exclusions.
@@ -193,7 +194,7 @@ function threadOptions(turn, cwd) {
     // The mode carries a model and effort of its own, which would win.
     collaborationMode: mode && {...mode, settings: {...mode.settings, model, reasoning_effort: effort ?? null}},
     ...(permissions ? {permissions} : {sandboxPolicy: policy})}
-  return {start, update, policy, derived: Boolean(turn.derived_sandbox)}
+  return {start, update, policy, desktop, derived: Boolean(turn.derived_sandbox)}
 }
 
 // Codex reports an unset tier as "default" once a thread is reloaded.
@@ -213,6 +214,8 @@ function checkThread(response, options, id) {
   const {start, policy, derived} = options
   if (!threadId.test(id) || response?.thread?.id !== id || response.thread.source !== 'vscode' ||
       response.thread.originator !== 'pirten_guard') profileError('thread')
+  if (options.desktop && (response.thread.cwd !== start.cwd || response.thread.threadSource !== 'user' ||
+      (response.thread.projectId ?? null) !== (start.projectId ?? null))) profileError('project')
   if (response.modelProvider !== start.modelProvider) profileError('provider')
   if (typeof response.cwd !== 'string' || !samePath(response.cwd, start.cwd)) profileError('cwd')
   if (response.model !== start.model) profileError('model')
@@ -226,7 +229,7 @@ function checkThread(response, options, id) {
 // Read the settings persisted by Codex itself. Some versions report serviceTier=null
 // over RPC even when the thread has an explicit priority tier in its rollout.
 // Returns the cosmetic settings that did not stick.
-async function checkPersisted(home, thread, turn, update) {
+async function checkPersisted(home, thread, turn, update, provider = 'magpie') {
   const file = await findRollout(home, thread)
   if (!file) profileError('settings')
   let applied, context
@@ -247,7 +250,7 @@ async function checkPersisted(home, thread, turn, update) {
     profileError('sandbox')
   }
   if (applied.model !== turn.model) profileError('model')
-  if (applied.model_provider_id !== 'magpie') profileError('provider')
+  if (applied.model_provider_id !== provider) profileError('provider')
   // The desktop app adds each thread its own visualisation folder.
   const own = path.join(home, 'visualizations').toLowerCase()
   const roots = list => (list || []).filter(root => !String(root).toLowerCase().startsWith(own))
@@ -288,7 +291,7 @@ async function verifyEmptyThread(codex, home, thread, turn, options, open) {
   if (options.update.permissions && resumed.activePermissionProfile?.id !== options.update.permissions) {
     profileError('permissions')
   }
-  const differing = new Set(await checkPersisted(home, thread, turn, options.update))
+  const differing = new Set(await checkPersisted(home, thread, turn, options.update, options.start.modelProvider))
   if (options.update.effort && resumed.reasoningEffort !== options.update.effort) differing.add('reasoning-effort')
   if (resumed.serviceTier && tier(resumed.serviceTier) !== tier(options.update.serviceTier)) differing.add('service-tier')
   if (differing.size && !noted.has(thread)) {
@@ -297,9 +300,9 @@ async function verifyEmptyThread(codex, home, thread, turn, options, open) {
   }
 }
 
-export async function prepareSuccessor(codex, home, {turn, cwd, existing, saveTarget, title}, open = withServer) {
+export async function prepareSuccessor(codex, home, {turn, cwd, existing, saveTarget, title, desktop}, open = withServer) {
   if (!codex) throw new Error('app-server-missing')
-  const options = threadOptions(turn, cwd)
+  const options = threadOptions(turn, cwd, desktop)
   const thread = await open(codex, environment(home), async server => {
     // On a retry the caller has already checked that no message is queued.
     // Never start another thread once the server supplied a usable ID.
@@ -323,17 +326,17 @@ export async function prepareSuccessor(codex, home, {turn, cwd, existing, saveTa
       model: settings.model, reasoning_effort: settings.effort ?? null, developer_instructions: null
     }})) delete settings.collaborationMode
     await server.call('thread/settings/update', settings)
-    await saveTarget?.(id, false)
     return id
   })
   await verifyEmptyThread(codex, home, thread, turn, options, open)
+  await saveTarget?.(thread, false)
   return thread
 }
 
 // A read-only queue lookup must never resume the thread: loading it can
 // deliver the queued message. Identify only this plugin's own handoff.
 async function queueState(server, thread, source) {
-  const matches = []
+  const matches = [], branches = []
   let cursor, foreign = false
   do {
     const page = await server.call('thread/queue/list', {threadId: thread, cursor})
@@ -343,21 +346,24 @@ async function queueState(server, thread, source) {
           entry.clientUserMessageId?.startsWith('pirten-resume-' + source + '-') ||
           (entry.clientUserMessageId === 'pirten-' + source && entry.input?.[0]?.text?.match(handoffTag)?.[1] === source)) {
         matches.push(entry.id)
+      } else if (entry.clientUserMessageId === 'pirten-branch-' + source &&
+          entry.input?.length === 1 && entry.input[0].text === branchPrompt) {
+        branches.push(entry.id)
       } else foreign = true
     }
     cursor = page.nextCursor
   } while (cursor)
-  return {matches, foreign}
+  return {matches, branches, foreign}
 }
 
 // Returns how many of this source's messages were taken back.
 export async function withdrawHandoff(codex, home, thread, source, open = withServer) {
   return open(codex, environment(home), async server => {
-    const {matches} = await queueState(server, thread, source)
-    for (const queuedSubmissionId of matches) {
+    const {matches, branches} = await queueState(server, thread, source)
+    for (const queuedSubmissionId of [...matches, ...branches]) {
       await server.call('thread/queue/delete', {threadId: thread, queuedSubmissionId})
     }
-    return matches.length
+    return matches.length + branches.length
   })
 }
 
@@ -396,7 +402,7 @@ export async function handoffStarted(home, thread, source) {
 
 // Keep the thread identity before adding input, so a cancelled or interrupted
 // preparation can always be reconciled without creating a second task.
-export async function successorFor(home, {turn, brief, prompt, surface, current, key}, codex, open = withServer) {
+export async function successorFor(home, {turn, brief, prompt, surface, current, key, desktop}, codex, open = withServer) {
   const source = brief.source
   const saved = path.join(handoffFolder(home, source, key), 'successor.json')
   const env = environment(home)
@@ -425,7 +431,7 @@ export async function successorFor(home, {turn, brief, prompt, surface, current,
     if (await started()) return true
     // Nobody can approve anything in a background server.
     if (!shared && turn.approval_policy !== 'never') throw new Error('needs-open')
-    const settings = resumeSettings(threadOptions(turn, brief.cwd))
+    const settings = resumeSettings(threadOptions(turn, brief.cwd, desktop))
     return open(codex, env, async server => {
       const {matches, foreign} = await waitingMessage(server)
       if (foreign || matches.length !== 1 || !await allowed()) return false
@@ -467,7 +473,12 @@ export async function successorFor(home, {turn, brief, prompt, surface, current,
   const prepared = () => ({thread, started: false, cancel, activate, requeue})
   // The terminal helper finds a shared tab by the name in its status line.
   // Generated titles often repeat along a chain of handoffs.
-  const title = surface === 'desktop' ? undefined : async (server, id) => {
+  const title = async (server, id) => {
+    if (surface === 'desktop') {
+      if (desktop) await server.call('thread/name/set', {threadId: id,
+        name: 'Pirten 接续 · ' + (path.basename(brief.cwd) || 'Codex').slice(0, 70) + ' · ' + source.slice(-6)})
+      return
+    }
     const read = await server.call('thread/read', {threadId: source, includeTurns: false}).catch(() => undefined)
     const base = (read?.thread?.name || 'Pirten 接续').replace(/[·\r\n\\/]+/g, ' ').replace(/（接续 [0-9a-f]{4}）$/, '')
     await server.call('thread/name/set', {threadId: id, name: Array.from(base).slice(0, 20).join('') + '（接续 ' + id.slice(-4) + '）'})
@@ -485,7 +496,7 @@ export async function successorFor(home, {turn, brief, prompt, surface, current,
   // prepared. Its queued message must not run under the old ones.
   async function outdated() {
     try {
-      await checkPersisted(home, thread, turn, threadOptions(turn, brief.cwd).update)
+      await checkPersisted(home, thread, turn, threadOptions(turn, brief.cwd, desktop).update, desktop?.modelProvider)
       return false
     } catch (error) {
       if (error.message === 'app-server-profile') return true
@@ -502,8 +513,8 @@ export async function successorFor(home, {turn, brief, prompt, surface, current,
   if (prior) {
     if (!threadId.test(thread) || prior.turn !== turn.turn_id || prior.cancelled) throw new Error('session-changed')
     if (await started()) return {thread, started: true}
-    const {matches, foreign} = await inspect()
-    if (foreign || matches.length > 1) {
+    const {matches, branches, foreign} = await inspect()
+    if (foreign || matches.length > 1 || branches.length > (desktop?.askBranch ? 1 : 0)) {
       await cancel()
       throw new Error('session-changed')
     }
@@ -515,23 +526,28 @@ export async function successorFor(home, {turn, brief, prompt, surface, current,
     if (prior.submitted !== false) return {...prepared(), confirming: true}
   }
   if (!prior || prior.initializing) {
-    await prepareSuccessor(codex, home, {turn, cwd: brief.cwd, existing: thread, saveTarget, title}, open)
-  } else {
-    await verifyEmptyThread(codex, home, thread, turn, threadOptions(turn, brief.cwd), open)
+    await prepareSuccessor(codex, home, {turn, cwd: brief.cwd, existing: thread, saveTarget, title, desktop}, open)
+  } else if (!desktop || !(await inspect()).branches.length) {
+    await verifyEmptyThread(codex, home, thread, turn, threadOptions(turn, brief.cwd, desktop), open)
   }
   await mkdir(path.dirname(surfaceFile(home, thread)), {recursive: true, mode: 0o700})
   await writeFile(surfaceFile(home, thread), JSON.stringify({surface, source, key}), {mode: 0o600})
   async function remember(submitted, cancelled = false, initializing = false, resubmitted = false, acked = false) {
     const tmp = saved + '.' + process.pid + '.tmp'
     await writeFile(tmp, JSON.stringify({thread, turn: turn.turn_id, submitted, cancelled, initializing,
-      at: Date.now(), resubmitted, acked}), {mode: 0o600})
+      at: Date.now(), resubmitted, acked, ...(desktop && {macProvider: desktop.provider})}), {mode: 0o600})
     await rename(tmp, saved)
   }
   let attempted = false
   try {
     await open(codex, env, async server => {
-      const {matches, foreign} = await queueState(server, thread, source)
-      if (foreign || matches.length) throw new Error('queue-conflict')
+      const {matches, branches, foreign} = await queueState(server, thread, source)
+      if (foreign || matches.length || branches.length > (desktop?.askBranch ? 1 : 0)) throw new Error('queue-conflict')
+      if (desktop?.askBranch && !branches.length) {
+        if (!await allowed()) throw new Error('session-changed')
+        await server.call('thread/queue/add', {threadId: thread, clientUserMessageId: 'pirten-branch-' + source,
+          input: [{type: 'text', text: branchPrompt, text_elements: []}]})
+      }
       await remember(true)
       if (!await allowed()) {
         await remember(false)
@@ -548,8 +564,8 @@ export async function successorFor(home, {turn, brief, prompt, surface, current,
       throw new Error('session-changed')
     }
     if (await started()) return {thread, started: true}
-    const {matches, foreign} = await inspect()
-    if (foreign || matches.length > 1) {
+    const {matches, branches, foreign} = await inspect()
+    if (foreign || matches.length > 1 || branches.length > (desktop?.askBranch ? 1 : 0)) {
       await cancel()
       throw new Error('session-changed')
     }

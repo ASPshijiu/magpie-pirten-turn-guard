@@ -13,7 +13,13 @@ from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-import idle_review as review
+if sys.platform == 'win32':
+    import idle_review as review
+else:
+    # Same offline console stub as test_same_tab on non-Windows machines.
+    import ctypes
+    with patch.object(ctypes, 'WinDLL', create=True):
+        import idle_review as review
 
 ROOT = "01a22222-aaaa-7000-8000-000000000001"
 CHILD = ROOT[:-1] + "2"

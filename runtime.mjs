@@ -10,6 +10,15 @@ const page = fileURLToPath(new URL('./page/', import.meta.url))
 const sessionId = /^[a-f0-9]{8}-[a-f0-9]{4}-7[a-f0-9]{3}-[a-f0-9]{4}-[a-f0-9]{12}$/i
 // Outcomes the user should know about. Each source keeps its latest one, plus
 // separate ones for sub-agents and drafts, until replaced, cleared or expired.
+export function installedPlugin(plugins, folder) {
+  const github = 'github:jliushi/magpie-pirten-turn-guard'
+  const resolved = value => process.platform === 'win32' ? path.resolve(value).toLowerCase() : path.resolve(value)
+  // Prefer this exact local install when the GitHub copy is also listed.
+  const local = plugins?.find(item => typeof item?.spec === 'string' && path.isAbsolute(item.spec) &&
+    resolved(item.spec) === resolved(folder))
+  return local || plugins?.find(item => typeof item?.spec === 'string' && item.spec.toLowerCase() === github)
+}
+
 export const noticeStatuses = new Set(['resumed-background', 'needs-open', 'app-server-profile', 'missing-directory',
   'codex-missing', 'history-unreadable', 'subagent-queued', 'subagent-interrupted', 'draft-cut', 'early-limit',
   'resume-unconfirmed', 'app-server-failed', 'forwarded', 'forward-refused', 'subagent-early-limit',
@@ -63,10 +72,10 @@ export async function readNotices(home, now = Date.now()) {
   return found.sort((a, b) => b.at - a.at)
 }
 
-export async function publish({watching, stop, client, delivery, reviewAvailable, notices, at = Date.now()}, folder = page) {
+export async function publish({watching, stop, client, delivery, reviewAvailable, manual, notices, at = Date.now()}, folder = page) {
   const shown = notices?.length ? notices.slice(0, 8)
     .map(({status, thread, surface, done, at}) => ({status, thread, surface, done, at})) : undefined
-  const data = Buffer.from(JSON.stringify({at, watching, stop, client, delivery, reviewAvailable, notices: shown}))
+  const data = Buffer.from(JSON.stringify({at, watching, stop, client, delivery, reviewAvailable, manual, notices: shown}))
     .toString('base64')
   const tmp = path.join(folder, 'runtime.' + process.pid + '.' + Date.now() + '.tmp')
   await writeFile(tmp, ':root{--pirten-runtime:' + data + '}\n', {mode: 0o600, flag: 'wx'})

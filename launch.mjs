@@ -8,7 +8,11 @@ import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { isStopped } from './stop.mjs'
-import { branchPrompt, childNotice, findRollout, handoffFolder, handoffTag, isModelRoute, promptFor, readHandoff,
+import { archiveChannel, launchCodexHost, sourceGoal } from './codexhost.mjs'
+import { launchBelay } from './belay.mjs'
+import { createMacDesktop } from './desktop.mjs'
+
+import { branchPrompt, digest, childNotice, findRollout, handoffFolder, handoffTag, isModelRoute, promptFor, readHandoff,
   surfaceFile, turnKey, userText, isLimitError } from './handoff.mjs'
 import { findDesktopCodex, handoffStarted, openDesktopThread, queueMessage, resumeThread, successorFor, threadId,
   withdrawHandoff, writerHeld } from './successor.mjs'
@@ -364,7 +368,7 @@ export async function launchDesktop(home, brief, thread, options, open = openDes
   const started = options.started || (() => handoffStarted(home, thread, brief.source))
   for (let attempt = 0; attempt < (options.attempts || 3); attempt++) {
     if (!await options.current()) return 'session-changed'
-    await open(thread)
+    if (!attempt || !options.opened?.()) await open(thread)
     if (await confirmed(started, pause, options.current)) return 'desktop'
     if (!await options.current()) return 'session-changed'
   }
@@ -863,8 +867,13 @@ async function successorStarted(home, folder, source) {
   return threadId.test(record?.thread) && handoffStarted(home, record.thread, source)
 }
 
-export async function transfer(home, request, launch = launchPending, prepare = successorFor,
+export async function transfer(home, request, launch, prepare,
     desktop = launchDesktop, pause = sleep, tools = {}) {
+  if (request.target === 'belay' || request.target === 'codexhost') {
+    return transferMac(home, request, launch, prepare, desktop)
+  }
+  launch ??= launchPending
+  prepare ??= successorFor
   const binaries = tools.binaries || codexBinaries
   const file = await findRollout(home, request.id)
   if (!file) return 'missing'
@@ -1750,4 +1759,156 @@ async function settleChildNotices(home) {
     changed = true
   }
   return changed
+}
+
+// Mac 的三种客户端需要独立的交接回执，并在原对话恢复时立即停止。
+async function transferMac(home, request, launch, adapter, desktop = launchDesktop) {
+  const connect = adapter ?? archiveChannel
+  const belay = request.target === 'belay'
+  launch ??= belay ? launchBelay : launchCodexHost
+  const desktopEnabled = request.target==='codexhost' && request.desktop===true
+  const file = await findRollout(home, request.id, desktopEnabled?'desktop':request.target)
+  if (!file) return 'missing'
+  let result = await readHandoff(home, file, request)
+  // 网关比客户端先写入失败记录。仅在确认本地文件增长时重读，最多等到本次请求结束后 10 秒。
+  if (!result && request.startedAt && request.active) {
+    let info = await stat(file)
+    while (!result && request.active() && Date.now() < request.ended + 10000) {
+      await sleep(200)
+      const next = await stat(file)
+      if (next.size === info.size && next.mtimeMs === info.mtimeMs) continue
+      info = next
+      result = await readHandoff(home,file,request)
+    }
+  }
+  if (!result) return 'skipped'
+  const active = () => !request.active || request.active(result.belayAgents)
+  if (!active()) return 'continued'
+  const { turn, brief, surface } = result
+  const macDesktop = desktopEnabled && surface==='desktop'
+  if (request.manualTurn && (turn.turn_id!==request.manualTurn || result.goal.triggered || result.goal.updated ||
+      result.goal.status && result.goal.status!=='complete')) return 'session-changed'
+  request.onSurface?.(surface)
+  if ((belay || macDesktop) && (result.goal.triggered || result.goal.updated || result.goal.status && result.goal.status !== 'complete')) {
+    return belay ? 'belay-goal-stopped' : 'desktop-goal-stopped'
+  }
+  let { version, sourceDigest, runningCommands, commandTurns } = result
+  if (!(await stat(brief.cwd)).isDirectory()) return 'missing-directory'
+  const goal = request.target === 'codexhost' && !macDesktop
+    ? await sourceGoal(home, request.id, result.goal, request.continueGoal === true, connect)
+    : null
+  if (goal === false) return 'codexhost-goal-stopped'
+  if (goal) brief.goalHandoff = true
+  const folder = path.join(home, 'pirten-handoff', brief.source)
+  await mkdir(folder, { recursive: true, mode: 0o700 })
+  const saved = path.join(folder, 'brief.json')
+  const lock = path.join(folder, 'launch.lock')
+  const owner = String(process.pid)
+  async function release(rejected = false, keepBrief = false) {
+    // cleanupReadBrief may already have replaced the PID with the receipt
+    // for a reader that took over while this attempt was waiting.
+    if (await readFile(lock, 'utf8') !== owner) return
+    if (!rejected && !existsSync(unsentMarker(saved))) return
+    if (!keepBrief) await rm(saved, { force: true })
+    await rm(unsentMarker(saved), { force: true })
+    await unlink(lock)
+  }
+  try {
+    await writeFile(lock, owner, { flag: 'wx', mode: 0o600 })
+    await writeFile(unsentMarker(saved), '', { mode: 0o600 })
+  } catch (error) {
+    if (error.code !== 'EEXIST') throw error
+    // A recovered wait must never recreate a consumed first-key marker.
+    if (!await abandoned(lock, unsentMarker(saved))) return 'duplicate'
+    await writeFile(lock, owner, { mode: 0o600 })
+  }
+  try {
+    brief.gitBranch = await currentBranch(brief.cwd)
+    let briefDigest
+    async function saveBrief() {
+      brief.sourceBytes = version.size
+      if (belay && request.deleteBelayOriginal && runningCommands.length && runningCommands.every(id=>/^\d+$/.test(id))) {
+        brief.backgroundNote = '原会话交接时仍有 ' + runningCommands.length + ' 项后台命令。完成任务后请在原授权范围内核实并正常释放本任务独占且已用完的临时资源。保留仍在使用、归属不明或其他会话依赖的进程。'
+      } else delete brief.backgroundNote
+      const body = JSON.stringify(brief, null, 2)
+      if (belay || macDesktop) briefDigest = digest(body)
+      await writeFile(saved, body, { mode: 0o600 })
+    }
+    await saveBrief()
+    async function includeCommands(ids) {
+      const merged = new Set([...runningCommands,...ids])
+      if (merged.size === runningCommands.length) return
+      runningCommands = [...merged]
+      await saveBrief()
+    }
+    async function refresh() {
+      if (!active()) return false
+      const latest = await readHandoff(home, file, request)
+      if (!latest || latest.surface!==surface || latest.version.size <= version.size || latest.turn.turn_id !== turn.turn_id ||
+          latest.brief.stoppedAt !== brief.stoppedAt || await readFile(lock, 'utf8') !== owner) return false
+      version = latest.version
+      sourceDigest = latest.sourceDigest
+      runningCommands = latest.runningCommands
+      commandTurns = latest.commandTurns
+      brief.lastCommand = latest.brief.lastCommand
+      await saveBrief()
+      const info = await stat(file)
+      return info.size === version.size && info.mtimeMs === version.mtimeMs &&
+        active()
+    }
+    async function current() {
+      if (belay && await findRollout(home, request.id, 'belay') !== file) return false
+      if (macDesktop && await findRollout(home,request.id,'desktop')!==file) return false
+      const info = await stat(file)
+      if (info.size > version.size) return refresh()
+      return info.size === version.size && info.mtimeMs === version.mtimeMs &&
+        active()
+    }
+    function claimTab() {
+      // Compete with claim_typing() in the helper using a single atomic unlink.
+      // A surviving helper may have claimed it during the last source check.
+      try {
+        unlinkSync(unsentMarker(saved))
+        return true
+      } catch (error) {
+        if (error.code === 'ENOENT') return false
+        throw error
+      }
+    }
+    if (!await current()) {
+      await release()
+      return 'continued'
+    }
+    if (macDesktop) {
+      const client = request.macDesktop || createMacDesktop(home)
+      const resultCode = await client.start(result,file,promptFor(brief.source,saved),{
+        current,active,claimTab,onHandoff,provider:request.provider,askBranch:request.askBranch===true,kind:request.kind
+      },desktop)
+      // An unconfirmed queue/add may already have reached this reader. Retry
+      // only against successor.json and keep its brief available in between.
+      await release(false,resultCode==='desktop-unconfirmed' || resultCode==='already-continued')
+      return resultCode
+    }
+    function onHandoff(reader, readerTurn, proof) {
+      if (belay && (!request.deleteBelayOriginal || !proof || brief.pendingQuestions?.length)) return
+      request.onHandoff?.({ source: brief.source, sourceTurn: turn.turn_id, cwd: brief.cwd,
+        provider: request.provider, sourceBytes: version.size, sourceMtime: version.mtimeMs, sourceDigest, runningCommands,
+        ...(belay ? {belay:{...proof,sourceFile:file,briefDigest,kind:request.kind},commandTurns,belayAgents:result.belayAgents} : {}),
+        ...(macDesktop ? {desktop:{...proof,briefDigest},commandTurns} : {}),
+        reader, readerTurn, ...(goal ? { goal } : {}) })
+    }
+    const status = await launch(turn, brief, saved, { provider: request.provider, tabMode: request.tabMode, askBranch: request.askBranch === true,
+      ...(belay ? {belayConnect:request.belayConnect,kind:request.kind,
+        includeCommands:request.deleteBelayOriginal ? includeCommands : undefined} : {}),
+      current, refresh, claimed: () => !existsSync(unsentMarker(saved)), claimTab, onHandoff, saveBrief,
+      manual:!!request.manualTurn,questionTurns: result.questionTurns, connect: () => connect(home) })
+    const rejected = request.target === 'codexhost' && /^codexhost-start-rejected-/.test(status)
+    if (belay || rejected || status === 'session-changed' || status === 'codexhost-unavailable' || status === 'codexhost-question-pending') {
+      await release(rejected)
+    }
+    return status ?? 'launched'
+  } catch (error) {
+    await release()
+    throw error
+  }
 }

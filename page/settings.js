@@ -1,3 +1,15 @@
+const onMac = typeof navigator !== 'undefined' && /Mac/i.test(navigator.platform || navigator.userAgent)
+document.querySelectorAll?.(onMac ? '.windows' : '.mac').forEach(item => { item.hidden = true })
+if (onMac) document.querySelector('h1').textContent = 'Pirten百轮守护 · Mac'
+const askBranch = document.querySelector('#askBranch')
+const continueSubagents = document.querySelector('#continueSubagents')
+const desktop = document.querySelector('#desktop')
+const belay = document.querySelector('#belay')
+const deleteBelayOriginal = document.querySelector('#deleteBelayOriginal')
+const archiveClosedBelay = document.querySelector('#archiveClosedBelay')
+const belayIdleMinutes = document.querySelector('#belayIdleMinutes')
+const continueGoal = document.querySelector('#continueGoal')
+const archiveOriginal = document.querySelector('#archiveOriginal')
 const fields = document.querySelector('fieldset')
 const enabled = document.querySelector('#enabled')
 const protectTools = document.querySelector('#protect-tools')
@@ -5,6 +17,9 @@ const rewriteToolCalls = document.querySelector('#rewrite-tool-calls')
 const rewriteReplies = document.querySelector('#rewrite-replies')
 const stopOnRejection = document.querySelector('#stopOnRejection')
 const resumeStopped = document.querySelector('#resumeStopped')
+const manualSource = document.querySelector('#manual-source')
+const manualResume = document.querySelector('#manual-resume')
+const manualInfo = document.querySelector('#manual-info')
 const protectSubagents = document.querySelector('#protect-subagents')
 const protectMagpie = document.querySelector('#protect-magpie')
 const idleReview = document.querySelector('#idleReview')
@@ -16,7 +31,7 @@ const providerStatus = document.querySelector('#provider-status')
 const retryProviders = document.querySelector('#retry-providers')
 const delay = document.querySelector('#delay')
 const status = document.querySelector('output')
-const tabs = [...document.querySelector('.settings-tabs').querySelectorAll('[role="tab"]')]
+const tabs = [...document.querySelector('.settings-tabs').querySelectorAll('[role="tab"]')].filter(tab => !tab.hidden)
 const state = document.querySelector('#runtime-state')
 const pause = document.querySelector('#pause')
 const reason = document.querySelector('#pause-reason')
@@ -35,6 +50,8 @@ const reasons = {
 }
 
 const clients = {
+  codexhost: ['CodexHost', '原项目接续'],
+  belay: ['Belay', '原工作区接续'],
   cli: ['独立终端', '优先原标签页接续'],
   shared: ['终端 · 共用后台', '优先原标签页接续'],
   desktop: ['Codex 桌面端', '新会话接续']
@@ -134,6 +151,49 @@ function renderClient(current, paused) {
   detail.textContent = issue || ''
 }
 
+const manualResults = {
+  checking: '正在核对原对话和交接记录…',
+  started: '新对话已接收交接消息。请在原项目查看进度。',
+  duplicate: '已有接续任务，未重复发送。',
+  changed: '会话状态已变化或未通过检查，已停止补接。',
+  unconfirmed: '无法确认是否送达。请先查看接续对话，避免重复发送。',
+  expired: '本次操作已过期，请重新选择。'
+}
+let choiceSignature, submitting = false
+function renderManual(current, paused) {
+  if (!onMac) return
+  const live = current && runtime?.watching && runtime.stop !== null && options.enabled !== false && !paused
+  const choices = live && Array.isArray(runtime.manual?.choices) ? runtime.manual.choices.filter(item =>
+    selected().has(item.provider) && clients[item.client] && /^[a-f0-9]{64}$/.test(item.key)) : []
+  const signature = JSON.stringify(choices)
+  if (choiceSignature !== signature) {
+    const before = manualSource.value
+    const empty = document.createElement('option')
+    empty.value = ''
+    empty.textContent = choices.length ? '选择要接续的对话' : '暂无可补接的对话'
+    manualSource.replaceChildren(empty)
+    for (const item of choices) {
+      const option = document.createElement('option')
+      const time = new Date(item.ended).toLocaleString('zh-CN', {hour12:false, hour:'2-digit', minute:'2-digit'})
+      option.value = item.key
+      option.textContent = [time, clients[item.client][0], decodeURIComponent(item.project), item.suffix].join(' · ')
+      manualSource.append(option)
+    }
+    manualSource.value = choices.some(item => item.key === before) ? before : ''
+    choiceSignature = signature
+  }
+  const action = options.manualHandoff
+  const result = action && runtime?.manual?.result?.at === action.at ? runtime.manual.result.status : undefined
+  const pending = submitting || (action && Date.now() - action.at < 120000 && (!result || result === 'checking'))
+  manualSource.disabled = !!pending || !choices.length || fields.disabled
+  manualResume.disabled = manualSource.disabled || !choices.some(item => item.key === manualSource.value)
+  const picked = choices.find(item => item.key === manualSource.value)
+  manualInfo.textContent = !live ? '请先开启自动接续并确认监控正在运行。' :
+    pending ? manualResults.checking : picked ? '只接续所选对话，会使用 ' + picked.provider + ' 的额度。' :
+      (result && Date.now() - action.at < 300000 && manualResults[result]) ||
+      '只显示过去 24 小时仍停在失败轮次的普通对话。接续会使用供应商额度。'
+}
+
 function renderStatus() {
   const active = options.enabled !== false
   const ids = selected()
@@ -142,6 +202,7 @@ function renderStatus() {
   const paused = active && options.stopOnRejection !== false &&
     runtime?.stop?.at > (Number(options.resumeAfterStop) || 0)
   pause.hidden = !paused
+  renderManual(current, paused)
   resumeStopped.disabled = !paused || fields.disabled
   reason.textContent = paused ? reasons[runtime.stop.category] || reasons.rejected : ''
   document.querySelector('#pause-time').textContent = paused
@@ -226,6 +287,31 @@ function selected() {
 
 function render() {
   enabled.checked = options.enabled !== false
+  askBranch.checked = options.askBranch === true
+  askBranch.disabled = !enabled.checked
+  continueSubagents.checked = options.continueSubagents === true
+  continueSubagents.disabled = !enabled.checked
+  if (desktop) {
+    desktop.checked = options.desktop === true
+    desktop.disabled = !enabled.checked
+  }
+  if (belay) belay.checked = options.belay === true
+  if (deleteBelayOriginal) {
+    deleteBelayOriginal.checked = options.deleteBelayOriginal === true && belay.checked
+    deleteBelayOriginal.disabled = !enabled.checked || !belay.checked
+  }
+  if (archiveClosedBelay) {
+    archiveClosedBelay.checked = options.archiveClosedBelay === true && belay.checked
+    archiveClosedBelay.disabled = !enabled.checked || !belay.checked
+  }
+  if (belayIdleMinutes) {
+    belayIdleMinutes.value = String([5,15,30,60].includes(options.belayIdleMinutes) ? options.belayIdleMinutes : 0)
+    belayIdleMinutes.disabled = !enabled.checked || !belay.checked || !deleteBelayOriginal.checked
+  }
+  continueGoal.checked = options.continueGoal === true
+  continueGoal.disabled = !enabled.checked
+  archiveOriginal.checked = options.archiveOriginal === true
+  archiveOriginal.disabled = !enabled.checked
   const tools = options.protectTools !== false
   if (protectTools) protectTools.checked = tools
   if (rewriteToolCalls) rewriteToolCalls.checked = options.rewriteToolCalls === true
@@ -309,9 +395,9 @@ async function init() {
     options = { ...await magpie.options.get() }
     delete options.alerts
     delete options.quality
-    delete options.askBranch
+    if (!onMac) delete options.askBranch
     delete options.queueHandoff
-    delete options.tabMode
+    if (!onMac) delete options.tabMode
     fields.disabled = false
     render()
     if (document.head) {
@@ -345,15 +431,22 @@ async function save(next) {
   }
 }
 
-fields.addEventListener('change', () => {
+fields.addEventListener('change', event => {
+  if (event?.target === manualSource) return
   const next = { ...options, enabled: enabled.checked,
     protectTools: protectTools ? protectTools.checked : options.protectTools !== false,
+    ...(onMac ? {askBranch:askBranch.checked, continueSubagents:continueSubagents.checked,
+      desktop: desktop.checked, archiveOriginal: archiveOriginal.checked, continueGoal: continueGoal.checked,
+      belay: belay.checked, deleteBelayOriginal: belay.checked && deleteBelayOriginal.checked,
+      archiveClosedBelay: belay.checked && archiveClosedBelay.checked,
+      belayIdleMinutes: belay.checked && deleteBelayOriginal.checked ? Number(belayIdleMinutes.value) : 0} : {}),
     delaySeconds: Number(delay.value), stopOnRejection: stopOnRejection.checked }
+  if (!onMac) delete next.tabMode
   if (rewriteToolCalls) next.rewriteToolCalls = rewriteToolCalls.checked
   if (rewriteReplies) next.rewriteReplies = rewriteReplies.checked
   if (protectSubagents) next.protectSubagents = protectSubagents.checked
   if (protectMagpie) next.protectMagpie = protectMagpie.checked
-  if (idleReview && reviewRepo) {
+  if (!onMac && idleReview && reviewRepo) {
     next.idleReview = idleReview.checked
     next.reviewRepo = reviewRepo.value.trim().replace(/^(["'])(.+)\1$/, '$2')
     if (!next.idleReview) next.reviewSince = 0
@@ -363,5 +456,26 @@ fields.addEventListener('change', () => {
 })
 retryProviders.addEventListener('click', loadProviders)
 resumeStopped.addEventListener('click', () => save({ ...options, resumeAfterStop: Date.now() }))
+if (onMac) {
+  manualSource.addEventListener('change', renderStatus)
+  manualResume.addEventListener('click', async () => {
+    renderStatus()
+    if (manualResume.disabled || submitting) return
+    const key = manualSource.value
+    submitting = true
+    renderStatus()
+    try {
+      const latest = await magpie.options.get()
+      if (latest.enabled === false || latest.manualHandoff?.at !== options.manualHandoff?.at) {
+        options = {...latest}
+        status.value = '设置已变更，请重新核对。'
+        return
+      }
+      manualSource.value = ''
+      await save({...latest, manualHandoff:{key,at:Date.now()}})
+    } catch { status.value = '无法读取最新设置，请重试。' }
+    finally { submitting = false; renderStatus() }
+  })
+}
 
 init()

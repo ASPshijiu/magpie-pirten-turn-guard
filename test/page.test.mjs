@@ -10,14 +10,37 @@ import { readStop, recordStop } from '../stop.mjs'
 const root = new URL('../', import.meta.url)
 const read = file => readFile(new URL(file, root), 'utf8')
 
+test('Mac goal continuation is independent of archiving and opt-in',async()=>{
+  const pkg=JSON.parse(await read('package.json'))
+  assert.equal(pkg.magpie.options.continueGoal,false)
+  const page=await read('page/index.html')
+  assert.match(page,/<label class="mac">\s*<span>自动接续目标模式（\/goal）<\/span>\s*<input id="continueGoal" type="checkbox" role="switch">/)
+  const js=await read('page/settings.js')
+  assert.match(js,/continueGoal\.checked = options\.continueGoal === true/)
+  assert.match(js,/continueGoal: continueGoal\.checked/)
+  assert.match(js,/continueGoal\.disabled = !enabled.checked/)
+})
+
+test('automatic archive is a separate, opt-in Mac setting', async () => {
+  const pkg = JSON.parse(await read('package.json'))
+  assert.equal(pkg.magpie.options.archiveOriginal,false)
+  const page = await read('page/index.html')
+  assert.match(page,/<label class="mac">\s*<span>接续成功后自动归档原对话<\/span>\s*<input id="archiveOriginal" type="checkbox" role="switch">/)
+  const js = await read('page/settings.js')
+  assert.match(js,/archiveOriginal\.checked = options\.archiveOriginal === true/)
+  assert.match(js,/archiveOriginal: archiveOriginal\.checked/)
+  assert.match(js,/archiveOriginal\.disabled = !enabled\.checked/)
+})
+
 test('the desktop sidebar can still load either cached entry after a plugin upgrade', async () => {
   const pkg = JSON.parse(await read('package.json'))
   // v1.9.0 used providers.html. Change the entry URL to replace its cached frame.
   assert.equal(pkg.magpie.page.file, 'page/index.html')
   const html = await read(pkg.magpie.page.file)
   assert.equal(pkg.magpie.options.queueHandoff, undefined)
-  assert.equal(pkg.magpie.options.askBranch, undefined)
-  assert.doesNotMatch(html, /id="(?:queueHandoff|askBranch)"/)
+  assert.equal(pkg.magpie.options.askBranch, false)
+  assert.doesNotMatch(html, /id="queueHandoff"/)
+  assert.match(html, /<label class="mac">\s*<span>接续前多发.*\s*<input id="askBranch"/)
   assert.equal(pkg.magpie.options.stopOnRejection, true)
   assert.match(html, /供应商返回 HTTP 400 时自动接续主会话/)
   assert.match(html, /插件会尝试接续一次.*报错内容可以为空/)
@@ -88,7 +111,7 @@ test('privacy help starts collapsed and explains each switch in display order', 
   assert.match(entries[4][2], /占位符.*还原/)
 })
 
-async function settingsPage(initial, list, runtimeCSS = '') {
+async function settingsPage(initial, list, runtimeCSS = '', platform='Win32') {
   let focused, failSave = false
   const saved = []
   class Element {
@@ -156,7 +179,7 @@ async function settingsPage(initial, list, runtimeCSS = '') {
       sheet.onload()
     }},
     addEventListener() {}
-  }, magpie, atob, clearTimeout, setTimeout, setInterval(fn) { refresh = fn },
+  }, magpie, navigator:{platform}, atob, clearTimeout, setTimeout, setInterval(fn) { refresh = fn },
   getComputedStyle: () => ({getPropertyValue: key =>
     key === '--pirten-runtime' ? runtimeCSS.match(/--pirten-runtime:([^}]+)/)?.[1] || '' : ''})})
   return {
@@ -256,6 +279,42 @@ test('runtime updates need neither environment scans nor interaction history', a
   const data = await css({at:123,watching:true,env:{cli:'private'},last:{at:123},matchedAt:123})
   const encoded = data.match(/--pirten-runtime:([^}]+)/)[1]
   assert.deepEqual(JSON.parse(atob(encoded)), {at:123,watching:true})
+})
+
+test('Mac 手动接续选择明确失败轮次，避免自动选中、重复提交或覆盖其他选项',async t=>{
+  const {css}=await statusFiles(t)
+  const initial={enabled:true,providers:['pirten'],archiveOriginal:true,belay:true,belayIdleMinutes:5}
+  const item={key:'a'.repeat(64),provider:'pirten',ended:Date.now()-80000,project:'19X',suffix:'abcd01',client:'codexhost'}
+  const page=await settingsPage(initial,[{id:'pirten'}],await css({watching:true,manual:{choices:[item]}}),'MacIntel')
+  const select=page.element('#manual-source'),button=page.element('#manual-resume')
+  assert.equal(button.disabled,true);assert.equal(select.childElementCount,2)
+  assert.match(select.children[1].textContent,/19X.*abcd01/)
+  select.value=item.key;select.handlers.change({stopPropagation(){}});assert.equal(button.disabled,false)
+  await button.handlers.click();await button.handlers.click()
+  assert.equal(page.saved.length,1);const {manualHandoff,...rest}=page.saved[0]
+  assert.deepEqual(rest,initial);assert.equal(manualHandoff.key,item.key);assert.ok(manualHandoff.at>item.ended)
+  page.update(await css({watching:true,manual:{choices:[],result:{at:manualHandoff.at,status:'started'}}}))
+  assert.match(page.element('#manual-info').textContent,/已接收/);assert.equal(button.disabled,true)
+  page.update(await css({watching:true,manual:{choices:[item]},stop:{at:Date.now(),category:'rejected'}}))
+  assert.equal(select.disabled,true)
+})
+
+test('Mac 桌面端单独开启，保留原有 Belay 空闲时间、供应商和目标开关',async()=>{
+  const initial={providers:['pirten','2'],enabled:true,delaySeconds:5,askBranch:true,continueGoal:false,
+    archiveOriginal:true,belay:true,deleteBelayOriginal:true,archiveClosedBelay:true,belayIdleMinutes:5}
+  const page=await settingsPage(initial,[],'','MacIntel')
+  assert.equal(page.element('#desktop').checked,false)
+  assert.equal(page.element('#continueSubagents').checked,false)
+  page.element('#continueSubagents').checked=true
+  page.element('#desktop').checked=true
+  page.element('fieldset').handlers.change()
+  const saved=page.saved.at(-1)
+  assert.equal(saved.desktop,true)
+  for (const [key,value] of Object.entries(initial)) assert.deepEqual(saved[key],value,key)
+  const loaded=await settingsPage(saved,[],'','MacIntel')
+  assert.equal(loaded.element('#desktop').checked,true)
+  assert.equal(loaded.element('#continueSubagents').checked,true)
+  assert.equal(loaded.element('#belayIdleMinutes').value,'5')
 })
 
 test('feature buttons switch panels and support keyboard navigation without saving options', async () => {

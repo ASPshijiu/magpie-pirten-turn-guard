@@ -5,6 +5,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { candidate, isLocalCodexUsage, isModelRoute, surfaceFile } from './handoff.mjs'
 import { childCandidate } from './subagent.mjs'
+import { supplierStop } from './stop.mjs'
 
 const defaultHome = process.env.CODEX_HOME || path.join(os.homedir(), '.codex')
 const blockSize = 256 * 1024
@@ -18,6 +19,24 @@ const oldHandoff = 7 * oldRow
 export const fresh = (requests, now = Date.now()) => requests.filter(item => now - item.ended <= oldHandoff)
   .map(item => now - item.ended > staleAfter ? {...item, late: true} : item)
 export const cursorFile = home => path.join(home, 'pirten-handoff', 'usage-cursor.json')
+
+// A user switch-off discards outstanding work. Deleting the file here would
+// replay the last minute as a first install when the switch turns back on.
+export function pauseUsage(home) {
+  return save(cursorFile(home), {paused:true,offset:0,providers:[],pending:[]})
+}
+
+// Mac 的三个入口仍使用同一个持久游标。只保留调度需要的字段，正文和拒绝原文不写入游标。
+function requestsFor(root,row,now,mac,tracked=false) {
+  const background = isSuccessor(root,row)
+  if (!mac) return [candidate(row,now,row.provider,background,tracked),
+    childCandidate(row,now,row.provider,tracked ? Infinity : undefined,background)]
+  const target = row.agent==='belay' && mac.belay ? 'belay' : 'codexhost'
+  if (row.agent==='pirten_guard' && !background) return []
+  const main=candidate(row,now,row.provider,target,mac.desktop,{extended:!mac.strict,unread:tracked})
+  const child=mac.children && childCandidate(row,now,row.provider,tracked ? Infinity : undefined,background,{target,desktop:mac.desktop})
+  return [main,child]
+}
 
 function isSuccessor(root, row) {
   return row.agent === 'pirten_guard' && isLocalCodexUsage(row, {includeGuard: true}) &&
@@ -74,23 +93,37 @@ async function recentStart(handle, size, since, block) {
   return 0
 }
 
-async function scanRecent(handle, size, judge, since, block, providers, now, home) {
+async function scanRecent(handle, size, judge, since, block, providers, now, home, mac, manual=false) {
   const recent = new Map()
   const start = await recentStart(handle, size, since, block)
   const offset = await scan(handle, start, size, async row => {
     if (!(Date.parse(row.t) + Number(row.ms) > since)) return
     const blocked = row.status >= 400 && await judge?.(row)
     // A rejected subagent request names only its root conversation.
-    const child = !blocked && providers.has(row.provider) &&
-      childCandidate(row, now, row.provider, undefined, isSuccessor(home, row))
+    const [request,child] = !blocked && providers.has(row.provider) ? requestsFor(home,row,now,mac,manual) : []
     if (child) recent.set(requestKey(child), child)
-    if ((row.kind && row.kind !== 'compact') || !isLocalCodexUsage(row, {includeGuard:true})) return
+    if ((row.kind && row.kind !== 'compact') || !isLocalCodexUsage(row, {includeGuard:true}) && !(mac?.belay && isLocalCodexUsage(row,'belay'))) return
     recent.delete(row.session)
     if (blocked || !providers.has(row.provider)) return
-    const request = candidate(row, now, row.provider, isSuccessor(home, row))
-    if (request) recent.set(request.limit ? requestKey(request) : request.id, request)
+    if (request) recent.set(request.limit && !manual ? requestKey(request) : request.id, request)
   })
   return {offset, requests: [...recent.values()]}
+}
+
+// 手动补接只读最近一天的记录，不移动自动监控的游标。只保留各会话的最后一次主请求。
+export async function manualFailures(home,file,settings,now) {
+  let handle
+  try {
+    handle=await open(file,'r')
+    const since=Math.max(now-oldRow,Number(settings.resumeAfterStop)||0)
+    const rejected=row=>supplierStop(row,settings.providers,settings.resumeAfterStop,settings)
+    const result=await scanRecent(handle,(await handle.stat()).size,rejected,since,blockSize,
+      settings.providers,now,home,{...settings,children:false},true)
+    return result.requests.sort((a,b)=>b.ended-a.ended)
+  } catch(error) {
+    if (error.code==='ENOENT' && !handle) return []
+    throw error
+  } finally {await handle?.close()}
 }
 
 export async function rescan(file, judge, since, block = blockSize, providers = new Set(), now = Date.now()) {
@@ -134,7 +167,7 @@ async function save(file, state) {
 
 // The host persists the unread boundary and the delay queue together. A
 // crash before dispatch replays that queue, protected by the per-turn lock.
-export function followUsage(file, consume, onSuccess, onFailure, root = defaultHome, {durable = false} = {}) {
+export function followUsage(file, consume, onSuccess, onFailure, root = defaultHome, {durable = false,mac} = {}) {
   const checkpoint = cursorFile(root)
   const outstanding = new Map()
   let position, loaded = false, dirty = false
@@ -156,10 +189,14 @@ export function followUsage(file, consume, onSuccess, onFailure, root = defaultH
     if (durable && !loaded) {
       prior = await restore(checkpoint)
       for (const item of prior?.pending || []) {
-        if (!item || !isLocalCodexUsage({agent:'codex',session:item.id}) || !isModelRoute(item.model) ||
+        if (!item || !isLocalCodexUsage({agent:'codex',session:item.id}) || (!isModelRoute(item.model) && !(mac?.desktop && item.desktopOnly && typeof item.model==='string' && /^[\w.-]+$/.test(item.model))) ||
             !Number.isFinite(item.startedAt) || !Number.isFinite(item.ended) || item.ended < item.startedAt) continue
         const {id, model, provider, startedAt, ended, compact, background, limit, child} = item
-        collect({id, model, provider, startedAt, ended, compact, background, limit, child}, oldHandoff)
+        if (mac && (item.target!=='codexhost' && !(mac.belay && item.target==='belay') ||
+            item.desktopOnly && !mac.desktop || child && !mac.children || item.kind && !['compact','other400'].includes(item.kind))) continue
+        if (!mac && item.target) continue
+        collect({id, model, provider, startedAt, ended, compact, background, limit, child,
+          ...(mac ? {target:item.target,desktopOnly:item.desktopOnly,kind:item.kind} : {})},oldHandoff)
       }
     }
     let handle
@@ -172,9 +209,11 @@ export function followUsage(file, consume, onSuccess, onFailure, root = defaultH
       if (!handle && prior?.offset) return
       const valid = prior && size >= prior.offset && (!durable || prior.digest === await signature(handle, prior.offset))
       let offset = valid ? prior.offset : 0
-      if (durable && !valid && size) {
+      if (durable && prior?.paused) {
+        offset = size
+      } else if (durable && !valid && size) {
         const recent = await scanRecent(handle, size, onFailure, Math.max(now - 60000, resumedAt),
-          blockSize, providers, now, root)
+          blockSize, providers, now, root, mac)
         offset = recent.offset
         for (const request of recent.requests) collect(request)
       } else if (offset < size) {
@@ -187,10 +226,12 @@ export function followUsage(file, consume, onSuccess, onFailure, root = defaultH
           // freshness boundary. A new selection cannot adopt old failures.
           const tracked = durable && valid && prior.providers.includes(row.provider)
           if (providers.has(row.provider)) {
-            collect(candidate(row, now, row.provider, background, tracked))
-            collect(childCandidate(row, now, row.provider, tracked ? Infinity : undefined, background))
+            for (const req of requestsFor(root,row,now,mac,tracked)) collect(req)
           }
-          if (row.status === 200 && !row.kind && (background || isLocalCodexUsage(row))) onSuccess?.(row.session)
+          if (row.status === 200 && !row.kind && onSuccess) {
+            if (mac?.belay && isLocalCodexUsage(row,'belay')) onSuccess(row.session,'belay')
+            else if (background || isLocalCodexUsage(row)) mac ? onSuccess(row.session,'codexhost') : onSuccess(row.session)
+          }
         })
       }
       const ids = [...providers].sort()

@@ -29,10 +29,12 @@ const rejected = status => Number.isInteger(status) && status >= 400 && status <
 
 // Use the actual upstream response, regardless of who started the thread or
 // wrote the latest message. A local error has no upstream status.
-export function supplierStop(row, providers, resumedAt = 0) {
+export function supplierStop(row, providers, resumedAt = 0, mac) {
+  const target=mac?.belay && row?.agent==='belay' ? 'belay' : {includeGuard:true}
+  const endpoint=typeof row?.ep==='string' ? row.ep.split(' → ')[0] : ''
   if (!providers.has(row?.provider) || (row.kind && !agentKinds.has(row.kind)) ||
-      !isLocalCodexUsage(row, {includeGuard: true}) ||
-      typeof row.ep !== 'string' || row.ep.split(' → ')[0] !== '/v1/responses' ||
+      !isLocalCodexUsage(row,target) ||
+      (endpoint!=='/v1/responses' && !(mac && endpoint==='/backend-api/codex/responses')) ||
       row.err_type === 'agent_canceled' || !rejected(row.status) || !rejected(row.upstream_status)) return
   const ended = Date.parse(row.t) + Number(row.ms)
   if (!Number.isFinite(ended) || ended <= (Number(resumedAt) || 0)) return

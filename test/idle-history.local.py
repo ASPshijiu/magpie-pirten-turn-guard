@@ -12,13 +12,17 @@ import idle_review as review
 
 home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex").resolve()
 file = Path.home() / ".config" / "magpie" / "usage.jsonl"
-rows = [r for r in review.records(file) if r.get("kind") == "collab_spawn"
-        and r.get("status") == 200 and r.get("response_id")]
+rows, guard = [], []
+for source in [*sorted((file.parent / "usage-archive").glob("*.jsonl*")), file]:
+    for row in review.gateway_rows(source):
+        if row.get("status") != 200 or not row.get("response_id"):
+            continue
+        if row.get("kind") == "collab_spawn":
+            rows.append(row)
+        elif (row.get("agent") == "pirten_guard" and not row.get("kind") and
+              row.get("ep") == "/v1/responses" and row.get("t", "").startswith("2026-12-30T20:56:")):
+            guard.append(row)
 assert rows, "missing local subagent history"
-guard = [r for source in [file, *sorted((file.parent / "usage-archive").glob("*.jsonl*"))]
-         for r in review.gateway_rows(source) if r.get("agent") == "pirten_guard" and
-         r.get("status") == 200 and r.get("response_id") and not r.get("kind") and
-         r.get("ep") == "/v1/responses" and r.get("t", "").startswith("2026-12-30T20:56:")]
 assert len(guard) >= 3, "missing Dec 30 idle review replies"
 guard_index = review.usage_index(guard)
 for row in guard:

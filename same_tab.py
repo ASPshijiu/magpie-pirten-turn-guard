@@ -13,7 +13,7 @@ import sys
 import time
 import unicodedata
 from ctypes import wintypes as w
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 kernel = ct.WinDLL("kernel32", use_last_error=True)
 kernel.CreateFileW.restype = w.HANDLE
@@ -1638,7 +1638,7 @@ def shared_frame(frame, home, brief):
     sid = brief["source"]
     cwd = status_path(brief["cwd"])
     paths = [field for field in fields
-             if Path(field).is_absolute() or field.startswith(("~\\", "~/")) or field == "~"]
+             if PureWindowsPath(field).is_absolute() or field.startswith(("~\\", "~/")) or field == "~"]
     if any(status_path(field) != cwd for field in paths):
         return False
     ids = [field for field in fields if UUID.fullmatch(field)]

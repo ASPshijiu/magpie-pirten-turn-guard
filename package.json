@@ -4,13 +4,46 @@
   "private": true,
   "license": "MIT",
   "type": "module",
-  "description": "Pirten百轮守护 · Codex CLI 和桌面端在上游 HTTP 400 导致任务中断时自动接续一次。",
-  "keywords": ["magpie-plugin", "magpie", "pirten", "codex", "windows-terminal"],
+  "description": "Pirten百轮守护 · Windows 和 macOS 上 Codex 遇到上游 HTTP 400 时自动接续，Mac 支持 CodexHost 和 Belay。",
+  "keywords": [
+    "magpie-plugin",
+    "magpie",
+    "pirten",
+    "codex",
+    "windows-terminal",
+    "macos",
+    "codexhost",
+    "belay"
+  ],
   "repository": {
     "type": "git",
     "url": "https://github.com/jliushi/magpie-pirten-turn-guard.git"
   },
-  "files": ["pirten.hooks.mjs", "usage.mjs", "privacy.middleware.mjs", "handoff.mjs", "launch.mjs", "successor.mjs", "subagent.mjs", "stop.mjs", "runtime.mjs", "same_tab.py", "idle_review.py", "page/index.html", "page/providers.html", "page/settings.js", "page/settings.css", "README.md", "LICENSE"],
+  "files": [
+    "pirten.hooks.mjs",
+    "usage.mjs",
+    "privacy.middleware.mjs",
+    "handoff.mjs",
+    "launch.mjs",
+    "successor.mjs",
+    "subagent.mjs",
+    "stop.mjs",
+    "runtime.mjs",
+    "same_tab.py",
+    "idle_review.py",
+    "codexhost.mjs",
+    "belay.mjs",
+    "belay-sync.mjs",
+    "desktop.mjs",
+    "mac-guard.mjs",
+    "manual.mjs",
+    "page/index.html",
+    "page/providers.html",
+    "page/settings.js",
+    "page/settings.css",
+    "README.md",
+    "LICENSE"
+  ],
   "magpie": {
     "name": "Pirten百轮守护",
     "summary": {
@@ -19,21 +52,50 @@
     },
     "hooks": "./pirten.hooks.mjs",
     "middleware": "./privacy.middleware.mjs",
-    "permissions": ["providers:list"],
-    "options": { "enabled": true, "providers": [], "delaySeconds": 1, "stopOnRejection": true, "resumeAfterStop": 0, "protectTools": true, "rewriteToolCalls": false, "rewriteReplies": false, "protectSubagents": true, "protectMagpie": false, "idleReview": false, "reviewRepo": "", "reviewSince": 0 },
+    "permissions": [
+      "providers:list"
+    ],
+    "options": {
+      "enabled": true,
+      "providers": [],
+      "delaySeconds": 1,
+      "stopOnRejection": true,
+      "resumeAfterStop": 0,
+      "protectTools": true,
+      "rewriteToolCalls": false,
+      "rewriteReplies": false,
+      "protectSubagents": true,
+      "protectMagpie": false,
+      "idleReview": false,
+      "reviewRepo": "",
+      "reviewSince": 0,
+      "askBranch": false,
+      "continueGoal": false,
+      "desktop": false,
+      "archiveOriginal": false,
+      "belay": false,
+      "deleteBelayOriginal": false,
+      "archiveClosedBelay": false,
+      "belayIdleMinutes": 0,
+      "continueSubagents": false
+    },
     "page": {
       "title": "Pirten百轮守护",
-      "titles": { "zh": "Pirten百轮守护", "zh-TW": "Pirten百輪守護" },
+      "titles": {
+        "zh": "Pirten百轮守护",
+        "zh-TW": "Pirten百輪守護"
+      },
       "file": "page/index.html"
     }
   },
   "scripts": {
     "test": "npm run test:unit && npm run test:terminal && npm run test:history",
     "test:unit": "node --test test/*.test.mjs",
-    "test:terminal": "py -3 -B -m unittest discover -s test -p test_*.py",
+    "test:terminal": "node test/terminal.mjs",
     "test:history": "node --test test/history-replay.local.mjs && py -3 -B test/idle-history.local.py",
     "corpus:record": "py -3 -X utf8 -B test/record-history.local.py",
     "test:corpus": "node --experimental-sqlite test/replay-corpus.local.mjs",
-    "test:all": "npm test"
+    "test:all": "npm test",
+    "test:history:mac": "node --test test/codexhost-replay.local.mjs"
   }
 }

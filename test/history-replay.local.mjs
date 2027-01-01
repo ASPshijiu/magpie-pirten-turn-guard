@@ -4,6 +4,7 @@ import { execFileSync } from 'node:child_process'
 import { appendFile, copyFile, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
+import { gunzipSync } from 'node:zlib'
 import { candidate, findRollout, handoffFolder, readHandoff, surfaceFile } from '../handoff.mjs'
 import { onProvider } from '../privacy.middleware.mjs'
 import { helperResult, launchHandoff, launchPending, transfer } from '../launch.mjs'
@@ -24,8 +25,23 @@ async function requireLocalFile(file, label) {
 }
 
 async function usageRows() {
-  return (await requireLocalFile(usageFile, 'Magpie usage.jsonl'))
-    .split('\n').filter(Boolean).map(line => JSON.parse(line))
+  const parse = text => text.split('\n').map(line => line.replace(/^\0+/, '')).filter(Boolean).map(line => JSON.parse(line))
+  const active = parse(await requireLocalFile(usageFile, 'Magpie usage.jsonl'))
+  // The earliest fixed replay is Dec 25. Magpie rotates the whole log, including
+  // those requests, so walk backwards until the recording covers that date.
+  const parts = [active]
+  const archive = path.join(path.dirname(usageFile), 'usage-archive')
+  const names = await readdir(archive).catch(error => {
+    if (error.code === 'ENOENT') return []
+    throw error
+  })
+  for (const name of names.filter(name => /\.jsonl(?:\.gz)?$/.test(name)).sort().reverse()) {
+    if (parts[0][0]?.t?.slice(0, 10) < '2026-12-25') break
+    const bytes = await readFile(path.join(archive, name))
+    const rows = parse((name.endsWith('.gz') ? gunzipSync(bytes) : bytes).toString('utf8'))
+    if (rows.length) parts.unshift(rows)
+  }
+  return parts.flat()
 }
 
 // Classify expected outcomes from the gateway, before invoking plugin code.

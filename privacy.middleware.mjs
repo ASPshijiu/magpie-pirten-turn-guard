@@ -483,7 +483,7 @@ const startedAt = id => parseInt(id.replace(/-/g, '').slice(0, 12), 16)
 export function onProvider(body, ctx) {
   const options = ctx.options || {}
   // "pirten_guard" is this plugin's own app-server client (idle review).
-  if (ctx.protocol !== 'responses' || (ctx.agent !== 'codex' && ctx.agent !== 'pirten_guard')) return
+  if (ctx.protocol !== 'responses' || (ctx.agent !== 'codex' && ctx.agent !== 'pirten_guard' && !(ctx.agent === 'belay' && options.belay === true))) return
   const known = threadIds(body, ctx)
   const thread = known[0]
   const earlier = !!thread && startedAt(thread) < earlierDefaultsBefore

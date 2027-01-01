@@ -29,7 +29,7 @@
     </div>
     <nav class="settings-tabs" role="tablist" aria-label="功能设置">
       <button id="handoff-tab" type="button" role="tab" aria-selected="true" aria-controls="handoff-panel">自动接续</button>
-      <button id="review-tab" type="button" role="tab" aria-selected="false" aria-controls="review-panel" tabindex="-1">空闲审查</button>
+      <button class="windows" id="review-tab" type="button" role="tab" aria-selected="false" aria-controls="review-panel" tabindex="-1">空闲审查</button>
       <button id="privacy-tab" type="button" role="tab" aria-selected="false" aria-controls="privacy-panel" tabindex="-1">脱敏</button>
     </nav>
     <fieldset disabled>
@@ -48,6 +48,62 @@
           <span>供应商返回 HTTP 400 时自动接续主会话</span>
           <input id="enabled" type="checkbox" role="switch">
         </label>
+        <div class="mac manual-handoff">
+          <div class="manual-row">
+            <select id="manual-source" aria-label="选择要补接的失败对话" aria-describedby="manual-info" disabled>
+              <option value="">正在检查失败对话…</option>
+            </select>
+            <button id="manual-resume" type="button" disabled>手动接续</button>
+          </div>
+          <p id="manual-info" role="status">只补接过去 24 小时仍停在失败轮次的普通对话。接续会使用供应商额度。</p>
+        </div>
+        <label class="mac">
+          <span>接续前多发一句「查询当前git分支」</span>
+          <input id="askBranch" type="checkbox" role="switch">
+        </label>
+      <label class="mac">
+        <span>同时支持 Mac 上的 Codex 桌面端</span>
+        <input id="desktop" type="checkbox" role="switch" aria-describedby="desktop-note">
+      </label>
+      <p class="mac" id="desktop-note">在原项目创建新对话，自动打开并执行排队的交接消息。只接续经 Magpie 转发、无需审批且完全访问的本机普通对话。接续会使用所选供应商的额度。</p>
+      <label class="mac">
+        <span>同时支持本机 Belay 的 Codex 会话</span>
+        <input id="belay" type="checkbox" role="switch">
+      </label>
+      <label class="mac">
+        <span>Belay 接续成功后自动删除原对话</span>
+        <input id="deleteBelayOriginal" type="checkbox" role="switch" aria-describedby="belay-delete-note">
+      </label>
+      <p class="mac" id="belay-delete-note"><strong>删除后在 Belay 中不可恢复。</strong>开启后，等新对话读完摘要并收到模型回复，确认原对话没有新消息再删除。请先保存草稿。</p>
+      <label class="mac">
+        <span>旧会话还有后台任务时</span>
+        <select id="belayIdleMinutes" aria-describedby="idle-note">
+          <option value="0">等后台任务退出</option>
+          <option value="5">新会话空闲 5 分钟后关闭</option>
+          <option value="15">新会话空闲 15 分钟后关闭</option>
+          <option value="30">新会话空闲 30 分钟后关闭</option>
+          <option value="60">新会话空闲 60 分钟后关闭</option>
+        </select>
+      </label>
+      <p class="mac" id="idle-note">旧命令全部退出后立即核对删除。若仍有命令，所选时限从新会话成功完成且没有后台任务时开始计算，新活动会重新计时。<strong>关闭旧会话会中断其中的构建或模拟器。</strong></p>
+      <label class="mac">
+        <span>Belay 关闭会话后，在 Codex 中同步归档</span>
+        <input id="archiveClosedBelay" type="checkbox" role="switch" aria-describedby="belay-sync-note">
+      </label>
+      <p class="mac" id="belay-sync-note">适用于本机观察到的手动关闭和自动删除。可在 Codex 的已归档列表中恢复。跳过已置顶、已分组或仍有任务的会话。</p>
+      <label class="mac">
+        <span>自动接续目标模式（/goal）</span>
+        <input id="continueGoal" type="checkbox" role="switch">
+      </label>
+      <label class="mac">
+        <span>接续成功后自动归档原对话</span>
+        <input id="archiveOriginal" type="checkbox" role="switch">
+      </label>
+        <label class="mac">
+          <span>子代理中断后通知主会话补派</span>
+          <input id="continueSubagents" type="checkbox" role="switch" aria-describedby="child-note">
+        </label>
+        <p class="mac" id="child-note">确认子代理因供应商 HTTP 400 中断后，给主会话排一条可见消息。主会话继续工作会消耗额度。已重新派发的任务会跳过。</p>
         <label>
           <span>平台限制使用时暂停自动接续</span>
           <input id="stopOnRejection" type="checkbox" role="switch" checked>
@@ -65,16 +121,19 @@
         <details>
           <summary>停止保护什么时候触发？</summary>
           <p>所选供应商明确提示疑似真实密钥、安全违规、因脱敏代理强制停止会话，或永久停用账号的 API 调用时，暂停全部自动接续。普通会话、接续会话和自动审查都适用。</p>
-          <p>百次调用或 250K 撞限时继续接续。其他 400 错误若在交接后不足 3 次回复时连续出现，将停止该接续链。</p>
+          <p>80 轮、百次调用或 250K 撞限时继续接续。其他 400 错误若在交接后不足 3 次回复时连续出现，将停止该接续链。</p>
         </details>
         <details>
           <summary>什么时候会自动接续？</summary>
-          <p>所选供应商返回 HTTP 400，且 Codex 同一轮以错误结束时，插件会尝试接续一次。百次调用、250K 上限和其他 400 报错都适用，报错内容可以为空。</p>
+          <p class="mac">Mac 只在原对话仍停在同一失败轮次时接续。原对话恢复、取消、出现权限或安全限制时跳过。</p>
+          <p>所选供应商返回 HTTP 400，且 Codex 同一轮以错误结束时，插件会尝试接续一次。80 轮、百次调用、250K 上限和其他 400 报错都适用，报错内容可以为空。</p>
         </details>
         <details>
           <summary>新会话会接到哪些内容？</summary>
+          <p class="mac">自动归档适用于 Codex 桌面端和 CodexHost。确认读完摘要并收到模型响应后，等旧会话释放写入锁和后台命令再归档。目标接续仅用于 CodexHost。Belay 单独设置删除和同步归档。</p>
+          <p class="mac">Codex 自动加载项目指令和环境信息。插件在本机读取 Git 分支，默认只发一条交接提示。开启额外提问后，先发「查询当前git分支」，等回答结束再发交接提示。</p>
           <p>新会话收到原任务、最新要求、进度和 Git 分支。插件先核对模型、审批和权限，设置一致时才会交接。</p>
-          <p>终端优先在原标签页接续。切换焦点、输入草稿或开始新一轮对话时，插件从后台接续已中断的任务。桌面端优先打开新会话。</p>
+          <p class="windows">终端优先在原标签页接续。切换焦点、输入草稿或开始新一轮对话时，插件从后台接续已中断的任务。桌面端优先打开新会话。</p>
           <p>交接文件暂存在 Codex 数据目录下的 <code>pirten-handoff</code> 文件夹。新会话完整读取并继续工作后，插件会自动删除这份文件。</p>
         </details>
       </section>

@@ -5,12 +5,21 @@ import { fileURLToPath } from 'node:url'
 import os from 'node:os'
 import path from 'node:path'
 import { cleanupReadBrief, findRollout, selectedProviders, threadSurface } from './handoff.mjs'
-import { cursorFile, followUsage, fresh, requestKey, staleAfter } from './usage.mjs'
-export { followUsage, rescan } from './usage.mjs'
+import { cursorFile, followUsage as readUsage, fresh, requestKey, staleAfter } from './usage.mjs'
+export { rescan } from './usage.mjs'
+import { archiveQueue, createGuard, handoffDelay } from './mac-guard.mjs'
+export { archiveQueue, createGuard, handoffDelay }
+
+// 兼容 Mac 原有的本地回放入口。
+export function followUsage(file,consume,success,...args) {
+  if (typeof args[0]!=='string') return readUsage(file,consume,success,...args)
+  const [,belay,onFailure,desktop]=args
+  return readUsage(file,consume,success,onFailure,undefined,{mac:{belay,desktop,strict:true}})
+}
 import { childThread, codexBinaries, findCodex, recoverDrafts, recoverFocus, recoverPending, transfer, watchRuns,
   withdrawPending } from './launch.mjs'
 import { findDesktopCodex } from './successor.mjs'
-import { clearNotice, notify, startStatus } from './runtime.mjs'
+import { clearNotice, installedPlugin, notify, startStatus } from './runtime.mjs'
 import { continueSubagents, withdrawSubagents } from './subagent.mjs'
 import { isStopped, recordStop, supplierStop } from './stop.mjs'
 
@@ -165,13 +174,6 @@ function scheduleCleanup(reader) {
   cleaning.set(reader, task)
 }
 
-// The usage watcher can see an error up to a poll interval after it ended.
-// Count that interval toward the configured delay, not on top of it.
-export function handoffDelay(ended, seconds, now = Date.now()) {
-  const delay = Math.max(1, Math.min(30, Number(seconds) || 1)) * 1000
-  return Math.max(0, delay - Math.max(0, now - ended))
-}
-
 // Still undecided: the request stays in the cursor and is tried again.
 const unfinished = new Set(['app-server-failed', 'codex-missing', 'subagent-waiting', 'claimed', 'resume-unconfirmed'])
 
@@ -181,14 +183,7 @@ export function retryDelay(retry, reason) {
     ? Math.min(10 * 60_000, 30_000 * 2 ** (retry - 1)) : Math.min(60_000, 5000 * retry)
 }
 
-export function installedPlugin(plugins, folder) {
-  const name = 'github:jliushi/magpie-pirten-turn-guard'
-  return plugins?.find(item => {
-    if (typeof item?.spec !== 'string') return false
-    const spec = item.spec.toLowerCase()
-    return spec === name || (path.isAbsolute(spec) && path.resolve(spec) === path.resolve(folder.toLowerCase()))
-  })
-}
+export { installedPlugin }
 
 // A retired host gets no more requests, yet may still hold delayed work. The
 // saved options say whether the user has since switched it off for a supplier.
@@ -354,6 +349,7 @@ function stop() {
 }
 
 export function onRequest(_body, ctx) {
+  if (macGuard) return macGuard.onRequest(_body, ctx)
   if (process.platform !== 'win32' || ctx.protocol !== 'responses' ||
       (ctx.agent && ctx.agent !== 'codex' && ctx.agent !== 'pirten_guard')) return
   if (ctx.agent !== 'pirten_guard') {
@@ -430,10 +426,15 @@ export function installedOptions(plugins, folder) {
   if (plugin && !plugin.off && !plugin.disabled) return plugin.options
 }
 
-if (refreshStatus) {
+const macGuard = process.platform === 'darwin' ? createGuard({
+  home, usage, platform: 'darwin', durable: true, queue: archiveQueue(home, config)
+}) : undefined
+
+if (process.versions.bun && (refreshStatus || macGuard)) {
   try {
     const {plugins} = JSON.parse(readFileSync(config, 'utf8').replace(/^\uFEFF/, ''))
     const options = installedOptions(plugins, folder)
-    if (options) configure(options)
+    if (options && macGuard) void Promise.resolve(macGuard.start(options)).catch(logError)
+    else if (options) configure(options)
   } catch (error) { logError(error) }
 }

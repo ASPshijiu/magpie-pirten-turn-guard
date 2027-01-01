@@ -9,8 +9,10 @@ import { createInterface } from 'node:readline'
 import path from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { childNotice, findRollout, isLocalCodexUsage, isModelRoute, threadLines, threadSurface,
-  userText } from './handoff.mjs'
+  unsafeFailure, userText } from './handoff.mjs'
 import { appServer, handoffStarted, openDesktopThread } from './successor.mjs'
+import { notifyHostParent } from './codexhost.mjs'
+import { notifyBelayParent } from './belay.mjs'
 
 const threadId = /^[a-f0-9]{8}-[a-f0-9]{4}-7[a-f0-9]{3}-[a-f0-9]{4}-[a-f0-9]{12}$/i
 const reviewPrompt = /^review [0-9a-f]{40}(?:[0-9a-f]{24})?，仓库「/
@@ -25,17 +27,19 @@ const expiry = 10 * 60_000
 // Records in these states still have something to send or to see through.
 const unfinished = new Set(['pending', 'queued'])
 
-export function childCandidate(row, now, provider, maxAge = 60_000, includeGuard = false) {
+export function childCandidate(row, now, provider, maxAge = 60_000, includeGuard = false, mac) {
+  if (mac && unsafeFailure([row?.err,row?.err_type,row?.err_code].join(' '))) return
   if (!provider || row?.kind !== 'collab_spawn' || row.err_type === 'agent_canceled' ||
-      !isLocalCodexUsage(row, {includeGuard}) || row.provider !== provider || row.status !== 400 ||
-      row.upstream_status !== 400 || (row.ep || '').split(' → ')[0] !== '/v1/responses') return
+      !isLocalCodexUsage(row,mac?.target ?? {includeGuard},mac?.desktop && includeGuard) || row.provider !== provider || row.status !== 400 ||
+      row.upstream_status !== 400 || !['/v1/responses', ...(mac ? ['/backend-api/codex/responses'] : [])].includes((row.ep || '').split(' → ')[0])) return
   const model = row.req || (row.model && provider + '/' + row.model)
-  if (!isModelRoute(model)) return
+  if (!isModelRoute(model) && !(mac?.desktop && typeof model==='string' && /^[\w.-]+$/.test(model))) return
   const startedAt = Date.parse(row.t)
   const ended = startedAt + Number(row.ms)
   if (!Number.isFinite(ended) || ended < startedAt || Math.abs(now - ended) > maxAge) return
   // The usage row only names the root conversation, not the subagent thread.
-  return {id: row.session, provider, model, startedAt, ended, child: true}
+  return {id: row.session, provider, model, startedAt, ended, child: true,
+    ...(mac ? {target:mac.target,desktopOnly:!isModelRoute(model) || row.agent==='pirten_guard'} : {})}
 }
 
 function clip(text, max) {
@@ -83,7 +87,7 @@ async function scan(home, file) {
       if (item.type === 'task_complete') {
         seen.running = undefined
         seen.aborted = false
-        seen.end = {at, error: Boolean(item.error)}
+        seen.end = {at, error: Boolean(item.error), turn: item.turn_id, unsafe: unsafeFailure(item.error?.message)}
       }
       const done = item.type === 'item_completed' && item.item
       if (done?.type === 'CollabAgentToolCall' && done.tool === 'spawn_agent') {
@@ -152,7 +156,8 @@ export async function failedChildren(home, request) {
     // A fork's history also lists the subagents of the thread it came from.
     if (seen.meta.session_id && seen.meta.session_id !== request.id) continue
     if (!seen.end?.error || seen.running || Math.abs(seen.end.at - request.ended) > 10_000) continue
-    if (seen.turn?.model !== request.model) continue
+    if (request.target && (seen.end.unsafe || seen.end.turn!==seen.turn?.turn_id)) continue
+    if (seen.turn?.model !== request.model && !(request.target && request.model===request.provider+'/'+seen.turn?.model)) continue
     // A rejected idle review is not an interrupted task.
     if (reviewPrompt.test(seen.users.at(-1)?.text || '')) continue
     const spawn = seen.meta.source?.subagent?.thread_spawn
@@ -349,6 +354,12 @@ async function current(home, root, now) {
       thread = next.body.thread
       continue
     }
+    const receipt=(await handoffFiles(home,thread,'launch.lock')).find(entry=>
+      threadId.test(entry.body?.reader) && entry.at>=seen.end.at && /^[0-9a-f]{64}$/.test(entry.body.digest))
+    if (receipt && await handoffStarted(home,receipt.body.reader,thread)) {
+      thread=receipt.body.reader
+      continue
+    }
     // Never message a thread that is being continued: it would only fail again.
     const continuing = next || (await handoffFiles(home, thread, 'brief.json'))
       .some(entry => entry.at >= seen.end.at - 5000)
@@ -522,14 +533,43 @@ async function post(home, request, claims, options, sent, limited) {
     }
   }
   if (!list.length) return 'handled'
-  const surface = await threadSurface(home, target.seen.meta, target.thread)
+  const {meta, turn, end} = target.seen
+  let surface = await threadSurface(home, meta, target.thread, Boolean(options.mac))
+  const changed = seen => !seen || seen.running || !seen.end || seen.end.error || seen.end.turn !== end?.turn ||
+    seen.turn?.turn_id !== turn?.turn_id || seen.users.some(user => user.at > seen.end.at)
+  if (options.mac) {
+    if (meta?.id !== target.thread || meta.source !== 'vscode' || (meta.thread_source && meta.thread_source !== 'user') ||
+        !['openai', 'magpie'].includes(meta.model_provider) || changed(target.seen) || !turn?.turn_id || end.turn !== turn.turn_id ||
+        typeof meta.cwd !== 'string' || !path.isAbsolute(meta.cwd) || turn.cwd !== meta.cwd || turn.approval_policy !== 'never' ||
+        turn.sandbox_policy?.type !== 'danger-full-access') return close(home, list, 'parent-changed')
+    if (meta.originator === 'belay' && options.mac.belay && request.target === 'belay') surface = 'belay'
+    if (meta.originator === 'codexhost_identity_reader' && request.target === 'codexhost' && !request.desktopOnly) surface = 'codexhost'
+    if (surface === 'desktop' && (!options.mac.desktop || request.target !== 'codexhost')) surface = undefined
+    if (!['desktop', 'codexhost', 'belay'].includes(surface)) return close(home, list, 'unsupported-surface')
+  }
   if (!surface) return close(home, list, 'unsupported-surface')
+  if (surface === 'belay' || surface === 'codexhost') {
+    if (signal?.aborted || !await allowed()) return close(home, list, 'cancelled')
+    const current = async () => !signal?.aborted && await allowed() && !changed(await open(home, target.thread))
+    // Native clients cannot look up a delivery by message ID. Record intent before sending.
+    const attempt = {thread: target.thread, clientId: 'pirten-child-' + list[0].child, notified: now()}
+    await close(home, list, 'sending', attempt)
+    let delivered = false
+    try {
+      const text = prompt(home, list)[0].text
+      delivered = surface === 'belay'
+        ? await notifyBelayParent(target.thread, turn, text, current, options.belayConnect)
+        : await notifyHostParent(home, target.thread, turn, text, current, options.connect, options.run)
+    } catch { /* Delivery unknown. Keep the claim so a retry cannot send it twice. */ }
+    await close(home, list, delivered ? 'delivered' : 'unconfirmed')
+    return delivered ? 'subagent-resumed' : 'subagent-unconfirmed'
+  }
   const queued = async (some, extra) => {
     await close(home, some, 'queued', {...extra, owner: process.pid})
     for (const record of some) sent.add(record.child)
   }
   try {
-    await server(await candidates(options.codex, surface), home, async (app, codex) => {
+    const skipped = await server(await candidates(options.codex, surface), home, async (app, codex) => {
       // Already queued, perhaps under another failure's id. Matching the text
       // also covers a reply that was lost after the message was stored.
       let left = list.filter(record => !sent.has(record.child))
@@ -549,6 +589,13 @@ async function post(home, request, claims, options, sent, limited) {
         left = left.filter(item => item !== record)
       }
       if (!left.length) return
+      if (options.mac) {
+        const threadId = target.thread
+        const pending = await app.call('thread/queue/list', {threadId, limit: 1})
+        if (pending.data?.length !== 0 || pending.nextCursor || (await app.call('thread/goal/get', {threadId})).goal !== null ||
+            changed(await open(home, threadId))) return 'parent-changed'
+        if (signal?.aborted || !await allowed()) return 'cancelled'
+      }
       const attempt = {thread: target.thread, clientId: 'pirten-child-' + left[0].child, notified: now()}
       for (const record of left) await update(home, record, {attempt})
       for (const record of left) record.attempt = attempt
@@ -556,6 +603,7 @@ async function post(home, request, claims, options, sent, limited) {
         input: prompt(home, left)})
       await queued(left, {...attempt, codex})
     }, start)
+    if (skipped) return close(home, list.filter(record => !sent.has(record.child)), skipped)
   } catch (error) {
     // Give this job's claims up so the retry can take these failures again.
     await release(home, own(list.filter(record => !sent.has(record.child))))
@@ -576,7 +624,7 @@ async function follow(home, thread, list, options, justSent) {
   // Archived or deleted. A withdrawal can still reach the queue.
   if (!seen) return 'missing'
   const off = async () => signal?.aborted || !await allowed()
-  const surface = await threadSurface(home, seen.meta, thread)
+  const surface = await threadSurface(home, seen.meta, thread, Boolean(options.mac))
   const commands = [list[0].codex, ...await candidates(options.codex, surface)].filter(Boolean)
   let waiting = list
   async function delivered() {
