@@ -99,10 +99,9 @@ export async function launchCodexHost(turn, brief, saved, options, run = runHost
   } catch {
     return 'codexhost-unavailable'
   }
-  const expected = options.preemptive ? 'completed' : 'failed'
-  if (!matchesTurn(state, source, cwd, turn.turn_id, expected)) return 'session-changed'
+  if (!matchesTurn(state, source, cwd, turn.turn_id, 'failed')) return 'session-changed'
   const pending = state.pendingQuestions.length > 0
-  if (options.manual || options.preemptive) {
+  if (options.manual) {
     try {
       const client=await options.connect()
       if (pending || !await client.queueEmpty(source) || await client.getGoal(source)!==null) return 'session-changed'

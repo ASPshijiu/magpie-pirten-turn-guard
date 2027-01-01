@@ -4,8 +4,6 @@ import { mkdir, open, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { candidate, isLocalCodexUsage, isModelRoute, surfaceFile } from './handoff.mjs'
-import { continuation, inScope } from './config.mjs'
-import { completedHandoffs, trackUsage } from './preempt.mjs'
 import { childCandidate } from './subagent.mjs'
 import { supplierStop } from './stop.mjs'
 import { childHint } from './threads.mjs'
@@ -216,15 +214,14 @@ export function followUsage(file, consume, onSuccess, onFailure, root = defaultH
     try { offset = statSync(file).size } catch (err) { if (err.code !== 'ENOENT') throw err }
     position = {offset}
   }
-  async function readNew(now, selected, resumedAt = 0, preferences = continuation()) {
+  async function readNew(now, selected, resumedAt = 0) {
     const providers = selected instanceof Set ? selected : new Set([selected])
     const found = new Map()
     function collect(request, oldest = oldRow) {
       if (!request || !providers.has(request.provider) || !(request.ended > resumedAt) ||
           now - request.ended > oldest) return
-      if (request.preemptive && (!inScope(preferences, request) || now - request.ended > staleAfter)) return
       const key = requestKey(request)
-      if (!request.preemptive && !request.hint) {
+      if (!request.hint) {
         const hint = childHint(request)
         if (hint) request = {...request, hint}
       }
@@ -234,7 +231,7 @@ export function followUsage(file, consume, onSuccess, onFailure, root = defaultH
     if (durable && !loaded) {
       prior = await restore(checkpoint)
       for (const item of prior?.pending || []) {
-        if (!item || !isLocalCodexUsage({agent:'codex',session:item.id}) || (!isModelRoute(item.model) && !(mac?.desktop && item.desktopOnly && typeof item.model==='string' && /^[\w.-]+$/.test(item.model))) ||
+        if (!item || item.preemptive || !isLocalCodexUsage({agent:'codex',session:item.id}) || (!isModelRoute(item.model) && !(mac?.desktop && item.desktopOnly && typeof item.model==='string' && /^[\w.-]+$/.test(item.model))) ||
             !Number.isFinite(item.startedAt) || !Number.isFinite(item.ended) || item.ended < item.startedAt) continue
         const {id, model, provider, startedAt, ended, compact, background, limit, child, trigger} = item
         if (mac && (item.target!=='codexhost' && !(mac.belay && item.target==='belay') ||
@@ -242,12 +239,6 @@ export function followUsage(file, consume, onSuccess, onFailure, root = defaultH
         if (!mac && item.target) continue
         const hint = item.hint
         const saved = {id, model, provider, startedAt, ended, compact, background, limit, child, trigger}
-        if (item.preemptive) {
-          if (child || compact || typeof item.turn !== 'string' || !item.turn || trigger !== 'turn' ||
-              !/^[a-f0-9]{64}$/.test(item.preemptive.response)) continue
-          saved.turn = item.turn
-          saved.preemptive = item.preemptive
-        }
         if (threadId.test(hint?.thread) && threadId.test(hint?.turn)) saved.hint = {thread: hint.thread, turn: hint.turn}
         if (mac) Object.assign(saved, {target:item.target, desktopOnly:item.desktopOnly, kind:item.kind})
         collect(saved, oldHandoff)
@@ -263,15 +254,6 @@ export function followUsage(file, consume, onSuccess, onFailure, root = defaultH
       if (!handle && prior?.offset) return
       const valid = prior && size >= prior.offset && (!durable || prior.digest === await signature(handle, prior.offset))
       let offset = valid ? prior.offset : 0
-      const progress = new Map()
-      for (const entry of prior?.progress || []) {
-        if (providers.has(entry.provider) && Array.isArray(entry.seen)) progress.set(entry.provider + ':' + entry.id, entry)
-      }
-      // Upgrade a pre-counter cursor without re-enqueuing historical turns.
-      const seed = row => {
-        if (providers.has(row.provider)) trackUsage(progress, row, mac, undefined, now)
-      }
-      if (durable && offset && !prior.progress) await scan(handle, 0, offset, seed)
       const visit = async row => {
         const ended = Date.parse(row.t) + Number(row.ms)
         if (!(ended > resumedAt) || now - ended > oldRow) return
@@ -280,7 +262,6 @@ export function followUsage(file, consume, onSuccess, onFailure, root = defaultH
         if (row.status >= 400 && await onFailure?.(row)) return
         const background = isSuccessor(root, row)
         if (providers.has(row.provider)) {
-          if (durable) trackUsage(progress, row, mac, preferences, now)
           for (const req of requestsFor(root, row, now, mac, tracked)) collect(req)
         }
         if (row.status === 200 && !row.kind && onSuccess) {
@@ -295,12 +276,10 @@ export function followUsage(file, consume, onSuccess, onFailure, root = defaultH
         const recent = await scanRecent(handle, size, onFailure, Math.max(now - 60000, resumedAt),
           blockSize, providers, now, root, mac)
         offset = recent.offset
-        await scan(handle, 0, offset, seed)
         for (const request of recent.requests) collect(request)
       } else if (offset < size) {
         offset = await scan(handle, offset, size, visit)
       }
-      if (durable && await completedHandoffs(progress, root, now, preferences, collect)) dirty = true
       const ids = [...providers].sort()
       if (durable && (!loaded || !valid || dirty || offset !== prior.offset || ids.join() !== prior.providers.join())) {
         const digest = await signature(handle, offset)
@@ -309,10 +288,9 @@ export function followUsage(file, consume, onSuccess, onFailure, root = defaultH
         }
         const pending = [...outstanding.values(), ...found.values()]
         dirty = false
-        const next = {offset, digest, providers:ids, progress:[...progress.values()]}
-        try { await save(checkpoint, {...next, pending}) }
+        try { await save(checkpoint, {offset, digest, providers:ids, pending}) }
         catch (error) { dirty = true; throw error }
-        position = next
+        position = {offset, digest, providers:ids}
       } else if (!durable) position = {offset}
       loaded = true
       for (const [key, request] of found) {

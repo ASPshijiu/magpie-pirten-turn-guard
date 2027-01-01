@@ -16,7 +16,7 @@
       <h1>Pirten百轮守护</h1>
       <span id="runtime-state" role="status"></span>
     </header>
-    <p class="intro">接近上限或供应商返回 HTTP 400 时，插件在本地生成交接提示，不调用模型。新会话沿用原模型设置，接续会消耗额度。</p>
+    <p class="intro">供应商返回 HTTP 400 且本轮失败时，插件在本地生成交接提示，不调用模型。新会话沿用原模型设置，接续会消耗额度。</p>
     <div id="pathway" hidden>
       <span id="hook-state"></span><span aria-hidden="true">→</span><span id="server-state"></span>
     </div>
@@ -160,17 +160,12 @@
             <small class="mac">桌面端、Belay 和子代理需同时开启上方对应开关。目标接续、待确认问题和 Belay 自动删除沿用专用文案。</small>
             <h3>触发条件</h3>
             <div class="choices">
-              <label><input type="checkbox" name="triggers" value="turn" checked>80 轮 / 95 次调用上限</label>
-              <label><input type="checkbox" name="triggers" value="context" checked>250K 上限</label>
+              <label><input type="checkbox" name="triggers" value="turn" checked>100 轮 / 100 次调用上限</label>
+              <label><input type="checkbox" name="triggers" value="context" checked>上下文上限（GPT 250K / Gemini 1M）</label>
               <label><input type="checkbox" name="triggers" value="other" checked>其他 400</label>
             </div>
             <label>包含压缩失败<input id="includeCompaction" type="checkbox" role="switch" checked></label>
-            <label>主会话接近上限时提前接续<input id="preemptEnabled" type="checkbox" role="switch" checked></label>
-            <div class="sizes">
-              <label>助手轮数<input id="preemptRounds" type="number" min="0" max="79" value="56"></label>
-              <label>累计调用次数<input id="preemptCalls" type="number" min="0" max="94" value="67"></label>
-            </div>
-            <small>按本地记录估算。任一项达到阈值后检查本轮结果，已有最终答复就不再开新会话。填 0 关闭单项。等待期间继续提问会取消这次交接。</small>
+            <small>70 轮或 70 次调用是上游预警。原会话继续使用，直到上游拦截且 Codex 确认本轮失败。</small>
             <h3>交接摘要</h3>
             <div class="sizes">
               <label>主会话提问<input id="userMessages" type="number" min="1" max="100" value="24"></label>
@@ -204,13 +199,12 @@
         <details>
           <summary>停止保护什么时候触发？</summary>
           <p>所选供应商明确提示疑似真实密钥、安全违规、因脱敏代理强制停止会话，或永久停用账号的 API 调用时，暂停全部自动接续。普通会话、接续会话和自动审查都适用。</p>
-          <p>80 轮、95 次调用或 250K 撞限时继续接续。其他 400 错误若在交接后不足 3 次回复时连续出现，将停止该接续链。</p>
+          <p>达到 100 轮、100 次调用或输入上下文上限时继续接续。其他 400 错误若在交接后不足 3 次回复时连续出现，将停止该接续链。</p>
         </details>
         <details>
           <summary>什么时候会自动接续？</summary>
-          <p class="mac">Mac 接续前会确认原对话仍停在同一轮。提前接续保留原对话。原对话恢复、取消、出现权限或安全限制时跳过。</p>
-          <p>主会话默认从 56 轮或 67 次调用起检查。仅在本轮正常结束且没有最终答复时提前接续。可在「接续范围」调整或关闭。任务执行中撞限仍走报错接续。</p>
-          <p>所选供应商返回 HTTP 400，且 Codex 同一轮以错误结束时，插件会尝试接续一次。80 轮、95 次调用、250K 上限和其他 400 报错都适用，报错内容可以为空。</p>
+          <p class="mac">Mac 接续前会确认原对话仍停在同一轮。原对话恢复、取消、出现权限或安全限制时跳过。</p>
+          <p>所选供应商返回 HTTP 400，且 Codex 同一轮以错误结束时，插件会尝试接续一次。支持 100 轮、100 次调用、GPT 250K 或 Gemini 1M 上下文上限及其他 400 报错，报错内容可以为空。</p>
         </details>
         <details>
           <summary>新会话会接到哪些内容？</summary>
@@ -234,7 +228,7 @@
         </div>
         <details>
           <summary>空闲审查什么时候停止？</summary>
-          <p>每个子代理单独检查 2 次有效提问和 15 次助手回复，还会检查工具定义和实际工具调用与返回。全部满足或回复超过 67 次时停止。每轮最多分派 3 个审查。</p>
+          <p>每个子代理单独检查 2 次有效提问和 15 次助手回复，还会检查工具定义和实际工具调用与返回。全部满足或回复超过 90 次时停止补审。每轮最多分派 3 个审查。</p>
           <p>每条提交只派一次。每次审查正常完成后重新计时。</p>
         </details>
       </section>

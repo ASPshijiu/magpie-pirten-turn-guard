@@ -37,17 +37,7 @@ function createContinuationEditor(panel, save) {
     const triggers = settings.triggers.length
     const custom = templates()
     const selection = total === choices('targets').length ? '全部对象' : total + ' 类对象'
-    const enabled = settings.triggers.includes('turn') && settings.targets.some(id => id !== 'subagent')
-    const early = enabled && settings.preemptEnabled
-    const limits = []
-    if (find('preemptEnabled')) {
-      find('preemptEnabled').disabled = !enabled
-      find('preemptRounds').disabled = find('preemptCalls').disabled = !early
-      if (early && settings.preemptRounds) limits.push(settings.preemptRounds + ' 轮')
-      if (early && settings.preemptCalls) limits.push(settings.preemptCalls + ' 次')
-    }
-    const summary = limits.length ? limits.join(' / ') + ' 提前接续' : '仅报错'
-    find('scope-summary').textContent = total && triggers ? selection + ' · ' + summary : '未选择'
+    find('scope-summary').textContent = total && triggers ? selection + ' · ' + triggers + ' 类报错' : '未选择'
     find('prompt-summary').textContent = custom.handoffPrompt || custom.subagentPrompt ? '自定义' : '默认'
     const common = {source: '示例会话', model: 'pirten/model', provider: 'pirten'}
     const main = custom.handoffPrompt || find('handoffPrompt').defaultValue

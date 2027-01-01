@@ -34,8 +34,8 @@ test('automatic archive is a separate, opt-in Mac setting', async () => {
 
 test('the desktop sidebar can still load either cached entry after a plugin upgrade', async () => {
   const pkg = JSON.parse(await read('package.json'))
-  // v1.15.1 used index.html. Change the entry URL to replace its cached frame.
-  assert.equal(pkg.magpie.page.file, 'page/providers.html')
+  // v1.15.2 used providers.html. Change the entry URL to replace its cached frame.
+  assert.equal(pkg.magpie.page.file, 'page/index.html')
   const html = await read(pkg.magpie.page.file)
   assert.equal(pkg.magpie.options.queueHandoff, undefined)
   assert.equal(pkg.magpie.options.askBranch, false)
@@ -43,11 +43,12 @@ test('the desktop sidebar can still load either cached entry after a plugin upgr
   assert.match(html, /<label class="mac">\s*<span>接续前多发.*\s*<input id="askBranch"/)
   assert.equal(pkg.magpie.options.stopOnRejection, true)
   assert.match(html, /自动接续主会话和子代理/)
-  assert.match(html, /80 轮 \/ 95 次调用上限/)
-  assert.match(html, /id="preemptEnabled" type="checkbox" role="switch" checked/)
-  assert.match(html, /id="preemptRounds" type="number" min="0" max="79" value="56"/)
-  assert.match(html, /id="preemptCalls" type="number" min="0" max="94" value="67"/)
-  assert.match(html, /已有最终答复就不再开新会话/)
+  assert.match(html, /100 轮 \/ 100 次调用上限/)
+  assert.match(html, /GPT 250K \/ Gemini 1M/)
+  assert.match(html, /70 轮或 70 次调用是上游预警/)
+  assert.doesNotMatch(html, /preemptEnabled|preemptRounds|preemptCalls/)
+  assert.ok(!pkg.files.includes('preempt.mjs'))
+  assert.equal(pkg.magpie.options.preemptEnabled, undefined)
   assert.match(html, /插件会尝试接续一次.*报错内容可以为空/)
   assert.equal(pkg.license, 'MIT')
   assert.ok(pkg.files.includes('LICENSE'))

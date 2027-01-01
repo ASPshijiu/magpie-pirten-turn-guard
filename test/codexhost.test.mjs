@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { appendFile, mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
-import { branchPrompt, candidate, cleanupReadBrief, digest, promptFor } from '../handoff.mjs'
+import { branchPrompt, candidate, cleanupReadBrief, promptFor } from '../handoff.mjs'
 import { createGuard, followUsage } from '../pirten.hooks.mjs'
 import { transfer } from '../launch.mjs'
 
@@ -404,24 +404,10 @@ async function hostFixture(t, changes = {}) {
   }
   const invoke = async (askBranch=false,onHandoff) => {
     const { launchCodexHost } = await import('../codexhost.mjs')
-    return transfer(home,{...request,...changes.request,askBranch,onHandoff,manualTurn:changes.manualTurn},(...args) => launchCodexHost(...args,run),changes.connect)
+    return transfer(home,{...request,askBranch,onHandoff,manualTurn:changes.manualTurn},(...args) => launchCodexHost(...args,run),changes.connect)
   }
   return {...data,calls,invoke}
 }
-
-test('CodexHost 提前接续只在同一轮完成且用户没有排队消息时运行', async t=>{
-  for (const queued of [true,false]) {
-    const {invoke,calls,file,log}=await hostFixture(t,{
-      request:{turn:'t1',startedAt:+date,trigger:'turn',limit:true,preemptive:{rounds:56,calls:56,response:digest('last')}},
-      source:{status:'completed',turn:{turnId:'t1',status:'completed'}},
-      connect:async()=>({queueEmpty:async()=>!queued,getGoal:async()=>null})
-    })
-    await writeFile(file,log+event('token_usage_record',{thread_id:id,turn_id:'t1',response_id:'last'})+
-      event('event_msg',{type:'task_complete',turn_id:'t1'}))
-    assert.equal(await invoke(),queued?'session-changed':'codexhost-started')
-    assert.equal(calls.filter(c=>c[0]==='delegate').length,queued?0:1)
-  }
-})
 
 test('CodexHost 手动接续核实同轮、无排队、无目标、无问题且没有其他接手会话',async t=>{
   for(const mode of ['different','queue','goal','question','reference','offline','ok']) {

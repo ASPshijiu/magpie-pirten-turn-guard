@@ -53,7 +53,7 @@ async function fixture(t, model = request.model) {
   return {home, file, log, turn}
 }
 
-test('80 replies and 95 calls are limits for both main and child errors, including older records', () => {
+test('100 replies and 100 calls are limits for main and child errors, including legacy 80/95 records', () => {
   for (const text of ['本会话累计调用已达 95 次上限', '单会话助手轮数已达 80 轮上限', '累计调用达到95次上限',
     '当前会话已达 100 轮上限', '本会话累计调用已达100次上限']) {
     const err = text + '，跨日不清零，重发也可能计次。请新开会话继续'
@@ -62,7 +62,18 @@ test('80 replies and 95 calls are limits for both main and child errors, includi
     assert.equal(candidate({...row,err}, +time, 'pirten').trigger, 'turn')
     assert.equal(childCandidate({...row,kind:'collab_spawn',err}, +time, 'pirten').trigger, 'turn')
   }
-  assert.equal(limitType('当前会话上下文已接近 250K 上限'), 'context')
+  for (const err of ['当前会话上下文已接近 250K 上限，请直接新开一个会话继续',
+    'Gemini 输入上下文已达到 1 M 上限，建议在新会话中继续。']) {
+    assert.equal(limitType(err), 'context')
+    assert.equal(handoffError(err), true)
+    assert.equal(candidate({...row,err}, +time, 'pirten').trigger, 'context')
+    assert.equal(childCandidate({...row,kind:'collab_spawn',err}, +time, 'pirten').trigger, 'context')
+  }
+  for (const kind of [undefined,'collab_spawn']) {
+    const warning = {...row,kind,status:200,upstream_status:200,err:'本会话累计调用已达 70 次，建议交接'}
+    assert.equal(candidate(warning, +time, 'pirten'), undefined)
+    assert.equal(childCandidate(warning, +time, 'pirten'), undefined)
+  }
   for (const text of ['累计调用已达80次上限', '当前会话已达95轮上限', '95 次调用', 'HTTP 400']) {
     assert.equal(limitType(text), undefined)
   }

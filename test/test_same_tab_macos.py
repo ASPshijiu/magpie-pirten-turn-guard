@@ -343,7 +343,9 @@ class MacOSTerminalReplay(unittest.TestCase):
         self.assertEqual(tab.composer_status(hidden_frame, MODEL, check_error=True), 0)
 
     def test_current_limit_messages(self):
-        for message in ("当前会话已达80轮上限，请新开会话继续",
+        for message in ("当前会话已达 100 轮上限，请在新会话中继续。",
+                        "当前会话输入上下文已达到 1M 上限，请直接新开一个会话继续。",
+                        "当前会话已达80轮上限，请新开会话继续",
                         "单会话助手轮数已达 80 轮上限，请新开会话继续",
                         "当前会话已达 80 轮上限，建议整理交接摘要后在新会话中继续。",
                         "当前会话已达 80 轮上限。请在新会话中继续。",

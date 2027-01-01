@@ -18,6 +18,9 @@ const request={...candidate(usage,+date,'pirten','codexhost'),desktop:true}
 const mac={desktop:true,belay:true,children:true}
 const row={...usage,err:''}
 for (const failure of [
+  '当前会话已达 100 轮上限，建议整理交接摘要后在新会话中继续。',
+  '本会话累计调用已达 100 次上限，请新开会话继续。',
+  '当前会话输入上下文已达 1M 上限，请直接新开一个会话继续。',
   '当前会话已达 80 轮上限，请新开会话继续。',
   '当前会话已达 80 轮上限，建议整理交接摘要后在新会话中继续。',
   '本会话累计调用已达 95 次上限，请新开会话继续。'
@@ -36,32 +39,22 @@ test(failure + '三种 Mac 客户端均核对上限和新开会话指令',async 
   }
 })
 
-test('Mac 主会话从网关成功记录提前接续，桌面端复查最新一轮和排队消息', async t=>{
-  const {home,file,log}=await fixture(t)
-  const found=[],gateway=path.join(home,'usage.jsonl')
-  const poll=monitor(gateway,r=>found.push(r),undefined,undefined,home,{durable:true,mac})
+test('Mac 只在上游拒绝时接续，跳过旧版提前接续游标和成功预警',async t=>{
+  const {home}=await fixture(t),found=[],gateway=path.join(home,'usage.jsonl')
+  const boot=()=>monitor(gateway,r=>found.push(r),undefined,undefined,home,{durable:true,mac})
+  await boot()(+date,'pirten')
+  const state=JSON.parse(await readFile(cursorFile(home),'utf8'))
+  state.pending=[{...request,startedAt:+date,trigger:'turn',turn:'old',preemptive:{rounds:70,calls:70}}]
+  await writeFile(cursorFile(home),JSON.stringify(state))
+  const poll=boot()
+  await writeFile(gateway,Array.from({length:100},(_,i)=>JSON.stringify({...usage,err:'70 轮预警',
+    status:200,upstream_status:200,response_id:'r'+i})+'\n').join(''))
   await poll(+date,'pirten')
-  const rows=Array.from({length:56},(_,i)=>JSON.stringify({...usage,err:undefined,status:200,upstream_status:200,response_id:'r'+i}))
-  await writeFile(gateway,rows.join('\n')+'\n')
-  const beforeComplete=log.trimEnd().split('\n').slice(0,-1).join('\n')+'\n'
-  await writeFile(file,beforeComplete+
-    rows.map((_,i)=>line('token_usage_record',{thread_id:id,turn_id:'old',response_id:'r'+i})).join('')+
-    line('event_msg',{type:'task_complete',turn_id:'old'}))
+  assert.equal(found.length,0)
+  await appendFile(gateway,JSON.stringify({...usage,err:'当前会话已达 100 轮上限，请新开会话继续。'})+'\n')
   await poll(+date,'pirten')
   assert.equal(found.length,1)
-  assert.equal(found[0].target,'codexhost')
-  const seen=[]
-  const server=async(_cmd,_env,run)=>run({call:async method=>{
-    seen.push(method)
-    if (method==='thread/read') return {thread:{id,source:'vscode',originator:'Codex Desktop',
-      modelProvider:'openai',threadSource:'user',cwd:home,model,path:file}}
-    if (method==='thread/turns/list') return {data:[{id:'old',status:'completed'}]}
-    if (method==='thread/queue/list') return {data:[{id:'new-user-message'}]}
-    assert.fail(method)
-  }})
-  const client=createMacDesktop(home,{codex:['test'],server})
-  assert.equal(await transfer(home,{...found[0],desktop:true,macDesktop:client}),'desktop-source-changed')
-  assert.deepEqual(seen,['thread/read','thread/turns/list','thread/queue/list'])
+  assert.equal(found[0].limit,true)
 })
 
 test('Mac 游标在重载后恢复两种路径的主任务和子任务，不保存报错正文，完成后不重放',async t=>{
@@ -115,7 +108,8 @@ test('Mac 普通 400 核对同轮失败，排除取消、权限、风控拒绝�
   assert.equal(supplierStop({...row,agent:'belay',err:'检测到敏感违规内容'},new Set(['pirten']),0,mac)?.category,'sensitive-content')
 })
 
-test('Mac 停用时只撤回自己的分支查询和交接，保留用户排队消息',async t=>{
+for (const upgrading of [true,false])
+test('Mac '+(upgrading?'升级时撤回旧版提前接续':'停用时撤回交接')+'，保留用户排队消息',async t=>{
   const {home,saved}=await fixture(t),folder=path.dirname(saved)
   await mkdir(folder,{recursive:true});await mkdir(path.dirname(surfaceFile(home,reader)),{recursive:true})
   await writeFile(surfaceFile(home,reader),JSON.stringify({surface:'desktop',source:id}))
@@ -129,7 +123,9 @@ test('Mac 停用时只撤回自己的分支查询和交接，保留用户排队�
   }})
   const desktop=createMacDesktop(home,{codex:['test'],server})
   await desktop.withdraw(p=>p==='pirten');assert.equal(queued.length,3)
-  await desktop.withdraw(()=>false);assert.deepEqual(queued.map(e=>e.id),['user'])
+  if(upgrading) await writeFile(path.join(folder,'handoff.json'),JSON.stringify({turn:'one',preemptive:true}))
+  await desktop.withdraw(()=>upgrading)
+  assert.deepEqual(queued.map(e=>e.id),['user'])
   assert.equal(JSON.parse(await readFile(path.join(folder,'successor.json'))).cancelled,true)
 })
 const line=(type,payload)=>JSON.stringify({timestamp:date,type,payload})+'\n'
