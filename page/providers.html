@@ -16,7 +16,7 @@
       <h1>Pirten百轮守护</h1>
       <span id="runtime-state" role="status"></span>
     </header>
-    <p class="intro">供应商返回 HTTP 400 时，插件在本地生成交接提示，不调用模型。新会话沿用原模型设置。</p>
+    <p class="intro">接近上限或供应商返回 HTTP 400 时，插件在本地生成交接提示，不调用模型。新会话沿用原模型设置，接续会消耗额度。</p>
     <div id="pathway" hidden>
       <span id="hook-state"></span><span aria-hidden="true">→</span><span id="server-state"></span>
     </div>
@@ -59,7 +59,7 @@
       </section>
       <section id="handoff-panel" class="settings-panel" role="tabpanel" aria-labelledby="handoff-tab">
         <label>
-          <span>供应商返回 HTTP 400 时自动接续主会话和子代理</span>
+          <span>自动接续主会话和子代理</span>
           <input id="enabled" type="checkbox" role="switch">
         </label>
         <p class="mac">Mac 终端默认通过 App Server 接续。使用原标签页时可安装 Python 3，再从插件目录运行 <code>sh bin/codex-guard</code>。</p>
@@ -158,13 +158,19 @@
             <small>子代理单独生效，可只守护子代理。补派消息发往它所属的主会话。</small>
             <small class="windows">codex exec 仅在后台接续，原脚本的退出码和输出由原进程决定。</small>
             <small class="mac">桌面端、Belay 和子代理需同时开启上方对应开关。目标接续、待确认问题和 Belay 自动删除沿用专用文案。</small>
-            <h3>上游 HTTP 400 触发条件</h3>
+            <h3>触发条件</h3>
             <div class="choices">
-              <label><input type="checkbox" name="triggers" value="turn" checked>80 / 100 轮上限</label>
+              <label><input type="checkbox" name="triggers" value="turn" checked>80 轮 / 95 次调用上限</label>
               <label><input type="checkbox" name="triggers" value="context" checked>250K 上限</label>
               <label><input type="checkbox" name="triggers" value="other" checked>其他 400</label>
             </div>
             <label>包含压缩失败<input id="includeCompaction" type="checkbox" role="switch" checked></label>
+            <label>主会话接近上限时提前接续<input id="preemptEnabled" type="checkbox" role="switch" checked></label>
+            <div class="sizes">
+              <label>助手轮数<input id="preemptRounds" type="number" min="0" max="79" value="56"></label>
+              <label>累计调用次数<input id="preemptCalls" type="number" min="0" max="94" value="67"></label>
+            </div>
+            <small>按本地记录估算，任一项达到阈值后等本轮正常结束再接续。填 0 关闭单项。等待期间继续提问会取消这次交接。</small>
             <h3>交接摘要</h3>
             <div class="sizes">
               <label>主会话提问<input id="userMessages" type="number" min="1" max="100" value="24"></label>
@@ -182,7 +188,7 @@
             <p>可直接写给 Codex 的指令。会话标记由插件添加，省略交接文件变量时自动补上路径。留空恢复默认文案。</p>
             <label for="handoffPrompt">主会话</label>
             <textarea id="handoffPrompt" rows="5" maxlength="4000" spellcheck="false">请用 UTF-8 读取「{brief}」。按 user 的要求和最新修正继续，用工作区文件及 Git 状态核对进度。不要为接续读取或输出旧会话原始日志。保留已有修改，遵守原授权，避免重复提交、发送或部署。已完成则直接报告。</textarea>
-            <small>{brief} 交接文件 · {cwd} 工作目录 · {branch} 分支 · {turn} 轮次 · {time} 中断时间</small>
+            <small>{brief} 交接文件 · {cwd} 工作目录 · {branch} 分支 · {turn} 轮次 · {time} 交接时间</small>
             <label for="subagentPrompt">子代理补派</label>
             <textarea id="subagentPrompt" rows="5" maxlength="4000" spellcheck="false">这些子代理被供应商拒绝后中断：{children}。仍需要的任务请派新的子代理完成，让它用 UTF-8 读取对应文件了解任务和进度；文件里没有任务原文时，按你掌握的原任务交代。已经另派、已经做完或不再需要的直接说明，不要重做。保留已有修改，遵守原授权，避免重复提交、发送或部署。</textarea>
             <small>{children} 子代理和交接文件列表 · {count} 子代理数量</small>
@@ -198,12 +204,13 @@
         <details>
           <summary>停止保护什么时候触发？</summary>
           <p>所选供应商明确提示疑似真实密钥、安全违规、因脱敏代理强制停止会话，或永久停用账号的 API 调用时，暂停全部自动接续。普通会话、接续会话和自动审查都适用。</p>
-          <p>80 轮、百次调用或 250K 撞限时继续接续。其他 400 错误若在交接后不足 3 次回复时连续出现，将停止该接续链。</p>
+          <p>80 轮、95 次调用或 250K 撞限时继续接续。其他 400 错误若在交接后不足 3 次回复时连续出现，将停止该接续链。</p>
         </details>
         <details>
           <summary>什么时候会自动接续？</summary>
-          <p class="mac">Mac 只在原对话仍停在同一失败轮次时接续。原对话恢复、取消、出现权限或安全限制时跳过。</p>
-          <p>所选供应商返回 HTTP 400，且 Codex 同一轮以错误结束时，插件会尝试接续一次。80 轮、百次调用、250K 上限和其他 400 报错都适用，报错内容可以为空。</p>
+          <p class="mac">Mac 接续前会确认原对话仍停在同一轮。提前接续保留原对话。原对话恢复、取消、出现权限或安全限制时跳过。</p>
+          <p>默认在主会话达到 56 轮或 67 次调用后，等当前轮正常结束再提前接续。可在「接续范围」调整或关闭。任务执行中撞限仍走报错接续。</p>
+          <p>所选供应商返回 HTTP 400，且 Codex 同一轮以错误结束时，插件会尝试接续一次。80 轮、95 次调用、250K 上限和其他 400 报错都适用，报错内容可以为空。</p>
         </details>
         <details>
           <summary>新会话会接到哪些内容？</summary>
@@ -227,7 +234,7 @@
         </div>
         <details>
           <summary>空闲审查什么时候停止？</summary>
-          <p>每个子代理单独检查 2 次有效提问和 15 次助手回复，还会检查工具定义和实际工具调用与返回。全部满足或回复超过 90 次时停止。每轮最多分派 3 个审查。</p>
+          <p>每个子代理单独检查 2 次有效提问和 15 次助手回复，还会检查工具定义和实际工具调用与返回。全部满足或回复超过 67 次时停止。每轮最多分派 3 个审查。</p>
           <p>每条提交只派一次。每次审查正常完成后重新计时。</p>
         </details>
       </section>

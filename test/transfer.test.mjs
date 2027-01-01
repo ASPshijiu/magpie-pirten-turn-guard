@@ -6,7 +6,7 @@ import assert from 'node:assert/strict'
 import { appendFile, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
-import { branchPrompt, candidate, cleanupReadBrief, promptFor, readHandoff } from '../handoff.mjs'
+import { branchPrompt, candidate, cleanupReadBrief, handoffError, limitType, promptFor, readHandoff } from '../handoff.mjs'
 import { followUsage, handoffDelay, rescan } from '../pirten.hooks.mjs'
 import { childCandidate } from '../subagent.mjs'
 import { isStopped } from '../stop.mjs'
@@ -52,6 +52,21 @@ async function fixture(t, model = request.model) {
   await writeFile(file, log + ended(limit))
   return {home, file, log, turn}
 }
+
+test('80 replies and 95 calls are limits for both main and child errors, including older records', () => {
+  for (const text of ['本会话累计调用已达 95 次上限', '单会话助手轮数已达 80 轮上限', '累计调用达到95次上限',
+    '当前会话已达 100 轮上限', '本会话累计调用已达100次上限']) {
+    const err = text + '，跨日不清零，重发也可能计次。请新开会话继续'
+    assert.equal(limitType(err), 'turn')
+    assert.equal(handoffError(err), true)
+    assert.equal(candidate({...row,err}, +time, 'pirten').trigger, 'turn')
+    assert.equal(childCandidate({...row,kind:'collab_spawn',err}, +time, 'pirten').trigger, 'turn')
+  }
+  assert.equal(limitType('当前会话上下文已接近 250K 上限'), 'context')
+  for (const text of ['累计调用已达80次上限', '当前会话已达95轮上限', '95 次调用', 'HTTP 400']) {
+    assert.equal(limitType(text), undefined)
+  }
+})
 
 test('Only recent local Codex rejections from the selected supplier qualify', () => {
   assert.equal(request.id, id)

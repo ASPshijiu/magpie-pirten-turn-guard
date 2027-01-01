@@ -417,7 +417,7 @@ export function createGuard({ home, usage, platform, launch, finish = finishHand
     if (request.child) return scheduleChild(request,origin)
     if (!settings.enabled || !settings.providers.has(request.provider)) return
     const belay = request.target === 'belay'
-    const deleteRequested = belay && settings.deleteBelayOriginal
+    const deleteRequested = belay && !request.preemptive && settings.deleteBelayOriginal
     const minutes=deleteRequested && settings.idleMinutes
     const prior = running.get(request.id)
     if (prior && prior.ended >= request.ended) return origin.complete(request)
@@ -436,8 +436,8 @@ export function createGuard({ home, usage, platform, launch, finish = finishHand
       if (pending.get(request.id) !== job) return
       pending.delete(request.id)
       if (!settings.enabled || !settings.providers.has(request.provider)) return job.complete()
-      job.archive = !belay && settings.archiveOriginal
-      job.goal = !belay && !request.manualTurn && settings.continueGoal
+      job.archive = !belay && !request.preemptive && settings.archiveOriginal
+      job.goal = !belay && !request.preemptive && !request.manualTurn && settings.continueGoal
       job.deleteBelayOriginal = deleteRequested && settings.deleteBelayOriginal
       running.set(request.id, job)
       let retry=false
@@ -462,7 +462,7 @@ export function createGuard({ home, usage, platform, launch, finish = finishHand
             }
           },
           active: agents => !job.cancelled && (!job.checkParent || !!agents?.length) &&
-            settings.enabled && settings.providers.has(request.provider) }, launch, connect)
+            settings.enabled && settings.providers.has(request.provider) && inScope(settings.preferences,request) }, launch, connect)
         const status = await job.done
         job.status=status
         retry = ['codexhost-unavailable','belay-unavailable','desktop-unconfirmed','app-server-failed',
@@ -612,7 +612,8 @@ export function createGuard({ home, usage, platform, launch, finish = finishHand
     paused=false
     const archiveClosed=belay && ctx.options.archiveClosedBelay===true
     const key = JSON.stringify([belay,archiveClosed,settings.desktop,settings.children,settings.preferences.targets,
-      settings.preferences.triggers,settings.preferences.compact,...providers])
+      settings.preferences.triggers,settings.preferences.compact,settings.preferences.preemptEnabled,
+      settings.preferences.preemptRounds,settings.preferences.preemptCalls,...providers])
     if (timer && current === key) return
     stop()
     current = key
@@ -629,7 +630,7 @@ export function createGuard({ home, usage, platform, launch, finish = finishHand
       const deliver = fn => (...args) => { if (key === current) fn(...args) }
       const tail=watcher=followUsage(usage,deliver(schedule),deliver(scheduleCleanup),judge,home,
         {durable,mac:{...settings,strict:!durable}})
-      read=()=>tail(Date.now(),settings.providers,Number(settings.resumeAfterStop)||0)
+      read=()=>tail(Date.now(),settings.providers,Number(settings.resumeAfterStop)||0,settings.preferences)
       if (queue) {
         const interrupted = resuming = new Set(ctx.kind ? [] : [ctx.session])
         void restore(interrupted).catch(logError).finally(()=>{

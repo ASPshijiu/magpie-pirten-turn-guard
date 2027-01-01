@@ -7,7 +7,7 @@ import { dialogue, surfaceFile } from './handoff.mjs'
 import { threadId } from './successor.mjs'
 
 const routes = new Set(['proxy', 'stdio', 'terminal', 'desktop', 'forwarded', 'needs-open', 'same-tab', 'resumed'])
-const surfaces = new Set(['cli', 'shared', 'exec', 'desktop'])
+const surfaces = new Set(['cli', 'shared', 'exec', 'desktop', 'belay', 'codexhost'])
 
 async function json(file) {
   try { return JSON.parse(await readFile(file, 'utf8')) }
@@ -47,6 +47,7 @@ export async function handoffIndex(home) {
     const key = source + ':' + thread
     if (links.get(key)?.at > at) continue
     links.set(key, {source, thread, at, via, surface: surfaces.has(surface) ? surface : undefined,
+      ...(record?.preemptive === true && {preemptive:true}),
       confirmed: Boolean(read || (via && via !== 'needs-open'))})
   }
   return [...links.values()].sort((a, b) => b.at - a.at)

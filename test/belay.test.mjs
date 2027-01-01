@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import {appendFile, mkdir, mkdtemp, readFile, realpath, rm, writeFile} from 'node:fs/promises'
 import path from 'node:path'
 import os from 'node:os'
-import {branchPrompt, candidate, cleanupReadBrief, findRollout, promptFor, readHandoff} from '../handoff.mjs'
+import {branchPrompt, candidate, cleanupReadBrief, digest, findRollout, promptFor, readHandoff} from '../handoff.mjs'
 import {archiveQueue, createGuard} from '../pirten.hooks.mjs'
 import {onProvider} from '../privacy.middleware.mjs'
 import {transfer} from '../launch.mjs'
@@ -142,6 +142,22 @@ function server(cwd) {
   }
   return {api,original,sourceLog,nextLog,writes,threads}
 }
+
+test('Belay 提前交接要求本机和客户端的同一轮都成功结束',async t=>{
+  const {home,file,log,cwd}=await fixture(t)
+  const {api,writes,original,sourceLog}=server(cwd)
+  await writeFile(file, log + record('token_usage_record',{thread_id:id,turn_id:'first',response_id:'ready'}) +
+    record('event_msg',{type:'task_complete',turn_id:'first'}))
+  const start=()=>transfer(home,{...request,turn:'first',startedAt:+date,trigger:'turn',limit:true,
+    preemptive:{rounds:56,calls:56,response:digest('ready')},belayConnect:async()=>api})
+  assert.equal(await start(),'belay-source-changed')
+  assert.equal(writes.length,0)
+  original.status='idle'
+  original.last_turn={status:'completed'}
+  sourceLog.at(-1).body.status='completed'
+  assert.equal(await start(),'belay-started')
+  assert.deepEqual(writes.map(([name])=>name),['create','title','send'])
+})
 
 test('在 Belay 原工作区的新会话接续，保留工作树和模型设置，确认读取后才清理摘要',async t=>{
   for(const askBranch of [false,true]){

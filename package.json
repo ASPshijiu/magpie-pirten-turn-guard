@@ -1,10 +1,10 @@
 {
   "name": "magpie-pirten-turn-guard",
-  "version": "1.14.0",
+  "version": "1.15.0",
   "private": true,
   "license": "MIT",
   "type": "module",
-  "description": "Pirten百轮守护 · 在 Windows 和 macOS 上接续因上游 HTTP 400 中断的 Codex CLI 和桌面端任务，Mac 另支持 CodexHost 和 Belay。",
+  "description": "Pirten百轮守护 · 在 Windows 和 macOS 上为 Codex CLI 和桌面端提前交接或在上游 HTTP 400 后接续任务，Mac 另支持 CodexHost 和 Belay。",
   "keywords": [
     "magpie-plugin",
     "magpie",
@@ -22,6 +22,7 @@
   "files": [
     "pirten.hooks.mjs",
     "usage.mjs",
+    "preempt.mjs",
     "privacy.middleware.mjs",
     "handoff.mjs",
     "launch.mjs",
@@ -60,8 +61,8 @@
   "magpie": {
     "name": "Pirten百轮守护",
     "summary": {
-      "zh": "在 Windows 和 macOS 上接续因上游 HTTP 400 中断的 Codex 任务，支持百次调用、250K 上限等。",
-      "en": "Continue a failed Codex turn once after an upstream HTTP 400, regardless of the error message."
+      "zh": "适配 80 轮 / 95 次调用上限。默认在 56 轮或 67 次调用后提前交接，支持 250K 和其他上游 HTTP 400 接续。",
+      "en": "Hand off Codex sessions at 56 replies or 67 calls by default, with recovery for 80 replies, 95 calls, 250K context and other upstream HTTP 400 errors."
     },
     "hooks": "./pirten.hooks.mjs",
     "middleware": "./privacy.middleware.mjs",
@@ -110,6 +111,9 @@
         "other"
       ],
       "includeCompaction": true,
+      "preemptEnabled": true,
+      "preemptRounds": 56,
+      "preemptCalls": 67,
       "handoffPrompt": "",
       "subagentPrompt": "",
       "userMessages": 24,

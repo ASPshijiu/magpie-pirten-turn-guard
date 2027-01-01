@@ -12,7 +12,8 @@ import { setTimeout as sleep } from 'node:timers/promises'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { promisify } from 'node:util'
 import { runInNewContext } from 'node:vm'
-import { candidate, handoffFolder, promptFor, readHandoff, surfaceFile, turnKey } from '../handoff.mjs'
+import { cursorFile, followUsage } from '../usage.mjs'
+import { candidate, digest, handoffFolder, promptFor, readHandoff, surfaceFile, turnKey } from '../handoff.mjs'
 import { codexBinaries, findCodex, launchDesktop, ownerAlive, recoverDrafts, recoverPending, threadProgress, transfer,
   watchRuns } from '../launch.mjs'
 import { appServer, queueMessage, resumeThread, successorFor, withdrawHandoff } from '../successor.mjs'
@@ -169,6 +170,133 @@ const go = (root, request, server, launch = forbidden, desktop = forbidden, tool
   transfer(root, request, launch, server.prepare, desktop, instant, {...server.tools, ...tools})
 
 const notices = async root => (await readNotices(root)).map(({status, thread, kind, done}) => ({status, thread, kind, done}))
+
+const successRow = (n, extra = {}) => JSON.stringify({session:source, agent:'codex', provider, req:model,
+  ep:'/v1/responses', t:time.toISOString(), ms:0, status:200, upstream_status:200, response_id:'response-' + n,
+  ...extra}) + '\n'
+const responses = count => Array.from({length:count}, (_, i) => successRow(i + 1)).join('')
+const token = n => record('token_usage_record', {turn_id:'task', thread_id:source, response_id:'response-' + n})
+const tokens = count => Array.from({length:count}, (_, i) => token(i + 1)).join('')
+const completed = event('task_complete', {turn_id:'task'})
+
+test('56 replies wait for the exact completed turn, survive restarts and deliver once via App Server', async t => {
+  for (const originator of ['codex-tui', 'Codex Desktop']) {
+    const root = await home(t), requests = []
+    const usage = path.join(root, 'usage.jsonl')
+    const file = rollout(root, source)
+    const boot = () => followUsage(usage, r => requests.push(r), undefined, undefined, root, {durable:true})
+    await stopped(root, {originator, failed:false})
+    const log = (await readFile(file, 'utf8')).replace(completed, '')
+    await writeFile(file, log + tokens(55) + completed)
+    await writeFile(usage, responses(55) + successRow(55) + successRow(56, {kind:'collab_spawn'}))
+    const first = boot()
+    await first(+time, provider)
+    assert.equal(requests.length, 0)
+    assert.equal((await json(cursorFile(root))).progress[0].rounds, 55)
+    await writeFile(file, log + tokens(56))
+    await appendFile(usage, successRow(56))
+    await first(+time, provider)
+    assert.equal(requests.length, 0)
+    await appendFile(file, completed + event('token_count'))
+    await boot()(+time + 500, provider)
+    assert.equal(requests.length, 1)
+    assert.deepEqual(requests[0].preemptive, {rounds:56, calls:56, response:digest('response-56')})
+    assert.equal(requests[0].turn, 'task')
+    const second = boot()
+    await second(+time + 1000, provider)
+    assert.equal(requests.length, 2)
+    const server = codex(root)
+    const opened = []
+    const dispatch = request => go(root, {...request, deliveryMode:'auto', preferences:continuation()},
+      server, forbidden, desktopApp(root,server,opened))
+    assert.equal(await dispatch(requests[1]), originator === 'codex-tui' ? 'resumed-background' : 'desktop')
+    await dispatch(requests[0])
+    assert.equal(server.started, 1)
+    assert.equal((await handoffIndex(root))[0].preemptive, true)
+    assert.equal(server.calls.filter(c => c.method === 'thread/queue/add').length, 1)
+    second.complete(requests[1])
+    await second(+time + 1500, provider)
+    await boot()(+time + 2000, provider)
+    assert.equal(requests.length, 2)
+    assert.doesNotMatch(await readFile(cursorFile(root), 'utf8'), /response-56|修复接续/)
+  }
+})
+
+test('an unlabelled sibling response cannot take the main thread over either threshold', async t => {
+  const root = await home(t), found = []
+  const usage = path.join(root, 'usage.jsonl')
+  const poll = followUsage(usage, r => found.push(r), undefined, undefined, root, {durable:true})
+  const file = rollout(root, source)
+  await stopped(root, {failed:false})
+  const log = (await readFile(file,'utf8')).replace(completed, '')
+  await writeFile(file, log + tokens(55) + completed)
+  await writeFile(usage, responses(54) + successRow('child', {tries:15}))
+  await poll(+time, provider)
+  await appendFile(usage, successRow(55))
+  await poll(+time, provider)
+  assert.equal(found.length, 0)
+  await writeFile(file, log + tokens(56) + completed)
+  await appendFile(usage, successRow(56))
+  await poll(+time, provider)
+  assert.equal(found.length, 1)
+  assert.deepEqual(found[0].preemptive, {rounds:56,calls:56,response:digest('response-56')})
+})
+
+test('67 estimated calls include retries but exclude siblings, titles, other routes and duplicate responses', async t => {
+  const root = await home(t), found = []
+  const usage = path.join(root, 'usage.jsonl')
+  const poll = followUsage(usage, r => found.push(r), undefined, undefined, root, {durable:true})
+  const file = rollout(root, source)
+  await stopped(root, {failed:false})
+  const log = (await readFile(file, 'utf8')).replace(completed, '')
+  await writeFile(file, log + tokens(50) + completed)
+  await writeFile(usage, responses(46) + successRow(47, {tries:7}) + successRow(48, {tries:7}))
+  await poll(+time, provider)
+  await appendFile(usage, successRow(49, {tries:6}) + successRow(49) + successRow(100, {provider:'other'}) +
+    successRow(101, {kind:'thread_title'}) + successRow(102, {kind:'collab_spawn'}) + successRow(103, {client_ip:'192.0.2.1'}))
+  await poll(+time, provider)
+  assert.equal(found.length, 0)
+  await appendFile(usage, successRow(50))
+  await poll(+time, provider)
+  assert.equal(found.length, 1)
+  assert.equal(found[0].preemptive.calls, 67)
+  assert.equal(found[0].preemptive.rounds, 50)
+  const server = codex(root)
+  for (const options of [{preemptEnabled:false}, {preemptCalls:0}, {preemptCalls:68}, {triggers:['other']}, {targets:['subagent']}]) {
+    assert.equal(await go(root, {...found[0], preferences:continuation(options)}, server), 'out-of-scope')
+  }
+  for (const changed of [log + token(49) + completed, log + token(50) + completed + event('task_started',{turn_id:'next'}),
+    log + token(50) + event('turn_aborted', {turn_id:'task'}), log + token(50) + event('task_complete',{turn_id:'task',error:{message:limit}}),
+    log + event('thread_goal_updated', {threadId:source, goal:{threadId:source,status:'active'}}) + token(50) + completed]) {
+    await writeFile(file, changed)
+    assert.equal(await go(root, found[0], server), 'skipped')
+  }
+  assert.equal(server.started, 0)
+  const resume = event('task_started', {turn_id:'resume', turn_attribution:{turn_trigger:'resume_interrupted_task'}})
+  await writeFile(file, log + token(49) + event('turn_aborted', {turn_id:'task'}) + resume +
+    record('turn_context',{model,turn_id:'resume',cwd:root,approval_policy:'never',sandbox_policy:{type:'read-only'}}) +
+    record('token_usage_record',{thread_id:source,turn_id:'resume',response_id:'response-50'}) +
+    event('task_complete',{turn_id:'resume'}))
+  assert.equal((await readHandoff(root, file, {...found[0],turn:'resume'})).brief.user.at(-1).text, '修复接续')
+})
+
+test('a fresh user turn during early preparation cancels the queue even after the source was read', async t => {
+  const root = await home(t)
+  const request = await stopped(root, {failed:false})
+  const file = rollout(root, source)
+  await writeFile(file, (await readFile(file,'utf8')).replace(completed, token(56) + completed))
+  const server = codex(root)
+  const prepare = server.prepare
+  server.prepare = async (dir,input) => {
+    await appendFile(file, event('task_started', {turn_id:'next'}) + user('下一步'))
+    assert.equal(await input.current(), false)
+    return prepare(dir,input)
+  }
+  const status = await go(root, {...request, deliveryMode:'auto', turn:'task', limit:true, trigger:'turn',
+    preemptive:{rounds:56,calls:56,response:digest('response-56')}}, server)
+  assert.equal(status, 'session-changed')
+  assert.equal(server.queue.length, 0)
+})
 
 test('excluded clients, failure types and compaction do not even create an empty successor', async t => {
   for (const [originator, options, extra] of [

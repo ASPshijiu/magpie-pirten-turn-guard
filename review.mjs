@@ -205,9 +205,9 @@ function reviewStatus(target, record, settings, now) {
   if (!target) return record.state === 'completed' ? 'unverified' : record.state
   if (target.finished < settings.reviewSince) return 'before-enabled'
   if (!settings.providers.includes(target.provider)) return 'unselected'
-  if (target.replies >= 100) return 'limit'
+  if (target.replies >= 80) return 'limit'
   if (!target.missingQuestions && !target.missingReplies && target.tools && target.pair) return 'complete'
-  if (target.replies > 90) return 'near-limit'
+  if (target.replies > 67) return 'near-limit'
   if (!target.direct) return 'unsupported'
   return now - target.finished >= idle ? 'due' : 'waiting'
 }

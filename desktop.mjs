@@ -61,7 +61,9 @@ export function createMacDesktop(home,{codex=macCodex(),server=withServer,open=o
     const {thread}=await rpc.call('thread/read',{threadId:id,includeTurns:false})
     if (!identity(thread,id,cwd,proof) || thread.path!==proof.sourceFile || thread.status?.type==='active') return
     const last=(await rpc.call('thread/turns/list',{threadId:id,limit:1,sortDirection:'desc',itemsView:'notLoaded'})).data?.[0]
-    if (last?.id!==turn || last.status!=='failed' || !handoffError(last.error?.message,proof.kind)) return
+    if (last?.id!==turn) return
+    if (proof.preemptive ? last.status!=='completed' || last.error
+      : last.status!=='failed' || !handoffError(last.error?.message,proof.kind)) return
     const queue=await rpc.call('thread/queue/list',{threadId:id,limit:1})
     if (queue.data?.length!==0 || queue.nextCursor || (await rpc.call('thread/goal/get',{threadId:id})).goal!==null) return
     return thread
@@ -71,7 +73,8 @@ export function createMacDesktop(home,{codex=macCodex(),server=withServer,open=o
     if (!codex) return 'desktop-unavailable'
     const {turn,brief,modelProvider,originator}=result
     const {cwd,source}=brief
-    const proof={modelProvider,originator,model:turn.model,sourceFile:file,kind:options.kind}
+    const proof={modelProvider,originator,model:turn.model,sourceFile:file,kind:options.kind,
+      ...(options.preemptive && {preemptive:true})}
     const check=rpc=>inspect(rpc,source,cwd,proof,turn.turn_id)
     const original=await use(check)
     if (!original || !await options.current()) return 'desktop-source-changed'

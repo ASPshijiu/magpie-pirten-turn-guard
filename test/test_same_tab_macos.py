@@ -344,6 +344,9 @@ class MacOSTerminalReplay(unittest.TestCase):
 
     def test_current_limit_messages(self):
         for message in ("当前会话已达80轮上限，请新开会话继续",
+                        "单会话助手轮数已达 80 轮上限，请新开会话继续",
+                        "本会话累计调用已达 95 次上限，跨日不清零，重发也可能计次。请新开会话继续",
+                        "本会话累计调用已达 95 次上限，请新开会话继续",
                         "本会话累计调用已达100次上限，跨日不清零，重发也可能计次。请新开会话继续"):
             frame = (2, [message, "", EMPTY], ["", MODEL, "  ? for shortcuts"])
             self.assertEqual(tab.composer_status(frame, MODEL, check_error=True), 0)

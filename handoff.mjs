@@ -10,7 +10,9 @@ import { continuation, defaultPrompt, renderTemplate } from './config.mjs'
 
 export const sessionId = /^[a-f0-9]{8}-[a-f0-9]{4}-7[a-f0-9]{3}-[a-f0-9]{4}-[a-f0-9]{12}$/i
 // 部分线路在限额和接续指令之间增加计次说明。两端都必须匹配。
-const callLimitError = /(?:本会话累计调用已达\s*100\s*次|当前会话已达\s*(?:80|100)\s*轮)上限[，,]\s*(?:跨日不清零[，,]\s*重发也可能计次[。.]\s*)?请新开会话继续/
+const sessionLimit = /(?:(?:(?:本|当前|单)会话)?累计调用(?:次数)?\s*(?:已达到?|达到)?\s*(?:95|100)\s*次|(?:本|当前|单)会话\s*(?:助手轮数)?\s*(?:已达到?|达到)?\s*(?:80|100)\s*轮|当前会话已达\s*(?:95|100)\s*次)\s*上限/
+const callLimitError = new RegExp(sessionLimit.source +
+  /[，,。.]\s*(?:跨日不清零[，,]\s*重发也可能计次[。.]\s*)?请(?:直接)?新开(?:一个)?会话继续/.source)
 const contextLimitError = /当前会话上下文已接近\s*250\s*K\s*上限[，,]\s*请直接新开一个会话继续/i
 const compactRefusal = /本站不支持上下文压缩[，,]\s*请直接新开一个会话继续/
 export const matchesMacLimit = text => callLimitError.test(text) || contextLimitError.test(text)
@@ -104,7 +106,7 @@ export function handoffError(message, kind) {
 }
 
 export function limitType(text) {
-  if (/当前会话已达\s*80\s*轮上限|(?:累计调用已达|当前会话已达)\s*100\s*(?:次|轮)上限/i.test(text || '')) return 'turn'
+  if (sessionLimit.test(text || '')) return 'turn'
   if (/上下文已接近\s*250\s*K\s*上限/i.test(text || '')) return 'context'
 }
 
@@ -744,11 +746,13 @@ export async function readHandoff(home, file, request) {
   // A compaction without its own turn_context runs with the thread settings of
   // that moment.
   const inherited = () => Boolean(compactContext && turn === compactContext)
-  function matchesFailure() {
+  let lastResponse
+  function matchesTurn() {
     const at = Date.parse(end?.timestamp)
-    if (!(meta && started && end?.payload.error && started === end.payload.turn_id &&
+    if (!(meta && started && end && started === end.payload.turn_id &&
       (turn?.turn_id === started || inherited()) && turnStart <= request.ended &&
       at >= (request.startedAt ?? request.ended - 10 * seconds) && Math.abs(at - request.ended) <= 10 * seconds)) return false
+    if (!request.preemptive && !end.payload.error) return false
     // Focus and /new recovery save the successor's model, which can be a later choice.
     return (inherited() && appliedAtEnd?.model || turn.model) === request.model ||
       (request.startedAt === undefined && applied?.model === request.model)
@@ -807,7 +811,7 @@ export async function readHandoff(home, file, request) {
       ordinal = record.ordinal ?? ordinal
       // Correlate the gateway error with its own completed turn. A later message
       // belongs to the next turn and must never enter the earlier brief.
-      if (!mac && end && request.queue !== false && matchesFailure()) {
+      if (!mac && !request.preemptive && end && request.queue !== false && matchesTurn()) {
         const lateExit = record.type === 'event_msg' && p.type === 'item_completed' &&
           p.item?.type === 'CommandExecution' && p.turn_id === started && Number.isInteger(p.item.exit_code)
         if (!lateExit && record.type !== 'session_meta' && !(record.type === 'event_msg' && bookkeeping.has(p.type))) {
@@ -863,11 +867,14 @@ export async function readHandoff(home, file, request) {
           // with the last one, also after an interrupted turn.
           compactContext = request.compact ? turn : undefined
           started = p.turn_id
+          lastResponse = undefined
+          // A desktop resume continues the interrupted user turn without
+          // writing its original user message again.
+          userInTurn = Boolean(request.preemptive && p.turn_attribution?.turn_trigger === 'resume_interrupted_task')
+          goal.triggered = p.turn_attribution?.turn_trigger === 'goal'
           if (mac) {
             belayAgents = []
             questionCalls = []
-            userInTurn = false
-            goal.triggered = p.turn_attribution?.turn_trigger === 'goal'
             goal.updated = false
           }
           turnStart = Date.parse(record.timestamp)
@@ -937,8 +944,10 @@ export async function readHandoff(home, file, request) {
           }
         }
       }
-      if (record.type === 'token_usage_record' && p.turn_id === started &&
-          (goal.triggered || goal.updated)) goalResponse = true
+      if (record.type === 'token_usage_record' && p.turn_id === started) {
+        if (goal.triggered || goal.updated) goalResponse = true
+        if (request.preemptive) lastResponse = p
+      }
       if ((!mac || surface === 'desktop' || surface === 'cli') && record.type === 'event_msg' && bookkeeping.has(p.type)) continue
       end = record.type === 'event_msg' && p.type === 'task_complete' ? record : undefined
       if (record.type !== 'response_item') continue
@@ -987,13 +996,14 @@ export async function readHandoff(home, file, request) {
           answered = false
           continue
         }
-        if (mac && text && text !== branchPrompt && !match) userInTurn = true
+        if (mac && !request.preemptive && text && text !== branchPrompt && !match) userInTurn = true
         if (childNotice.test(text)) {
           notices.push({line, text: clip(text, 16000), images: false, turn: started})
           continue
         }
         const images = p.content.some(part => part.type === 'input_image')
         if ((text && !idleReviewPrompt.test(text)) || images) {
+          if (request.preemptive && !match) userInTurn = true
           const item = { line, text: clip(text, 16000), images }
           user.push(item)
           if (images) {
@@ -1023,8 +1033,14 @@ export async function readHandoff(home, file, request) {
     // A referenced record must end just before the ordinal the reference names.
     if (segment.next !== undefined && ordinal !== undefined && ordinal !== segment.next - 1) unreadable = true
   }
-  // The gateway supplies the upstream status. Codex must independently record
-  // a failed final turn. The supplier's message may be empty or absent.
+  // Only a normal completion of this exact response can start an early handoff.
+  // A child can share its parent's gateway session, even without a kind.
+  if (request.preemptive) {
+    if (!end || end.payload.error || started !== request.turn || Date.parse(end.timestamp) !== request.ended ||
+        lastResponse?.thread_id !== request.id || lastResponse.turn_id !== started ||
+        typeof lastResponse.response_id !== 'string' || digest(lastResponse.response_id) !== request.preemptive.response ||
+        goal.triggered || goal.status === 'active' || idleReview || !userInTurn || !user.length) return
+  }
   const error = end?.payload.error?.message || ''
   if (mac) {
     if (unreadable) return
@@ -1032,16 +1048,16 @@ export async function readHandoff(home, file, request) {
     if (surface === 'cli' && !isModelRoute(turn?.model)) return
     if (request.kind==='other400' && (!end?.payload.error || !Number.isFinite(request.startedAt) ||
         !(turnStart<=request.ended) || Date.parse(end.timestamp)<request.startedAt || unsafeFailure(error))) return
-    const expectedError = handoffError(error,request.kind)
+    const expectedEnd = Boolean(request.preemptive) || handoffError(error,request.kind)
     // Belay 使用本机默认模型时，Magpie 可能只在请求日志里补上供应商前缀。
     const bareModel = (request.target === 'belay' || surface==='desktop') && /^[\w.-]+$/.test(turn?.model || '') &&
       request.model === request.provider + '/' + turn.model
     if (!meta || !turn || !started || !end || started !== end.payload.turn_id ||
         turn.turn_id !== started || (turn.model !== request.model && !bareModel) ||
-        !expectedError ||
+        !expectedEnd ||
         !Number.isFinite(Date.parse(end.timestamp)) ||
         Math.abs(Date.parse(end.timestamp) - request.ended) > 10 * seconds) return
-  } else if (!matchesFailure()) return
+  } else if (!matchesTurn()) return
   if (request.background && meta.originator !== 'pirten_guard') return
   if (unreadable) return {status: 'history-unreadable', version, advanced}
   if (request.background && (!parent || idleReview)) return
@@ -1091,6 +1107,7 @@ export async function readHandoff(home, file, request) {
   const attachments = textOnly ? [] : withinCaps(shown, settings.images)
   const brief = {
     source: meta.id, cwd, parent, stoppedAt: end.timestamp,
+    ...(request.preemptive && {handoffReason: '接近会话上限，上一轮已正常结束。核对进度，仅继续未完成的工作。'}),
     user: kept,
     omittedMessages: (prior?.omittedMessages || 0) + user.length - kept.length,
     progress: settings.progress ? progress.slice(-settings.progress) : [], files: [...files].slice(0, settings.files),

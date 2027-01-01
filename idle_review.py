@@ -24,8 +24,9 @@ import same_tab
 IDLE = 30 * 60 * 1000
 MIN_QUESTIONS = 2
 MIN_REPLIES = 15
-# A review takes several replies of its own; near the 100-call limit it would only hit it.
-REVIEW_HEADROOM = 10
+# Leave room for a review's own tool round trips.
+REPLY_LIMIT = 80
+LAST_REVIEW_REPLY = 67
 RETRY = 10 * 60 * 1000
 PER_PASS = 3  # after a long sleep many threads fall due at once
 UUID = re.compile(r"[a-f0-9]{8}-[a-f0-9]{4}-7[a-f0-9]{3}-[a-f0-9]{4}-[a-f0-9]{12}")
@@ -61,7 +62,7 @@ class Target:
 
     @property
     def needs_review(self):
-        return self.replies <= 100 - REVIEW_HEADROOM and self.shortfall
+        return self.replies <= LAST_REVIEW_REPLY and self.shortfall
 
 
 def records(file):
@@ -402,7 +403,7 @@ def review_status(target, record, settings, now):
         return "before-enabled"
     if target.provider not in providers:
         return "unselected"
-    if target.replies >= 100:
+    if target.replies >= REPLY_LIMIT:
         return "limit"
     if not target.needs_review:
         return "near-limit" if target.shortfall else "complete"

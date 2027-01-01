@@ -38,6 +38,11 @@ LAYOUT = 20
 WRONG_MODEL = 21
 NOT_EMPTY = 22
 NO_LIMIT = 23
+SESSION_LIMIT = re.compile(
+    r"(?:(?:(?:本|单|当前)会话)?累计调用(?:次数)?(?:已达|达到|已达到)?(?:95|100)次"
+    r"|(?:本|单|当前)会话(?:助手轮数)?(?:已达|达到|已达到)?(?:80|100)轮"
+    r"|当前会话已达(?:95|100)次)上限[,。.]请(?:直接)?新开(?:一个)?会话继续"
+)
 CHANGED = 24
 NOT_FOCUSED = 25
 BACKGROUND = 28  # source still open, no keystrokes sent, use an independent tab
@@ -1492,12 +1497,7 @@ def composer_status(frame, model, expected=None, check_error=False):
                 end -= 1
             history = "".join("".join(rows[max(0, end - 18):end]).split()).replace("，", ",").upper()
             history = history.replace("跨日不清零,重发也可能计次。", "").replace("跨日不清零,重发也可能计次.", "")
-            if not any(error in history for error in (
-                "本会话累计调用已达100次上限,请新开会话继续",
-                "当前会话已达80轮上限,请新开会话继续",
-                "当前会话已达100轮上限,请新开会话继续",
-                "当前会话上下文已接近250K上限,请直接新开一个会话继续",
-            )):
+            if not SESSION_LIMIT.search(history) and "当前会话上下文已接近250K上限,请直接新开一个会话继续" not in history:
                 return NO_LIMIT
         return 0
     if expected == "/new":

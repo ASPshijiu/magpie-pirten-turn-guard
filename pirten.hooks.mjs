@@ -284,6 +284,7 @@ const childUnfinished = new Set(['app-server-failed', 'codex-missing', 'subagent
   'subagent-interrupted'])
 // Whether a request stays in the cursor for another attempt.
 export function retries(request, status, now = Date.now()) {
+  if (request.preemptive && now - request.ended > staleAfter) return false
   if (!request.child && status === 'missing') return now - request.ended < 60_000
   return request.child ? childUnfinished.has(status)
     : unfinished.has(status) && now - request.ended < 7 * 24 * 60 * 60_000 &&
@@ -307,7 +308,9 @@ function selected(provider, request) {
 }
 
 function schedule(request) {
-  if (!selected(request.provider, request)) return watcher?.complete(request)
+  if (!selected(request.provider, request) || (request.preemptive && Date.now() - request.ended > staleAfter)) {
+    return watcher?.complete(request)
+  }
   // A different turn in the same source session can fail while this one is
   // still opening. The on-disk turn lock also deduplicates across hosts.
   const key = requestKey(request)
@@ -315,7 +318,7 @@ function schedule(request) {
   if (pending.has(key) || running.has(key)) return
   const delay = request.retry ? retryDelay(request.retry, request.reason) : handoffDelay(request.ended, settings.delaySeconds)
   const task = setTimeout(async () => {
-    if (pending.get(key) !== task) return
+    if (pending.get(key)?.task !== task) return
     pending.delete(key)
     if (!selected(request.provider, request)) {
       origin?.complete(request)
@@ -387,7 +390,7 @@ function schedule(request) {
       else origin?.complete(request)
     }
   }, delay)
-  pending.set(key, task)
+  pending.set(key, {task, request, origin})
 }
 
 async function judge(row) {
@@ -395,7 +398,7 @@ async function judge(row) {
   const rejection = supplierStop(row, settings.providers, settings.resumeAfterStop)
   if (!rejection) return
   // Stop in-flight input immediately, including when persisting the stop is slow.
-  for (const task of pending.values()) clearTimeout(task)
+  for (const {task} of pending.values()) clearTimeout(task)
   pending.clear()
   for (const job of running.values()) job.controller.abort()
   try {
@@ -439,7 +442,7 @@ function stop() {
   // Wait for an earlier append before discarding the pending queue. A
   // re-enable must not rescan failures from the disabled interval.
   cursorTask = cursorTask.catch(logError).then(() => pauseUsage(home)).catch(logError)
-  for (const task of pending.values()) clearTimeout(task)
+  for (const {task} of pending.values()) clearTimeout(task)
   pending.clear()
   for (const job of running.values()) job.controller.abort()
   for (const task of cleaning.values()) clearTimeout(task)
@@ -451,11 +454,22 @@ export function onRequest(body, ctx) {
   if (ctx.agent && !['codex', 'pirten_guard'].includes(ctx.agent) && !(macGuard && ctx.agent === 'belay')) return
   const session = typeof ctx.session === 'string' ? ctx.session : ctx.session?.id
   const child = observeChild(body, {session, kind: ctx.kind, state: ctx.state})
+  if (!macGuard && !ctx.kind && !child && threadId.test(session)) {
+    for (const [key, {task, request, origin}] of pending) {
+      if (!request.preemptive || request.id !== session) continue
+      clearTimeout(task)
+      pending.delete(key)
+      origin?.complete(request)
+    }
+    for (const job of running.values()) {
+      if (job.scope.preemptive && job.scope.id === session) job.controller.abort()
+    }
+  }
   if (ctx.state && threadId.test(session)) ctx.state.guardSession = session
   observed.requestAt = Date.now()
   if (macGuard) {
     if (threadId.test(session) && !ctx.kind && !child) recentSession = session
-    return macGuard.onRequest(body, {...ctx, session})
+    return macGuard.onRequest(body, {...ctx, session, kind:ctx.kind || (child ? 'collab_spawn' : undefined)})
   }
   if (ctx.agent !== 'pirten_guard') {
     review(ctx.options)
@@ -466,8 +480,8 @@ export function onRequest(body, ctx) {
 }
 
 // A failed capture can also mean a cancelled stream or a very large reply.
-// Wake the durable reader immediately, but only an actual upstream 400 and
-// the matching Codex task_complete authorize a transfer.
+// Wake the durable reader on failure. Successful turns are counted on
+// usage append so a gateway callback alone cannot trigger a handoff.
 export function onResponse(reply, ctx) {
   if ((!wake && !macGuard) || ctx.signal?.aborted || !threadId.test(ctx.state?.guardSession)) return
   const first = !observed.responseAt
@@ -487,7 +501,8 @@ export function deliveryMode(options) {
 function configure(options) {
   const providers = selectedProviders(options)
   const preferences = continuation(options)
-  const scope = [preferences.targets.join(), preferences.triggers.join(), preferences.compact, ...providers].join('|')
+  const scope = [preferences.targets.join(), preferences.triggers.join(), preferences.compact,
+    preferences.preemptEnabled, preferences.preemptRounds, preferences.preemptCalls, ...providers].join('|')
   const changed = settings?.scope !== scope
   settings = {
     providers, preferences, scope,
@@ -560,7 +575,7 @@ function configure(options) {
       }
       await cursorTask.catch(() => {})
       if (watcher !== read) return
-      cursorTask = read(Date.now(), settings.providers, Number(settings.resumeAfterStop) || 0)
+      cursorTask = read(Date.now(), settings.providers, Number(settings.resumeAfterStop) || 0, settings.preferences)
       await cursorTask
       if (!changed && ticks++ % 5 === 0) void follow()
       if (!changed && !events) listen()

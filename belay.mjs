@@ -140,13 +140,14 @@ function taskProcess(session,entries,task,turn) {
       typeof id==='string' && /^\d+$/.test(id)) return id
 }
 
-async function failedTurn(client,ws,session,turn,kind,includeCommands) {
-  if (!eligible(session,turn) || session.status!=='error' || session.last_turn?.status!=='failed' ||
-      !handoffError(session.last_turn.fault?.text,kind)) return false
+async function sourceTurnMatches(client,ws,session,turn,kind,includeCommands,preemptive=false) {
+  const expected = preemptive ? 'completed' : 'failed'
+  if (!eligible(session,turn) || session.status!==(preemptive ? 'idle' : 'error') ||
+      session.last_turn?.status!==expected || (!preemptive && !handoffError(session.last_turn.fault?.text,kind))) return false
   const entries=await client.entries(ws,session.id)
   const last=entries.at(-1)
   const user=entries.findLast(e=>e.body?.type==='user')
-  if (last?.body?.type!=='turn' || last.body.status!=='failed' || user?.turn!==last.turn ||
+  if (last?.body?.type!=='turn' || last.body.status!==expected || user?.turn!==last.turn ||
       user?.body?.provider_turn!==turn.turn_id) return false
   // 最后一次工具调用后可能直接触发压缩，Codex 尚未刷新后台清单。
   // 只补入 Belay 能按会话、失败轮次、条目编号和序号核实的运行中命令。
@@ -181,7 +182,7 @@ export async function launchBelay(turn,brief,saved,options) {
     if (!source) return 'belay-source-missing'
     const {ws,session}=source
     const safe=async (original,includeCommands)=>original?.provider_session_id===brief.source && original.id===session.id &&
-      sameSettings(original,session) && await failedTurn(client,ws,original,turn,options.kind,includeCommands) && await options.current()
+      sameSettings(original,session) && await sourceTurnMatches(client,ws,original,turn,options.kind,includeCommands,options.preemptive) && await options.current()
     if (!await safe(session,options.includeCommands)) return 'belay-source-changed'
     const name='pirten-'+brief.source.slice(-12)
     const title='Pirten 接续 · '+(path.basename(brief.cwd)||'Codex').slice(0,70)+' · '+brief.source.slice(-6)
@@ -371,7 +372,7 @@ export async function finishBelayDeletion(home,ticket,active,connect=belayChanne
     const original=(await client.sessions(ws)).find(s=>s.id===sourceId)
     if (!original) return 'belay-source-gone'
     if (original?.provider_session_id!==source || !sameSettings(original,proof) ||
-        !await failedTurn(client,ws,original,turn,kind)) return skipped
+        !await sourceTurnMatches(client,ws,original,turn,kind)) return skipped
     if (snapshot.pending) {
       if (!idle?.same(child) || !await knownPending(client,ticket,original,snapshot.pending)) return skipped
     } else if (original.background_tasks!==undefined && (!Array.isArray(original.background_tasks) || original.background_tasks.length)) return skipped
