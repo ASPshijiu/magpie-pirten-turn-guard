@@ -18,9 +18,6 @@ export function continuation(options = {}) {
     targets: select('targets', ['cli', 'shared', 'desktop', 'subagent', 'exec', 'codexhost', 'belay']),
     triggers: select('triggers', ['turn', 'context', 'other']),
     compact: options.includeCompaction !== false,
-    preemptEnabled: options.preemptEnabled !== false,
-    preemptRounds: count('preemptRounds', 56, 0, 99),
-    preemptCalls: count('preemptCalls', 67, 0, 99),
     prompt: template('handoffPrompt', defaultPrompt),
     childPrompt: template('subagentPrompt', defaultChildPrompt),
     users: count('userMessages', 24, 1, 100),
@@ -33,15 +30,10 @@ export function continuation(options = {}) {
 }
 
 export function inScope(settings, request) {
+  // A v1.15 host may still have a delayed job from a successful turn.
+  if (request?.preemptive) return false
   if (!settings || !request) return true
   if (!settings.targets.length || !settings.triggers.length) return false
-  if (request.preemptive) {
-    const {rounds, calls} = request.preemptive
-    if (!settings.preemptEnabled || request.child || !settings.triggers.includes('turn') ||
-        !settings.targets.some(id => id !== 'subagent')) return false
-    if (!(settings.preemptRounds > 0 && rounds >= settings.preemptRounds) &&
-        !(settings.preemptCalls > 0 && calls >= settings.preemptCalls)) return false
-  }
   const target = request.child ? 'subagent' : request.surface || request.waiting?.surface || request.run?.surface
   if (target && !settings.targets.includes(target)) return false
   if (request.compact && !settings.compact) return false

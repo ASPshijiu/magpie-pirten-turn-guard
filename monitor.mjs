@@ -25,6 +25,10 @@ function observe(sessions,row,settings,now){
   const item=sessions.get(key) || {id:row.session,target,provider:row.provider,seen:new Set(),at:0,peak:0}
   if (item.seen.has(response)) return
   item.seen.add(response)
+  // 轮数跟随会话。不同模型的上下文窗口不可直接比较。
+  const model=row.model || row.req
+  const contextLimit=model ? (/gemini/i.test(model) ? 1_000_000 : 250_000) : item.contextLimit || 250_000
+  if (item.contextLimit!==contextLimit) {item.contextLimit=contextLimit;item.peak=0}
   item.peak=Math.max(item.peak,count(row.in)+count(row.cache_read)+count(row.cache_write)+row.out)
   item.at=Math.max(at,item.at)
   sessions.delete(key)
@@ -107,10 +111,10 @@ export function createMonitor(home,usage,store=path.join(os.homedir(),'.codexhos
     for(const item of recent.slice(0,12)) {
       const state=await activity(home,item,settings,now).catch(()=>undefined)
       if (!state) continue
-      const rounds=item.seen.size,peak=item.peak
-      const level=rounds>=100 || peak>=250000?'limit':rounds>=75 || peak>=180000?'warning':'normal'
+      const rounds=item.seen.size,{peak,contextLimit}=item
+      const level=rounds>=100 || peak>=contextLimit?'limit':rounds>=70 || peak>=contextLimit*0.72?'warning':'normal'
       const risk=state.quiet?3:level==='limit'?2:level==='warning'?1:0
-      const view={suffix:item.id.slice(-6),provider:item.provider,rounds,peak,level,...state}
+      const view={suffix:item.id.slice(-6),provider:item.provider,rounds,peak,contextLimit,level,...state}
       if (state.surface==='codexhost' && handles?.get(item.id)) view.member=handles.get(item.id)
       found.push({risk,view})
     }

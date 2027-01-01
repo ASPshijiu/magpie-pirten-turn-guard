@@ -35,6 +35,7 @@ function list() {
 // Only replace byte-for-byte, unmodified Mac builds. Keep custom
 // installations untouched. Each rename is atomic, with the manifest last.
 const knownBuilds = new Set([
+  '95fffb6380547ae3d042059c11703a6c2520d6536ee6700d23069bade5f68e04',
   '924899edc5ffcec74110c957a0f6a2bf65b6e56da4bd8be27075cff45cc5f87f',
   '28d254b515e65ce4c862f8e0b67f7d3b36e1cbce8b9c1ca29fcf7ce4a0da0dc6',
   '49ff822146303efcc3a378f517f4b569cafdc526c30e488f64dc55fa1b00949b',
@@ -77,13 +78,14 @@ const addedModules = new Set([
   'mac-terminal.mjs', 'same_tab_macos.py', 'bin/codex-guard', 'codexhost-follow/manifest.json',
   'codexhost-follow/follow.mjs', 'config.mjs', 'logs.mjs', 'threads.mjs',
   'review.mjs', 'review.worker.mjs', 'history.mjs', 'reader.html',
-  'reader.js', 'page/customize.js', 'page/history.js', 'group.mjs', 'monitor.mjs', 'preempt.mjs',
+  'reader.js', 'page/customize.js', 'page/history.js', 'group.mjs', 'monitor.mjs',
 ])
 
 async function upgradeKnownBuild(pkg) {
   const files = ['package.json', ...pkg.files]
   const hash = createHash('sha256')
   const updates = []
+  let retired
   for (const name of files) {
     const file = path.resolve(local,name)
     if (!file.startsWith(local+path.sep)) throw new Error('无效文件路径')
@@ -98,11 +100,21 @@ async function upgradeKnownBuild(pkg) {
     if (!info) return
     if (!info.isFile() || !(await lstat(path.dirname(file))).isDirectory()) throw new Error('安装目录异常')
     const old = await readFile(file)
+    // 1.15.2 清单最后一项随旧版一起校验，绝不按同名文件猜测归属。
+    if (name==='package.json' && JSON.parse(old).files?.at(-1)==='preempt.mjs') {
+      retired=path.join(local,'preempt.mjs')
+    }
     const next = await readFile(path.join(source,name))
     hash.update(name).update('\0').update(old).update('\0')
     if (!old.equals(next)) updates.unshift({file,next})
   }
   if (!updates.length) return
+  let retiredContents
+  if (retired) {
+    if (!(await lstat(retired)).isFile()) throw new Error('旧版提前接续模块异常')
+    retiredContents=await readFile(retired)
+    hash.update('preempt.mjs').update('\0').update(retiredContents).update('\0')
+  }
   if (!knownBuilds.has(hash.digest('hex'))) {
     throw new Error('检测到已有不同版本或本地修改，未覆盖 ' + local)
   }
@@ -115,6 +127,9 @@ async function upgradeKnownBuild(pkg) {
     } finally {
       rmSync(tmp,{force:true})
     }
+  }
+  if (retired && (await lstat(retired)).isFile() && retiredContents.equals(await readFile(retired))) {
+    rmSync(retired)
   }
 }
 

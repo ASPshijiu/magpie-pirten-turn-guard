@@ -34,7 +34,7 @@ test('automatic archive is a separate, opt-in Mac setting', async () => {
 
 test('the desktop sidebar can still load either cached entry after a plugin upgrade', async () => {
   const pkg = JSON.parse(await read('package.json'))
-  // v1.15.1 used index.html. Change the entry URL to replace its cached frame.
+  // v1.16.0 used index.html. Change the entry URL to replace its cached frame.
   assert.equal(pkg.magpie.page.file, 'page/providers.html')
   const html = await read(pkg.magpie.page.file)
   assert.equal(pkg.magpie.options.queueHandoff, undefined)
@@ -43,11 +43,12 @@ test('the desktop sidebar can still load either cached entry after a plugin upgr
   assert.match(html, /<label class="mac">\s*<span>接续前多发.*\s*<input id="askBranch"/)
   assert.equal(pkg.magpie.options.stopOnRejection, true)
   assert.match(html, /自动接续主会话和子代理/)
-  assert.match(html, /100 轮上限/)
-  assert.match(html, /id="preemptEnabled" type="checkbox" role="switch" checked/)
-  assert.match(html, /id="preemptRounds" type="number" min="0" max="99" value="56"/)
-  assert.match(html, /id="preemptCalls" type="number" min="0" max="99" value="67"/)
-  assert.match(html, /已有最终答复就不再开新会话/)
+  assert.match(html, /100 轮 \/ 100 次调用上限/)
+  assert.match(html, /GPT 250K \/ Gemini 1M/)
+  assert.match(html, /70 轮或 70 次调用是上游预警/)
+  assert.doesNotMatch(html, /preemptEnabled|preemptRounds|preemptCalls/)
+  assert.ok(!pkg.files.includes('preempt.mjs'))
+  assert.equal(pkg.magpie.options.preemptEnabled, undefined)
   assert.match(html, /插件会尝试接续一次.*报错内容可以为空/)
   assert.equal(pkg.license, 'MIT')
   assert.ok(pkg.files.includes('LICENSE'))
@@ -84,6 +85,7 @@ test('the desktop sidebar can still load either cached entry after a plugin upgr
   }
   assert.match(html, /<details id="provider-choices"[^>]* hidden>/)
   assert.match(html, /所有子代理都记录，只有勾选的供应商才会自动补审/)
+  assert.match(html, /桌面主会话只通过现有连接补审/)
   assert.match(html, /2 次有效提问和 15 次助手回复/)
   assert.doesNotMatch(html, /tabMode|新标签页/)
   // Magpie retains the parsed sidebar URL while resolving files from the live package.
@@ -556,6 +558,9 @@ test('Mac 面板显示 100 轮预警、上下文峰值和静默分钟数，关�
   assert.match(cells[0].textContent,/@reviewer.*abc123/)
   assert.match(cells[1].textContent,/78.*100.*186\.2K/)
   assert.match(cells[2].textContent,/5 分钟/)
+  assert.match(cells[1].textContent,/250K/)
+  page.update(await css({watching:true,meters:[{...readings[0],contextLimit:1000000}]}))
+  assert.match(page.element('#meter-rows').children[0].children[1].textContent,/1M/)
   assert.equal(page.element('#usageMonitor').checked,true)
   page.element('#usageMonitor').checked=false;page.element('fieldset').handlers.change()
   assert.equal(page.saved.at(-1).usageMonitor,false)

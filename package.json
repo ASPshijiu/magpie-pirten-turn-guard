@@ -3,7 +3,7 @@
   "version": "1.8.10-codexhost.7",
   "private": true,
   "type": "module",
-  "description": "Pirten百轮守护 · 在 Windows 和 macOS 上为 Codex CLI 和桌面端提前交接或在上游 HTTP 400 后接续任务，Mac 另支持 CodexHost 和 Belay。",
+  "description": "Pirten百轮守护 · 支持 macOS 和 Windows 的 Codex CLI、Codex 桌面端，以及 Mac 版 CodexHost 与 Belay。",
   "keywords": [
     "codexhost",
     "belay",
@@ -58,14 +58,13 @@
     "page/customize.js",
     "page/history.js",
     "group.mjs",
-    "monitor.mjs",
-    "preempt.mjs"
+    "monitor.mjs"
   ],
   "magpie": {
     "name": "Pirten百轮守护 · CodexHost",
     "summary": {
-      "zh": "接续 Codex、CodexHost 群聊和 Belay 任务。支持 100 轮预警、提前接续、响应核对和自动归档。",
-      "en": "Continue Codex desktop and CLI sessions on Mac and Windows. Also supports CodexHost and Belay on Mac."
+      "zh": "支持 100 轮 / 100 次调用和上下文上限。上游拦截且同一轮失败后接续，Mac 另支持 CodexHost 群聊、归档和 Belay。",
+      "en": "Continue failed Codex turns after upstream HTTP 400 errors, including 100 replies or 100 calls. Supports CodexHost groups, archiving and Belay on Mac."
     },
     "hooks": "./pirten.hooks.mjs",
     "middleware": "./privacy.middleware.mjs",
@@ -116,9 +115,6 @@
         "other"
       ],
       "includeCompaction": true,
-      "preemptEnabled": true,
-      "preemptRounds": 56,
-      "preemptCalls": 67,
       "handoffPrompt": "",
       "subagentPrompt": "",
       "userMessages": 24,
@@ -150,7 +146,7 @@
     "test:idle-history": "python3 -B test/idle-history.local.py",
     "test:terminal:macos": "python3 -B test/test_same_tab_macos.py"
   },
-  "upstreamVersion": "1.15.2",
+  "upstreamVersion": "1.16.1",
   "license": "MIT",
   "bin": {
     "codex-guard": "./bin/codex-guard"

@@ -29,13 +29,13 @@ async function fixture(t){
 
 test('轮数按同一会话和供应商的响应去重，预警不依赖本地轮数触发接续',async t=>{
   const {usage,read}=await fixture(t)
-  await appendFile(usage,Array.from({length:74},(_,i)=>sample(i+1)).join('')+sample(76,{kind:'compact'})+
+  await appendFile(usage,Array.from({length:69},(_,i)=>sample(i+1)).join('')+sample(76,{kind:'compact'})+
     sample(77,{provider:'other'})+sample(78,{status:503})+sample(79,{client_ip:'192.0.2.1'})+sample(80,{out:0})+
     sample(81,{thread_id:id.slice(0,-1)+'e'})+sample(82,{stop:'failed'})+sample(83,{err_type:'canceled'}))
-  const [normal]=await read();assert.equal(normal.rounds,74);assert.equal(normal.peak,9900);assert.equal(normal.level,'normal')
-  await appendFile(usage,sample(75).trimEnd());assert.equal((await read())[0].rounds,74)
+  const [normal]=await read();assert.equal(normal.rounds,69);assert.equal(normal.peak,9900);assert.equal(normal.level,'normal')
+  await appendFile(usage,sample(70).trimEnd());assert.equal((await read())[0].rounds,69)
   await appendFile(usage,'\n');assert.equal((await read())[0].level,'warning')
-  await appendFile(usage,Array.from({length:25},(_,i)=>sample(i+76)).join(''))
+  await appendFile(usage,Array.from({length:30},(_,i)=>sample(i+71)).join(''))
   const [limit]=await read();assert.equal(limit.rounds,100);assert.equal(limit.level,'limit')
   assert.doesNotMatch(JSON.stringify(limit),/resp-|never-display|project|7000-8000/)
   assert.deepEqual(await read(at,{providers:new Set()}),[])
@@ -75,4 +75,16 @@ test('两个同名席位只显示当前绑定的角色，跨群或停用后隐�
   await group(1);assert.equal((await read())[0].member,'reviewer')
   assert.equal((await read(at,{groupHandoff:false}))[0].member,undefined)
   await group(2);assert.equal((await read())[0].member,undefined)
+})
+
+test('Gemini 按 1M 估算，切换模型族保留轮数且不混用上下文峰值',async t=>{
+  const {usage,read}=await fixture(t)
+  const entry=(i,peak)=>sample(i,{req:'pirten/gemini-3-pro',in:peak-200,cache_read:0})
+  await appendFile(usage,entry(2,250000))
+  const [low]=await read();assert.equal(low.contextLimit,1000000);assert.equal(low.level,'normal')
+  await appendFile(usage,entry(3,720000));assert.equal((await read())[0].level,'warning')
+  await appendFile(usage,entry(4,1000000));assert.equal((await read())[0].level,'limit')
+  await appendFile(usage,sample(5,{model:'gpt-6.3-astra'}))
+  const [gpt]=await read();assert.equal(gpt.rounds,5);assert.equal(gpt.contextLimit,250000)
+  assert.equal(gpt.peak,9900);assert.equal(gpt.level,'normal')
 })

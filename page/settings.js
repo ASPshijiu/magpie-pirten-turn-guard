@@ -170,7 +170,8 @@ function renderMeters(live, ids) {
     const row=document.createElement('div'),name=document.createElement('strong')
     const usage=document.createElement('span'),note=document.createElement('small')
     name.textContent=(m.member && options.groupHandoff?'@'+m.member:clients[m.surface][0])+' · '+m.suffix+' · '+m.provider
-    usage.textContent=m.rounds+' / 100 轮 · 峰值 '+Number((m.peak/1000).toFixed(1))+'K / 250K'
+    const limit=m.contextLimit===1000000?'1M':'250K'
+    usage.textContent=m.rounds+' / 100 轮 · 峰值 '+Number((m.peak/1000).toFixed(1))+'K / '+limit
     const messages=[]
     if (m.level==='limit') messages.push('估算已达上限')
     else if (m.level==='warning') messages.push('接近上限')

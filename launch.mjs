@@ -600,7 +600,7 @@ async function relatedHandoffs(home, source, except) {
     const meta = await readJson(path.join(folder, 'handoff.json'))
     const pending = await readJson(path.join(folder, 'pending.json'))
     const brief = !meta && !pending && await readJson(path.join(folder, 'brief.json'))
-    found.push({folder, preemptive:meta?.preemptive, turn: successor?.turn || meta?.turn || pending?.turn,
+    found.push({folder, turn: successor?.turn || meta?.turn || pending?.turn,
       ended: meta?.ended || pending?.ended || Date.parse(brief?.stoppedAt) || successor?.at || 0,
       thread: threadId.test(successor?.thread) ? successor.thread : undefined,
       acked: successor?.acked, cancelled: successor?.cancelled === true,
@@ -640,10 +640,8 @@ async function running(home, thread, source) {
   return (await threadProgress(home, thread, source)).open && await writerHeld(home, thread)
 }
 
-async function earlierHandoffs(home, source, folder, turn, {ended, preemptive}) {
+async function earlierHandoffs(home, source, folder, turn, {ended, limit}) {
   const others = await relatedHandoffs(home, source, folder)
-  // Continuing in the original window after an early handoff is intentional.
-  if (preemptive && others.some(other => other.preemptive && other.thread && !other.cancelled)) return {superseded:true}
   if (others.some(other => other.ended > ended && other.thread && !other.cancelled)) return {superseded: true}
   let live
   const stale = []
@@ -918,6 +916,7 @@ async function successorStarted(home, folder, source) {
 
 export async function transfer(home, request, launch, prepare,
     desktop = launchDesktop, pause = sleep, tools = {}) {
+  if (request.preemptive) return 'skipped'
   if (request.target === 'belay' || request.target === 'codexhost') {
     return transferMac(home, request, launch, prepare, desktop, pause, tools)
   }
@@ -930,7 +929,7 @@ export async function transfer(home, request, launch, prepare,
   // when the file grows, within the same correlation window as readHandoff.
   let info = await stat(file)
   let result = await readSource(home, file, request)
-  while (!request.preemptive && !result && request.active?.() && Date.now() < request.ended + 10000) {
+  while (!result && request.active?.() && Date.now() < request.ended + 10000) {
     await sleep(200)
     const latest = await stat(file)
     if (latest.size === info.size && latest.mtimeMs === info.mtimeMs) continue
@@ -939,8 +938,7 @@ export async function transfer(home, request, launch, prepare,
   }
   if (request.active && !request.active()) return 'session-changed'
   if (!result) return 'skipped'
-  const scope = {surface: result.surface, trigger: result.trigger, compact: request.compact,
-    ...(request.preemptive && {id:request.id, preemptive:request.preemptive})}
+  const scope = {surface: result.surface, trigger: result.trigger, compact: request.compact}
   if (!inScope(request.preferences, scope)) return 'out-of-scope'
   request.onScope?.(scope)
   // A queued message of a handoff given up on must not run later.
@@ -981,8 +979,7 @@ export async function transfer(home, request, launch, prepare,
     if (key) {
       try {
         await writeAtomic(path.join(folder, 'handoff.json'), JSON.stringify({
-          turn: turn.turn_id, ended: request.ended, surface, via, trigger: result.trigger,
-          ...(request.preemptive && {preemptive:true})
+          turn: turn.turn_id, ended: request.ended, surface, via, trigger: result.trigger
         }))
       } catch { console.warn('[pirten-handoff]', brief.source.slice(0, 8), 'history-write-failed') }
     }
@@ -1132,15 +1129,10 @@ export async function transfer(home, request, launch, prepare,
     }
     async function allowed() {
       if (stopFile && await isStopped(home, request.resumeAfterStop)) return false
-      if (existsSync(supersededFile) || request.signal?.aborted || (request.active && !request.active())) return false
-      return !request.preemptive || sourceCurrent()
+      return !existsSync(supersededFile) && !request.signal?.aborted && (!request.active || request.active())
     }
     async function current() {
-      if (!await allowed()) return false
-      return Boolean(request.preemptive) || sourceCurrent()
-    }
-    async function sourceCurrent() {
-      if (result.advanced) return false
+      if (!await allowed() || result.advanced) return false
       const info = await stat(file)
       if (info.size > version.size) return refresh()
       return info.size === version.size && info.mtimeMs === version.mtimeMs &&
@@ -1168,15 +1160,14 @@ export async function transfer(home, request, launch, prepare,
       if (key && !existsSync(pendingFile)) {
         const {id, model, provider, startedAt, ended, limit, background, compact} = request
         await writeAtomic(pendingFile, JSON.stringify({id, model, provider, startedAt, ended, limit, background, compact,
-          surface, trigger: result.trigger, turn: turn.turn_id, preemptive: request.preemptive}))
+          surface, trigger: result.trigger, turn: turn.turn_id}))
       }
       try {
         let live, stale = []
         const withdrawOld = async thread => (await usingCodex(binaries(surface),
           codex => (tools.withdraw || withdrawHandoff)(codex, home, thread, brief.source))).value
         if (key) {
-          await writeAtomic(path.join(folder, 'handoff.json'), JSON.stringify({turn: turn.turn_id, ended: request.ended,
-            ...(request.preemptive && {preemptive:true})}))
+          await writeAtomic(path.join(folder, 'handoff.json'), JSON.stringify({turn: turn.turn_id, ended: request.ended}))
           const earlierHandoff = await earlierHandoffs(home, brief.source, folder, turn.turn_id, request)
           if (earlierHandoff.superseded) {
             await release()
@@ -1244,7 +1235,7 @@ export async function transfer(home, request, launch, prepare,
     const controls = {current: surface === 'desktop' ? allowed : current, claim, surface, stopFile, cancelFile,
       resumeAfterStop: request.resumeAfterStop}
     const typed = surface !== 'desktop' && key && (await readJson(pendingFile))?.typed
-    const mode = request.preemptive && request.deliveryMode === 'window' ? 'auto' : request.deliveryMode
+    const mode = request.deliveryMode
     const quiet = mode === 'background' || surface === 'exec'
     const native = mode === 'auto' || quiet
     const gated = turn.approval_policy !== 'never'
@@ -1433,7 +1424,7 @@ export async function withdrawPending(home, codex, keep, open) {
     const folder = path.join(root, name)
     try {
       const request = JSON.parse(await readFile(path.join(folder, 'pending.json'), 'utf8'))
-      if (keep(request.provider, request)) continue
+      if (!request.preemptive && keep(request.provider, request)) continue
       const saved = path.join(folder, 'successor.json')
       if (existsSync(saved)) {
         const record = JSON.parse(await readFile(saved, 'utf8'))
@@ -1479,9 +1470,8 @@ export async function recoverPending(home, providers, resumedAt = 0) {
           !Number.isFinite(startedAt) || !Number.isFinite(ended) || startedAt > ended || ended <= resumedAt ||
           await turnKey(home, id, turn) !== match[2]) continue
       // Waiting for the user, or already in a background run: watchRuns follows it.
-      if (waiting || run?.followup || (run && await handoffStarted(home, run.thread, id))) continue
-      requests.push({id, provider, startedAt, ended, model, turn, limit, trigger, surface, background, compact,
-        ...(preemptive && {preemptive}), retry: 1})
+      if (preemptive || waiting || run?.followup || (run && await handoffStarted(home, run.thread, id))) continue
+      requests.push({id, provider, startedAt, ended, model, turn, limit, trigger, surface, background, compact, retry: 1})
     } catch {
       // An incomplete record cannot identify a specific turn.
     }
@@ -1708,7 +1698,7 @@ async function transferMac(home, request, launch, adapter, desktop, pause, tools
   if (!file) return 'missing'
   let result = await readHandoff(home, file, request)
   // 网关比客户端先写入失败记录。仅在确认本地文件增长时重读，最多等到本次请求结束后 10 秒。
-  if (!request.preemptive && !result && request.startedAt && request.active) {
+  if (!result && request.startedAt && request.active) {
     let info = await stat(file)
     while (!result && request.active() && Date.now() < request.ended + 10000) {
       await sleep(200)
@@ -1724,7 +1714,7 @@ async function transferMac(home, request, launch, adapter, desktop, pause, tools
   if (result.group && (request.groupHandoff!==true || result.group.blocked)) return 'group-check-needed'
   if (!active()) return 'continued'
   const { turn, brief, surface } = result
-  if (!inScope(request.preferences, {surface, trigger:result.trigger, compact:request.compact,preemptive:request.preemptive})) return 'out-of-scope'
+  if (!inScope(request.preferences, {surface, trigger:result.trigger, compact:request.compact})) return 'out-of-scope'
   const macDesktop = desktopEnabled && surface === 'desktop'
   const cli = surface === 'cli'
   if (request.manualTurn && (turn.turn_id!==request.manualTurn || result.goal.triggered || result.goal.updated ||
@@ -1735,7 +1725,7 @@ async function transferMac(home, request, launch, adapter, desktop, pause, tools
   }
   // Reuse the checked app-server delivery and recovery path on Mac CLI.
   // Only an explicit original-tab preference needs terminal simulation.
-  if (cli && request.deliveryMode && (request.preemptive || request.nativePending || request.deliveryMode === 'background' ||
+  if (cli && request.deliveryMode && (request.nativePending || request.deliveryMode === 'background' ||
       (request.deliveryMode === 'auto' && !request.askBranch))) {
     if (existsSync(path.join(home, 'pirten-handoff', brief.source, 'launch.lock'))) return 'duplicate'
     const native = {...request, target:undefined, turn:turn.turn_id,
@@ -1795,10 +1785,6 @@ async function transferMac(home, request, launch, adapter, desktop, pause, tools
       await writeFile(saved, body, { mode: 0o600 })
     }
     await saveBrief()
-    if (request.preemptive) {
-      await writeAtomic(path.join(folder, 'handoff.json'), JSON.stringify({turn:turn.turn_id, ended:request.ended,
-        surface, preemptive:true}))
-    }
     async function includeCommands(ids) {
       const merged = new Set([...runningCommands,...ids])
       if (merged.size === runningCommands.length) return
@@ -1863,8 +1849,7 @@ async function transferMac(home, request, launch, adapter, desktop, pause, tools
       const resultCode = await client.start(result,file,briefPrompt(brief,saved),{
         deliveryMode:request.deliveryMode,
         background:reader=>startMacRun(home,request,result,reader),
-        current,active,claimTab,onHandoff,provider:request.provider,askBranch:request.askBranch===true,kind:request.kind,
-        preemptive:!!request.preemptive
+        current,active,claimTab,onHandoff,provider:request.provider,askBranch:request.askBranch===true,kind:request.kind
       },desktop)
       // An unconfirmed queue/add may already have reached this reader. Retry
       // only against successor.json and keep its brief available in between.
@@ -1893,7 +1878,7 @@ async function transferMac(home, request, launch, adapter, desktop, pause, tools
         includeCommands:request.deleteBelayOriginal ? includeCommands : undefined} : {}),
       current, refresh, claimed: () => !existsSync(unsentMarker(saved)), claimTab, onHandoff, saveBrief,
       home,groupWake:result.group,groupHandoff:request.groupHandoff,
-      followHost:request.followHost,manual:!!request.manualTurn,preemptive:!!request.preemptive,questionTurns: result.questionTurns, connect: () => connect(home) })
+      followHost:request.followHost,manual:!!request.manualTurn,questionTurns: result.questionTurns, connect: () => connect(home) })
     const rejected = request.target === 'codexhost' && /^codexhost-start-rejected-/.test(status)
     if (belay || rejected || status === 'group-check-needed' || status === 'session-changed' || status === 'codexhost-unavailable' || status === 'codexhost-question-pending') {
       await release(rejected)
@@ -2155,7 +2140,7 @@ export async function watchRuns(home, providers, options = {}) {
     if (!existsSync(path.join(folder, 'pending.json'))) continue
     const record = await readJson(path.join(folder, 'pending.json'))
     const thread = record?.run?.thread || record?.waiting?.thread
-    if (record?.id !== match[1] || !threadId.test(thread) || !providers.has(record.provider) ||
+    if (record?.id !== match[1] || record.preemptive || !threadId.test(thread) || !providers.has(record.provider) ||
         !tools.active(record.provider, record) || delivering.has(folder)) continue
     try {
       if (await watchRun(home, folder, record, thread, tools)) changed = true

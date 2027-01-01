@@ -174,206 +174,81 @@ const notices = async root => (await readNotices(root)).map(({status, thread, ki
 const successRow = (n, extra = {}) => JSON.stringify({session:source, agent:'codex', provider, req:model,
   ep:'/v1/responses', t:time.toISOString(), ms:0, status:200, upstream_status:200, response_id:'response-' + n,
   ...extra}) + '\n'
-const responses = count => Array.from({length:count}, (_, i) => successRow(i + 1)).join('')
-const token = n => record('token_usage_record', {turn_id:'task', thread_id:source, response_id:'response-' + n})
-const tokens = count => Array.from({length:count}, (_, i) => token(i + 1)).join('')
-const completed = event('task_complete', {turn_id:'task'})
-const assistant = (phase, text) => record('response_item', {type:'message', role:'assistant', phase,
-  content:[{type:'output_text', text}]})
-
-test('a delivered answer at 74 replies neither queues a handoff nor launches one from an older cursor', async t => {
-  const root = await home(t), found = []
-  const usage = path.join(root, 'usage.jsonl'), file = rollout(root, source)
-  const boot = () => followUsage(usage, r => found.push(r), undefined, undefined, root, {durable:true})
-  const request = await stopped(root, {originator:'Codex Desktop', failed:false})
-  const start = (await readFile(file, 'utf8')).replace(completed, '')
-  const final = assistant('final_answer', '已交付。尚未部署生产。')
-  const done = event('task_complete', {turn_id:'task', last_agent_message:'已交付。尚未部署生产。'})
-  const item = event('item_completed', {turn_id:'task', item:{type:'AgentMessage', phase:'final_answer'}})
-  const server = codex(root)
-  for (const [reply, end] of [[item + final, done], [final, completed], [item, completed], ['', done],
-    [assistant(undefined, 'Done.'), completed]]) {
-    await rm(cursorFile(root), {force:true})
-    await writeFile(file, start + tokens(73) + assistant('commentary','正在核对') + reply + token(74) +
-      event('token_count') + end + event('thread_name_updated'))
-    await writeFile(usage, responses(73))
-    const poll = boot()
-    await poll(+time, provider)
-    await appendFile(usage, successRow(74))
-    await poll(+time, provider)
-    assert.equal(found.length, 0)
-    const state = await json(cursorFile(root))
-    assert.equal(state.progress[0].rounds, 74)
-    assert.equal(state.progress[0].waiting, undefined)
-    assert.deepEqual(state.pending, [])
-    // A previous version may already have saved the request before the upgrade.
-    state.pending.push({...request, turn:'task', limit:true, trigger:'turn',
-      preemptive:{rounds:74,calls:74,response:digest('response-74')}})
-    await writeFile(cursorFile(root), JSON.stringify(state))
-    await boot()(+time + 500, provider)
-    assert.equal(found.length, 1)
-    assert.equal(await go(root, found.pop(), server), 'skipped')
-    assert.equal(server.calls.length, 0)
-    assert.equal(existsSync(await folderOf(root)), false)
-  }
-})
-
-test('earlier answers and current progress do not suppress an unanswered turn or actual HTTP 400 recovery', async t => {
-  const root = await home(t), found = []
-  const usage = path.join(root, 'usage.jsonl'), file = rollout(root, source)
-  const poll = followUsage(usage, r => found.push(r), undefined, undefined, root, {durable:true})
-  const request = await stopped(root, {id:'old', failed:false})
-  const old = (await readFile(file, 'utf8')).replace(event('task_complete',{turn_id:'old'}),
-    assistant('final_answer', '上一项已完成') + event('task_complete',{turn_id:'old',last_agent_message:'上一项已完成'}))
-  const start = old + turnRecords(root, {failed:false}).replace(completed, '') +
-    assistant('commentary', '第一步已完成') + tokens(56)
-  await writeFile(usage, responses(55))
-  await writeFile(file, start + completed)
-  await poll(+time, provider)
-  await appendFile(usage, successRow(56))
-  await poll(+time, provider)
-  assert.equal(found.length, 1)
-  assert.equal((await readHandoff(root, file, found[0])).turn.turn_id, 'task')
-  await writeFile(file, start + assistant('final_answer', '尝试交付') +
-    event('task_complete', {turn_id:'task',last_agent_message:'尝试交付',error:{message:limit}}))
-  assert.equal((await readHandoff(root, file, request)).turn.turn_id, 'task')
-})
-
-test('百轮线路可在第 99 轮检查提前接续，关闭后不会因重载补发', async t => {
-  const root=await home(t),requests=[]
-  const usage=path.join(root,'usage.jsonl'),file=rollout(root,source)
-  const boot=()=>followUsage(usage,r=>requests.push(r),undefined,undefined,root,{durable:true})
-  await stopped(root,{failed:false})
-  const log=(await readFile(file,'utf8')).replace(completed,'')
-  await writeFile(file,log+tokens(99)+completed)
-  const enabled=continuation({preemptEnabled:true,preemptRounds:99,preemptCalls:0})
-  const poll=boot()
-  await writeFile(usage,responses(97));await poll(+time,provider,0,enabled)
-  await appendFile(usage,successRow(98));await poll(+time,provider,0,enabled)
-  assert.equal(requests.length,0)
-  await appendFile(usage,successRow(99));await poll(+time,provider,0,enabled)
-  assert.equal(requests.length,1);assert.equal(requests[0].preemptive.rounds,99)
-  await boot()(+time,provider,0,continuation({preemptEnabled:false}))
-  assert.equal(requests.length,1)
-})
-
-test('56 replies wait for the exact completed turn, survive restarts and deliver once via App Server', async t => {
+test('successful replies, warnings and retries through 100 never hand off, the next rejected turn does', async t => {
   for (const originator of ['codex-tui', 'Codex Desktop']) {
-    const root = await home(t), requests = []
-    const usage = path.join(root, 'usage.jsonl')
-    const file = rollout(root, source)
-    const boot = () => followUsage(usage, r => requests.push(r), undefined, undefined, root, {durable:true})
+    const root = await home(t), found = []
+    const file = rollout(root, source), usage = path.join(root, 'usage.jsonl')
     await stopped(root, {originator, failed:false})
-    const log = (await readFile(file, 'utf8')).replace(completed, '')
-    await writeFile(file, log + tokens(55) + completed)
-    await writeFile(usage, responses(55) + successRow(55) + successRow(56, {kind:'collab_spawn'}))
-    const first = boot()
-    await first(+time, provider)
-    assert.equal(requests.length, 0)
-    assert.equal((await json(cursorFile(root))).progress[0].rounds, 55)
-    await writeFile(file, log + tokens(56))
-    await appendFile(usage, successRow(56))
-    await first(+time, provider)
-    assert.equal(requests.length, 0)
-    await appendFile(file, completed + event('token_count'))
-    await boot()(+time + 500, provider)
-    assert.equal(requests.length, 1)
-    assert.deepEqual(requests[0].preemptive, {rounds:56, calls:56, response:digest('response-56')})
-    assert.equal(requests[0].turn, 'task')
-    const second = boot()
-    await second(+time + 1000, provider)
-    assert.equal(requests.length, 2)
+    const poll = followUsage(usage, r => found.push(r), undefined, undefined, root, {durable:true})
+    const completed = event('task_complete', {turn_id:'task'})
+    let log = (await readFile(file,'utf8')).replace(completed,'')
+    await poll(+time, provider)
+    for (let n = 1; n <= 100; n++) {
+      log += record('token_usage_record', {turn_id:'task', thread_id:source, response_id:'response-' + n})
+      const warning = n === 70 ? {err:'70 轮 / 70 次调用预警'} : {}
+      await appendFile(usage, successRow(n, warning))
+      if (![56,67,70,80,95,99,100].includes(n)) continue
+      await writeFile(file, log + completed)
+      await poll(+time, provider)
+      assert.deepEqual(found, [], 'successful response ' + n)
+      assert.deepEqual((await json(cursorFile(root))).pending, [])
+    }
+    await appendFile(usage, successRow(101, {status:400, upstream_status:400, err:limit, response_id:undefined}))
+    await poll(+time, provider)
+    assert.equal(found.length, 1)
+    assert.equal(found[0].trigger, 'turn')
     const server = codex(root)
-    const opened = []
-    const dispatch = request => go(root, {...request, deliveryMode:'auto', preferences:continuation()},
-      server, forbidden, desktopApp(root,server,opened))
-    assert.equal(await dispatch(requests[1]), originator === 'codex-tui' ? 'resumed-background' : 'desktop')
-    await dispatch(requests[0])
-    assert.equal(server.started, 1)
-    assert.equal((await handoffIndex(root))[0].preemptive, true)
-    assert.equal(server.calls.filter(c => c.method === 'thread/queue/add').length, 1)
-    second.complete(requests[1])
-    await second(+time + 1500, provider)
-    await boot()(+time + 2000, provider)
-    assert.equal(requests.length, 2)
-    assert.doesNotMatch(await readFile(cursorFile(root), 'utf8'), /response-56|修复接续/)
-  }
-})
-
-test('an unlabelled sibling response cannot take the main thread over either threshold', async t => {
-  const root = await home(t), found = []
-  const usage = path.join(root, 'usage.jsonl')
-  const poll = followUsage(usage, r => found.push(r), undefined, undefined, root, {durable:true})
-  const file = rollout(root, source)
-  await stopped(root, {failed:false})
-  const log = (await readFile(file,'utf8')).replace(completed, '')
-  await writeFile(file, log + tokens(55) + completed)
-  await writeFile(usage, responses(54) + successRow('child', {tries:15}))
-  await poll(+time, provider)
-  await appendFile(usage, successRow(55))
-  await poll(+time, provider)
-  assert.equal(found.length, 0)
-  await writeFile(file, log + tokens(56) + completed)
-  await appendFile(usage, successRow(56))
-  await poll(+time, provider)
-  assert.equal(found.length, 1)
-  assert.deepEqual(found[0].preemptive, {rounds:56,calls:56,response:digest('response-56')})
-})
-
-test('67 estimated calls include retries but exclude siblings, titles, other routes and duplicate responses', async t => {
-  const root = await home(t), found = []
-  const usage = path.join(root, 'usage.jsonl')
-  const poll = followUsage(usage, r => found.push(r), undefined, undefined, root, {durable:true})
-  const file = rollout(root, source)
-  await stopped(root, {failed:false})
-  const log = (await readFile(file, 'utf8')).replace(completed, '')
-  await writeFile(file, log + tokens(50) + completed)
-  await writeFile(usage, responses(46) + successRow(47, {tries:7}) + successRow(48, {tries:7}))
-  await poll(+time, provider)
-  await appendFile(usage, successRow(49, {tries:6}) + successRow(49) + successRow(100, {provider:'other'}) +
-    successRow(101, {kind:'thread_title'}) + successRow(102, {kind:'collab_spawn'}) + successRow(103, {client_ip:'192.0.2.1'}))
-  await poll(+time, provider)
-  assert.equal(found.length, 0)
-  await appendFile(usage, successRow(50))
-  await poll(+time, provider)
-  assert.equal(found.length, 1)
-  assert.equal(found[0].preemptive.calls, 67)
-  assert.equal(found[0].preemptive.rounds, 50)
-  const server = codex(root)
-  for (const options of [{preemptEnabled:false}, {preemptCalls:0}, {preemptCalls:68}, {triggers:['other']}, {targets:['subagent']}]) {
-    assert.equal(await go(root, {...found[0], preferences:continuation(options)}, server), 'out-of-scope')
-  }
-  for (const changed of [log + token(49) + completed, log + token(50) + completed + event('task_started',{turn_id:'next'}),
-    log + token(50) + event('turn_aborted', {turn_id:'task'}), log + token(50) + event('task_complete',{turn_id:'task',error:{message:limit}}),
-    log + event('thread_goal_updated', {threadId:source, goal:{threadId:source,status:'active'}}) + token(50) + completed]) {
-    await writeFile(file, changed)
     assert.equal(await go(root, found[0], server), 'skipped')
+    assert.equal(server.started, 0)
+    await writeFile(file, log + event('task_complete', {turn_id:'task',error:{message:limit}}))
+    const result = await go(root, {...found[0],deliveryMode:'background'},server)
+    assert.equal(result, 'resumed-background')
+    assert.equal(server.started, 1)
+    assert.equal(server.calls.filter(c=>c.method==='thread/queue/add').length, 1)
   }
-  assert.equal(server.started, 0)
-  const resume = event('task_started', {turn_id:'resume', turn_attribution:{turn_trigger:'resume_interrupted_task'}})
-  await writeFile(file, log + token(49) + event('turn_aborted', {turn_id:'task'}) + resume +
-    record('turn_context',{model,turn_id:'resume',cwd:root,approval_policy:'never',sandbox_policy:{type:'read-only'}}) +
-    record('token_usage_record',{thread_id:source,turn_id:'resume',response_id:'response-50'}) +
-    event('task_complete',{turn_id:'resume'}))
-  assert.equal((await readHandoff(root, file, {...found[0],turn:'resume'})).brief.user.at(-1).text, '修复接续')
 })
 
-test('a fresh user turn during early preparation cancels the queue even after the source was read', async t => {
-  const root = await home(t)
-  const request = await stopped(root, {failed:false})
-  const file = rollout(root, source)
-  await writeFile(file, (await readFile(file,'utf8')).replace(completed, token(56) + completed))
+test('upgrade drops early jobs from a prior cursor while retaining an actual failure', async t => {
+  const root = await home(t), found = []
+  const usage = path.join(root, 'usage.jsonl')
+  const boot = () => followUsage(usage, r => found.push(r), undefined, undefined, root, {durable:true})
+  const request = await stopped(root)
+  const legacy = {...request, turn:'task', trigger:'turn', limit:true,
+    preemptive:{rounds:74,calls:74,response:digest('response-74')}}
+  await writeFile(usage, successRow(74))
+  await boot()(+time, provider)
+  const state = await json(cursorFile(root))
+  state.progress = [{id:source,provider,waiting:legacy,seen:[]}]
+  state.pending = [legacy,{...request,id:uuid(5)}]
+  await writeFile(cursorFile(root), JSON.stringify(state))
+  await boot()(+time, provider)
+  assert.deepEqual(found.map(r => r.id), [uuid(5)])
+  const after = await json(cursorFile(root))
+  assert.equal(after.progress, undefined)
+  assert.deepEqual(after.pending.map(r => r.id), [uuid(5)])
   const server = codex(root)
-  const prepare = server.prepare
-  server.prepare = async (dir,input) => {
-    await appendFile(file, event('task_started', {turn_id:'next'}) + user('下一步'))
-    assert.equal(await input.current(), false)
-    return prepare(dir,input)
-  }
-  const status = await go(root, {...request, deliveryMode:'auto', turn:'task', limit:true, trigger:'turn',
-    preemptive:{rounds:56,calls:56,response:digest('response-56')}}, server)
-  assert.equal(status, 'session-changed')
-  assert.equal(server.queue.length, 0)
+  assert.equal(await go(root, legacy, server), 'skipped')
+  assert.equal(await readHandoff(root, rollout(root, source), legacy), undefined)
+  assert.equal(server.calls.length, 0)
+})
+
+test('old early queues are withdrawn without reactivating or deleting the user input', async t => {
+  const root = await home(t)
+  const request = await stopped(root, {approval:'on-request'})
+  const server = codex(root, {approval:'on-request'})
+  assert.equal(await go(root, {...request, deliveryMode:'background'}, server), 'needs-open')
+  const file = path.join(await folderOf(root), 'pending.json')
+  const prior = {...await json(file), preemptive:{rounds:56,calls:56}}
+  delete prior.waiting
+  await writeFile(file, JSON.stringify(prior))
+  assert.deepEqual(await recoverPending(root, new Set([provider])), [])
+  const keep = savedSwitch([{spec:root,options:{providers:[provider],preemptEnabled:true,preemptRounds:56}}],root)
+  assert.equal(keep(provider,prior), false)
+  const {withdrawPending} = await import('../launch.mjs')
+  server.queue.push({threadId:server.queue[0].threadId, id:'user', clientUserMessageId:'user', input:[{type:'text',text:'继续'}]})
+  assert.equal(await withdrawPending(root, async () => ['codex'], keep, server.open), 1)
+  assert.deepEqual(server.queue.map(item => item.id), ['user'])
+  assert.equal(existsSync(file), false)
 })
 
 test('excluded clients, failure types and compaction do not even create an empty successor', async t => {

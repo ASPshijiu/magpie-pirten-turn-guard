@@ -63,6 +63,50 @@ test('native review counts only correlated responses and a complete tool round t
   assert.equal((await summarize(v2, id, index())).direct, false)
 })
 
+test('desktop idle reviews never take the writer from a closed window, including handoffs and unknown successors', async t => {
+  const home = await repo(t)
+  const folder = path.join(home, 'sessions'), links = path.join(home, 'pirten-handoff', 'successors')
+  await mkdir(folder)
+  await mkdir(links, {recursive:true})
+  const file = path.join(folder, 'rollout-test-' + root + '.jsonl')
+  const log = path.join(home, 'usage.jsonl')
+  await writeFile(path.join(home, 'state_5.sqlite'), '')
+  const replies = Array.from({length:83}, (_,i) => ({...usage(i+1), kind:undefined}))
+  await writeFile(log, lines(replies))
+  const map = new Map()
+  for (const row of replies) indexResponse(map, row)
+  const lookup = async () => [{id:root, rollout_path:file, updated_at_ms:time, thread_source:'user'}]
+  const unexpected = () => assert.fail('review must not claim, resume, or start a desktop thread')
+  for (const [originator, surface] of [['Codex Desktop'], ['codex_work_desktop'], ['pirten_guard'],
+    ['pirten_guard','desktop'], ['pirten_guard','cli']]) {
+    if (surface) await writeFile(path.join(links, root+'.json'), JSON.stringify({surface}))
+    const history = [event('session_meta',{id:root, originator, source:'vscode', model_provider:'magpie'}),
+      ...events.slice(1,4), ...replies.map((_,i) => event('token_usage_record', {...token(i+1).payload, thread_id:root})),
+      events.at(-1)]
+    await writeFile(file, lines(history))
+    await utimes(file, new Date(time), new Date(time))
+    const target = await summarize(history, root, map, {}, home)
+    assert.equal(target.replies, 83)
+    assert.equal(target.questions, 1)
+    let calls = 0
+    const send = async () => { calls++; return 'submitted' }
+    await reviewScanner(home, log, {lookup,send})({reviewSince:1,reviewRepo:home,providers:['pirten']},[['offline']],()=>true)
+    assert.equal(calls, surface === 'cli' ? 1 : 0, originator + '/' + surface)
+    if (surface === 'cli') continue
+    assert.equal(await directReview({call:unexpected},false,target,file,'review',unexpected),'owner-required')
+    const methods = []
+    const proxy = {call: async method => {
+      methods.push(method)
+      if (method === 'thread/queue/list') return {data:[]}
+      if (method === 'thread/read') return {thread:{status:{type:'notLoaded'}}}
+      unexpected()
+    }}
+    assert.equal(await directReview(proxy,true,target,file,'review',unexpected),'not-writable')
+    assert.deepEqual(methods, ['thread/queue/list','thread/read'])
+  }
+  assert.deepEqual(await readdir(path.join(home,'pirten-handoff','reviews')), [])
+})
+
 test('review receipts are shared across workers, released on cancellation and retained after an ambiguous send', async t => {
   const home = await repo(t)
   const ledger = path.join(home, 'reviews')
@@ -129,7 +173,7 @@ test('an incomplete native review stops above 90 replies and reaches the limit a
   await writeFile(path.join(home, 'state_5.sqlite'), '')
   await writeFile(log, lines(Array.from({length:100}, (_,i) => usage(i+1))))
   const lookup = async () => [{id, rollout_path:file, updated_at_ms:time, thread_source:'subagent', source:JSON.stringify(source)}]
-  for (const [count, status] of [[80,'due'],[90,'due'],[91,'near-limit'],[99,'near-limit'],[100,'limit']]) {
+  for (const [count, status] of [[70,'due'],[90,'due'],[91,'near-limit'],[99,'near-limit'],[100,'limit']]) {
     await writeFile(file, lines([...events.slice(0,-1), ...Array.from({length:count-2}, (_,i) => token(i+3)), events.at(-1)]))
     await utimes(file, new Date(time), new Date(time))
     await reviewScanner(home,log,{lookup})({reviewSince:1,reviewRepo:home,providers:['pirten']},[],()=>true)

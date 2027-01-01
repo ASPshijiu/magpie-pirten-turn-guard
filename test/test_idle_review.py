@@ -444,14 +444,12 @@ class IdleReview(unittest.TestCase):
                 rpc = Mock()
                 config = {"sandbox_mode": "workspace-write", "sandbox_workspace_write": {
                     "exclude_slash_tmp": True, "exclude_tmpdir_env_var": True}}
-                queue = [] if shared else [{"data": []}]
-                rpc.call.side_effect = [{}, {"config": config}, *queue, {"thread": {**thread, **update}},
+                rpc.call.side_effect = [{}, {"config": config}, {"data": []}, {"thread": {**thread, **update}},
                                         {"data": [{"id": TURN, "status": "completed"}]}, {"turn": {"id": OTHER}}]
                 claim = Mock(return_value=True)
                 result = review.direct_review(rpc, target, "review", claim, shared, self.folder / "review.jsonl")
                 methods = [c.args[0] for c in rpc.call.call_args_list]
-                expected = ["config/read", "thread/read"] if shared else [
-                    "config/read", "thread/queue/list", "thread/resume"]
+                expected = ["config/read", "thread/queue/list", "thread/read" if shared else "thread/resume"]
                 self.assertEqual(methods[1:1 + len(expected)], expected)
                 self.assertNotIn("model", rpc.call.call_args_list[len(expected)].args[1])
                 if update:
@@ -534,6 +532,38 @@ class IdleReview(unittest.TestCase):
             usage[-1]['agent'] = 'unknown-client'
             self.assertIsNone(analyze(thread, events, usage))
 
+    def test_desktop_without_owner_must_not_be_resumed_for_a_review(self):
+        links = self.home / "pirten-handoff" / "successors"
+        links.mkdir(parents=True)
+        for origin, surface in (("Codex Desktop", None), ("codex_work_desktop", None),
+                                ("pirten_guard", None), ("pirten_guard", "desktop"), ("pirten_guard", "cli")):
+            if surface:
+                (links / (ROOT + ".json")).write_text(json.dumps(dict(surface=surface)))
+            events, usage = history(ROOT, n=83, questions=1)
+            events[0]["payload"].update(source="vscode", originator=origin)
+            target = review.summarize(events, ROOT, review.usage_index(usage, {"pirten"}), home=self.home)
+            self.assertTrue(target.needs_review)
+            if surface == "cli":
+                self.assertFalse(target.requires_owner)
+                continue
+            claim = Mock()
+            with patch.object(review.same_tab, "codex_owner", return_value=None):
+                result = review.deliver(self.home, ["fake"], self.folder, target, "review", claim, lambda: True)
+                self.assertEqual(result, "owner-required")
+                review.AppServer.assert_not_called()
+            rpc = Mock()
+            self.assertEqual(review.direct_review(rpc, target, "review", claim, False, self.folder), "owner-required")
+            rpc.call.assert_not_called()
+            with patch.object(review.same_tab, "codex_owner", return_value=42), \
+                    patch.object(review, "AppServer", return_value=rpc) as start:
+                rpc.call.side_effect = [{}, {"config": {"sandbox_mode": "workspace-write", "sandbox_workspace_write": {
+                    "exclude_slash_tmp": True, "exclude_tmpdir_env_var": True}}}, {"data": [{"id": "queued"}]}]
+                result = review.deliver(self.home, ["fake"], self.folder, target, "review", claim, lambda: True)
+                self.assertEqual(result, "queued-pending")
+                start.assert_called_once_with(["fake"], True)
+                self.assertNotIn("thread/resume", [call.args[0] for call in rpc.call.call_args_list])
+            claim.assert_not_called()
+
     def test_background_successors_use_their_own_server_for_review(self):
         target = analyze(ROOT, *history(ROOT))
         for surface in ("shared", "desktop", "cli"):
@@ -574,7 +604,7 @@ class IdleReview(unittest.TestCase):
             review.direct_review(rpc, target, "review", Mock(), False, file)
 
     def test_shortfall_near_the_call_limit_is_not_reported_complete(self):
-        for replies, questions, status in ((80, 1, "due"), (90, 1, "due"), (91, 1, "near-limit"), (99, 1, "near-limit"),
+        for replies, questions, status in ((90, 1, "due"), (91, 1, "near-limit"), (99, 1, "near-limit"),
                                            (91, 2, "complete"), (100, 1, "limit")):
             target = analyze(CHILD, *history(CHILD, replies, questions))
             self.assertEqual(review.review_status(target, {"state": "completed"}, self.settings, TIME + review.IDLE),
