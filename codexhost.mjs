@@ -5,6 +5,7 @@ import { request } from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import { promisify } from 'node:util'
+import { localGroupList, membership, planGroup } from './group.mjs'
 import { branchPrompt, commandExited, commandSessions, findRollout, threadLines, commandExitState, confirmedGoalTurn, sourceSnapshot, isModelRoute, briefPrompt, sessionId } from './handoff.mjs'
 
 const execute = promisify(execFile)
@@ -17,7 +18,11 @@ export async function runHost(args) {
     env: { HOME: os.homedir(), PATH: '/usr/bin:/bin:/usr/sbin:/sbin', LANG: 'en_US.UTF-8' },
     cwd: os.homedir(), timeout: 30000, maxBuffer: 4 * 1024 * 1024, encoding: 'utf8'
   })
-  return JSON.parse(stdout)
+  const result=JSON.parse(stdout)
+  if (args[0]==='group' && args[1]==='list' && args[2]==='--thread') {
+    return localGroupList(result,path.join(os.homedir(),'.codexhost','mapping-store','groups'))
+  }
+  return result
 }
 
 function matchesTurn(state, id, cwd, turn, status) {
@@ -101,6 +106,24 @@ export async function launchCodexHost(turn, brief, saved, options, run = runHost
   }
   if (!matchesTurn(state, source, cwd, turn.turn_id, 'failed')) return 'session-changed'
   const pending = state.pendingQuestions.length > 0
+  let group
+  if (options.groupWake) {
+    if (!options.groupHandoff || pending || brief.goalHandoff || brief.pendingQuestions?.length) return 'group-check-needed'
+    try {
+      group=await planGroup(options.home,run,source,options.groupWake,state)
+      if (!group) return 'group-check-needed'
+      const client=await options.connect()
+      if (!await client.queueEmpty(source) || await client.getGoal(source)!==null) return 'group-check-needed'
+    } catch { return 'group-check-needed' }
+    delete brief.customPrompt
+    delete brief.variables
+    brief.groupHandoff={roomId:group.roomId,memberId:group.memberId,role:group.role,sequences:group.seqs}
+    await options.saveBrief()
+  } else if (run===runHost || options.groupHandoff) {
+    // 缺少原生消息封装的群成员不能作为独立任务派发。
+    try { if (await membership(run,source)!==null) return 'group-check-needed' }
+    catch { return 'codexhost-unavailable' }
+  }
   if (options.manual) {
     try {
       const client=await options.connect()
@@ -119,10 +142,11 @@ export async function launchCodexHost(turn, brief, saved, options, run = runHost
   // Magpie is an external local client. A failed native thread may no longer
   // belong to a live Runtime, so keep it as a reference, not a required parent.
   const args = ['delegate', 'start', '--harness', 'codex', '--cwd', cwd, '--model', turn.model,
+    ...(group?.role ? ['--role',group.role] : []),
     ...(turn.effort ? ['--thinking', turn.effort] : []),
     '--ref', 'codex://threads/' + source, '--request-id', 'pirten-' + source, '--watch', 'false',
     '--task-name', 'Pirten 接续 · ' + (path.basename(cwd) || 'Codex').slice(0, 70) + ' · ' + source.slice(-6),
-    '--task', options.askBranch ? branchPrompt : message]
+    '--task', options.askBranch && !group ? branchPrompt : message]
   if (!await options.current()) return 'session-changed'
   if (!options.claimTab()) return 'duplicate'
   // Retain the lock if the Host might have accepted a submission.
@@ -133,6 +157,10 @@ export async function launchCodexHost(turn, brief, saved, options, run = runHost
         started.cwd !== cwd || (started.parentThreadId && started.parentThreadId !== 'client:local-cli') ||
         !started.turnId) return 'codexhost-unconfirmed'
     let readerTurn = started.turnId
+    if (group) {
+      await options.onHandoff(started.threadId,readerTurn,{group})
+      return 'group-preparing'
+    }
     if (options.askBranch) {
       stage = 'wait'
       if (!await branchReady(started, options.current, run)) return 'codexhost-branch-stopped'

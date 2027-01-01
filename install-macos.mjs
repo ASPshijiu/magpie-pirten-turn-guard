@@ -35,6 +35,7 @@ function list() {
 // Only replace byte-for-byte, unmodified Mac builds. Keep custom
 // installations untouched. Each rename is atomic, with the manifest last.
 const knownBuilds = new Set([
+  '924899edc5ffcec74110c957a0f6a2bf65b6e56da4bd8be27075cff45cc5f87f',
   '28d254b515e65ce4c862f8e0b67f7d3b36e1cbce8b9c1ca29fcf7ce4a0da0dc6',
   '49ff822146303efcc3a378f517f4b569cafdc526c30e488f64dc55fa1b00949b',
   'be06f3d42a1eb0c7b3de8c3b0df1bc355bf34b6103d838f0c3e7d77a4613bd57',
@@ -76,7 +77,7 @@ const addedModules = new Set([
   'mac-terminal.mjs', 'same_tab_macos.py', 'bin/codex-guard', 'codexhost-follow/manifest.json',
   'codexhost-follow/follow.mjs', 'config.mjs', 'logs.mjs', 'threads.mjs',
   'review.mjs', 'review.worker.mjs', 'history.mjs', 'reader.html',
-  'reader.js', 'page/customize.js', 'page/history.js',
+  'reader.js', 'page/customize.js', 'page/history.js', 'group.mjs',
 ])
 
 async function upgradeKnownBuild(pkg) {

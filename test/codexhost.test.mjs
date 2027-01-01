@@ -1142,3 +1142,230 @@ test('CodexHost 仅在最终接手方连续空闲五分钟且旧线程只剩临�
     } else assert.deepEqual(calls,[],mode)
   }
 })
+
+// 两个席位共用一个群，消息序号全群递增，交接进度按成员独立保存。
+async function roomFixture(t){
+  const {home,cwd,dir,meta,turn}=await fixture(t)
+  const uid=n=>id.slice(0,-2)+String(n).padStart(2,'0'),roomId=uid(50)
+  const seats=['reviewer','core-engineer'].map((roleSlug,i)=>({roleSlug,displayName:['审查','开发'][i],handle:roleSlug,
+    memberId:uid(20+i),threadId:uid(i+1),harnessId:'codex',status:'active'}))
+  const file=key=>path.join(dir,'rollout-demo-'+key+'.jsonl')
+  const header=key=>event('session_meta',{...meta,id:key})
+  const start=turn_id=>event('event_msg',{type:'task_started',turn_id})+event('turn_context',{...turn,turn_id})
+  const wake=(i,seqs,extra='')=>msg('<codexhost_group room="开发" you="'+seats[i].displayName+'">\n<messages>\n'+
+    seqs.map(seq=>'<msg seq="'+seq+'" from="user" sender_type="user"'+extra+'>任务 '+seq+'</msg>\n').join('')+'</messages>\n</codexhost_group>')
+  const done=(thread_id,turn_id)=>event('token_usage_record',{turn_id,thread_id})+event('event_msg',{type:'task_complete',turn_id})
+  const calls=[],states=new Map(),tasks=new Map(),archived=[],messages=[]
+  const state=(threadId,m,turnId,status)=>({threadId,roleSlug:m.roleSlug,harnessId:'codex',cwd,turn:{turnId,status},status,pendingQuestions:[]})
+  const post=(seq,i)=>messages.push({seq,senderType:'user',mentionAll:i===undefined,mentionedMemberIds:i===undefined?[]:[seats[i].memberId],recipientMemberIds:i===undefined?undefined:[seats[i].memberId]})
+  const source=(i,extra='',add='')=>writeFile(file(uid(i+1)),header(uid(i+1))+start('t1')+wake(i,[100+i],extra)+add+stop(limit))
+  for(const [i,m] of seats.entries()){
+    post(100+i,i);states.set(m.threadId,state(m.threadId,m,'t1','failed'));await source(i)
+  }
+  let lost=false,multiple=false,relayPaused=false
+  const run=async args=>{
+    const key=args.slice(0,2).join(' ');calls.push(args)
+    if(key==='thread read')return states.get(args[2])
+    if(key==='thread list')return {threads:[]}
+    if(key==='group list'){
+      const rooms=seats.filter(m=>m.threadId===flag(args,'--thread')).map(member=>({roomId,title:'开发',relayPaused,member:{...member}}))
+      return {rooms:multiple?rooms.concat(rooms):rooms}
+    }
+    if(key==='group read')return {roomId,totalSeq:messages.at(-1).seq,messages:messages.filter(m=>m.seq>=Number(flag(args,'--from')))}
+    if(key==='delegate start'){
+      const m=seats.find(m=>m.roleSlug===flag(args,'--role'));assert.ok(m)
+      const reader=uid(5+seats.indexOf(m));tasks.set(reader,flag(args,'--task'))
+      states.set(reader,state(reader,m,'ack','running'))
+      return {threadId:reader,turnId:'ack',cwd,harnessId:'codex',parentThreadId:'client:local-cli'}
+    }
+    if(key==='group member'){
+      assert.equal(args[2],'rebind');assert.equal(args[3],roomId)
+      const m=seats.find(m=>m.memberId===flag(args,'--member'));const previousThreadId=m.threadId
+      m.threadId=flag(args,'--thread');states.set(m.threadId,state(m.threadId,m,'work','running'))
+      if(lost)throw Error('lost reply')
+      return {member:m,previousThreadId,awakened:true,room:{roomId,lastSeq:messages.at(-1).seq}}
+    }
+    throw Error('unexpected call '+key)
+  }
+  const connect=async()=>({getGoal:async()=>null,queueEmpty:async()=>true,archive:async id=>archived.push(id),confirmed:async()=>true})
+  const {archiveOriginal,launchCodexHost}=await import('../codexhost.mjs')
+  const {watchGroups}=await import('../group.mjs')
+  const options={run,connect,active:async()=>true,archive:archiveOriginal,canArchive:()=>true}
+  const launch=(i,extra={})=>transfer(home,{...request,id:uid(i+1),groupHandoff:true,archiveOriginal:true,askBranch:true,...extra},
+    (...args)=>launchCodexHost(...args,run),connect)
+  async function acknowledge(i,prefix='',cleanup=true){
+    const reader=uid(i+5),saved=path.join(home,'pirten-handoff',uid(i+1),'brief.json')
+    const body=await readFile(saved,'utf8');assert.match(tasks.get(reader),/不要执行/)
+    await writeFile(file(reader),header(reader)+start('ack')+msg(prefix+tasks.get(reader))+
+      event('response_item',{type:'function_call_output',output:body})+done(reader,'ack'))
+    states.set(reader,state(reader,seats[i],'ack','completed'))
+    if (cleanup) assert.equal(await cleanupReadBrief(home,reader,'codexhost'),'removed')
+  }
+  async function accept(i,seqs){
+    const reader=uid(i+5)
+    await appendFile(file(reader),start('work')+wake(i,seqs)+done(reader,'work'))
+    states.set(reader,state(reader,seats[i],'work','completed'))
+  }
+  async function again(i,change='limit'){
+    const thread=uid(i+1),n=messages.at(-1).seq+1,turn='t'+n
+    post(n,i)
+    const input=change==='human'?msg('暂停，先不要做'):wake(i,[n])
+    const result=change==='success'?done(thread,turn):stop(limit).replace('"t1"',JSON.stringify(turn))
+    await appendFile(file(thread),start(turn)+input+(change==='progress'?event('token_usage_record',{thread_id:thread,turn_id:turn}):'')+result)
+    states.set(thread,state(thread,seats[i],turn,change==='success'?'completed':'failed'))
+  }
+  return {uid,home,states,calls,file,seats,launch,acknowledge,accept,archived,post,options,source,again,pause(){relayPaused=true},
+    loseReply(){lost=true},multiple(v){multiple=v},watch:()=>watchGroups(home,options),rebinds:()=>calls.filter(a=>a[1]==='member')}
+}
+
+test('群聊两人同时撞限，按各自起点补投，收到追加指令和全体暂停后分别确认归档',async t=>{
+  const f=await roomFixture(t)
+  assert.deepEqual(await Promise.all([f.launch(0),f.launch(1)]),['group-preparing','group-preparing'])
+  f.post(102,0);f.post(103,1);f.post(104)
+  await f.watch();assert.equal(f.rebinds().length,0)
+  await Promise.all([f.acknowledge(0),f.acknowledge(1)])
+  await Promise.all([f.watch(),f.watch()]);await f.watch()
+  assert.deepEqual(f.rebinds().map(a=>[flag(a,'--member'),flag(a,'--redeliver-from')]).sort(),[[f.uid(20),'100'],[f.uid(21),'101']])
+  assert.deepEqual(f.archived,[])
+  await f.accept(0,[100,102,104]);await f.watch();assert.deepEqual(f.archived,[f.uid(1)])
+  await f.accept(1,[101,103,104]);await f.watch();await f.watch()
+  assert.deepEqual(f.archived,[f.uid(1),f.uid(2)]);assert.equal(f.rebinds().length,2)
+  assert.ok(!f.calls.some(a=>a[1]==='post'||a[1]==='send'))
+})
+
+test('群聊绑定回包遗失时按实际成员恢复，漏掉追加消息不归档，不二次补投',async t=>{
+  const f=await roomFixture(t);await f.launch(0);await f.acknowledge(0);f.post(102,0);f.loseReply()
+  await f.watch();await f.accept(0,[100]);await f.watch();await f.watch()
+  assert.equal(f.rebinds().length,1);assert.deepEqual(f.archived,[])
+})
+
+test('群聊重绑回执晚到时只复核原提交，超过两分钟保留原对话并提示',async t=>{
+  for (const late of [false,true]) {
+    const f=await roomFixture(t),reports=[]
+    let now=Date.now()
+    f.options.now=()=>now
+    f.options.report=(_,status)=>reports.push(status)
+    await f.launch(0);await f.acknowledge(0);f.loseReply();await f.watch()
+    f.seats[0].threadId=f.uid(1)
+    now+=75000;await f.watch()
+    assert.deepEqual(reports,['group-confirming'])
+    if(late){now+=46000;await f.watch()}
+    f.seats[0].threadId=f.uid(5);await f.accept(0,[100]);await f.watch()
+    assert.equal(f.rebinds().length,1)
+    assert.deepEqual(f.archived,late?[]:[f.uid(1)])
+    assert.equal(reports.at(-1),late?'group-check-needed':'codexhost-archived')
+  }
+})
+
+test('群聊接力暂停、席位变更、未确认插话时不使用本机缓存替代实际绑定',async t=>{
+  const {localGroupList}=await import('../group.mjs'),f=await roomFixture(t)
+  const [room]=(await f.options.run(['group','list','--thread',f.uid(1)])).rooms
+  for(const [patch,member,blocked] of [[{}, {},false],[{relayPaused:true},{},true],[{},{threadId:f.uid(8)},true],[{},{steeredSeqs:[103]},true]]){
+    const value={roomId:room.roomId,title:room.title,relayPaused:false,members:[{...room.member,...member}],...patch}
+    await writeFile(path.join(f.home,room.roomId+'.json'),JSON.stringify(value),{mode:0o600})
+    assert.equal(!!(await localGroupList({rooms:[room]},f.home)).rooms[0].relayPaused,blocked)
+  }
+})
+
+test('群聊禁用、私密、移出成员或同一线程跨群时不派发独立任务',async t=>{
+  const f=await roomFixture(t);await f.launch(0,{groupHandoff:false})
+  f.multiple(true);await f.launch(0);f.multiple(false)
+  await f.source(0,' private="true"');await f.launch(0);f.seats[1].status='removed';await f.launch(1)
+  assert.ok(!f.calls.some(a=>a[0]==='delegate'))
+})
+
+test('群聊准备时旧成员又被唤醒并反复撞限，保留最早起点和最新失败轮次',async t=>{
+  const f=await roomFixture(t)
+  await f.launch(0);await f.again(0);await f.again(0)
+  assert.equal(await f.launch(0),'duplicate')
+  await f.acknowledge(0);await f.watch();await f.watch()
+  assert.deepEqual(f.rebinds().map(a=>flag(a,'--redeliver-from')),['100'])
+  await f.accept(0,[100,102,103]);await f.watch()
+  assert.deepEqual(f.archived,[f.uid(1)])
+  assert.equal(f.calls.filter(a=>a[0]==='delegate').length,1)
+})
+
+test('群聊先后两次失败在守护启动前发生，仍从第一条未完成的消息补投',async t=>{
+  const f=await roomFixture(t);await f.again(0)
+  await f.launch(0);await f.acknowledge(0);await f.watch()
+  assert.deepEqual(f.rebinds().map(a=>flag(a,'--redeliver-from')),['100'])
+})
+
+test('群聊发现人工接手、原角色成功或有新进展、群接力暂停时停止并提示',async t=>{
+  for(const reason of ['human','success','progress','pause']){
+    const f=await roomFixture(t),reports=[]
+    f.options.report=(_,status)=>reports.push(status)
+    await f.launch(0);await f.acknowledge(0)
+    if(reason==='pause')f.pause();else await f.again(0,reason)
+    await f.watch();await f.watch()
+    assert.deepEqual(f.rebinds(),[],reason);assert.deepEqual(f.archived,[])
+    assert.deepEqual(reports,['group-check-needed'],reason)
+  }
+})
+
+test('群聊原成员仍有后台命令时独立等待，另一个角色先完成归档',async t=>{
+  const f=await roomFixture(t);await f.source(0,'',commandSessions('running 17'))
+  for(const i of [0,1]){await f.launch(i);await f.acknowledge(i)}
+  await f.watch();await f.accept(0,[100]);await f.accept(1,[101]);await f.watch();await f.watch()
+  assert.deepEqual(f.archived,[f.uid(2)])
+  await appendFile(f.file(f.uid(1)),commandDone());await f.watch();await f.watch()
+  assert.deepEqual(f.archived,[f.uid(2),f.uid(1)])
+  assert.equal(f.rebinds().length,2)
+})
+
+test('群聊成员没有可信的群指令时不降级为独立会话',async t=>{
+  const f=await roomFixture(t),file=f.file(f.uid(1))
+  await writeFile(file,(await readFile(file,'utf8')).replace(/<codexhost_group .*?<\/codexhost_group>/,'其他输入'))
+  assert.equal(await f.launch(0),'group-check-needed')
+  assert.ok(!f.calls.some(a=>a[0]==='delegate'))
+})
+
+test('群聊角色和技能前缀不进入摘要，实际模型和推理强度沿用原成员',async t=>{
+  const f=await roomFixture(t),file=f.file(f.uid(1))
+  const prefix='<codexhost_role slug="reviewer" name="审查">\n角色说明\n</codexhost_role>\n\n<codexhost_skills>\n工具说明\n</codexhost_skills>\n\n'
+  await writeFile(file,(await readFile(file,'utf8')).replace('<codexhost_group ',JSON.stringify(prefix).slice(1,-1)+'<codexhost_group ').replace('"effort":"max"','"effort":"persistent"'))
+  assert.equal(await f.launch(0),'group-preparing')
+  const args=f.calls.find(a=>a[0]==='delegate')
+  assert.equal(flag(args,'--model'),model);assert.equal(flag(args,'--role'),'reviewer');assert.equal(flag(args,'--thinking'),'persistent')
+  assert.doesNotMatch(await readFile(path.join(f.home,'pirten-handoff',f.uid(1),'brief.json'),'utf8'),/角色说明|工具说明/)
+  await f.acknowledge(0,prefix,false);await f.watch();await f.accept(0,[100]);await f.watch()
+  assert.deepEqual(f.archived,[f.uid(1)])
+})
+
+test('群聊常驻监听收到100轮上限才接续，两次重载不重复重绑或归档',async t=>{
+  const {launchCodexHost}=await import('../codexhost.mjs')
+  const f=await roomFixture(t),home=f.home,usage=path.join(home,'usage.jsonl'),source=f.uid(1)
+  const at=new Date(Date.now()-5000).toISOString()
+  const guardOptions={providers:['pirten'],enabled:true,groupHandoff:true,askBranch:true,archiveOriginal:true,delaySeconds:1}
+  const ready=async condition=>{
+    const until=Date.now()+3500
+    while (Date.now()<until) {
+      if (await condition()) return
+      await new Promise(resolve=>setTimeout(resolve,15))
+    }
+    assert.fail('群聊守护没有按时进入下一步')
+  }
+  const root=path.join(home,'pirten-handoff'),ticket=path.join(root,'groups',source+'.json')
+  let guard
+  const boot=async()=>{
+    guard?.dispose()
+    guard=createGuard({home,usage,platform:'darwin',durable:true,groupRun:f.options.run,connect:f.options.connect,
+      launch:(...args)=>launchCodexHost(...args,f.options.run),statusPublisher:()=>()=>{}})
+    await guard.start(guardOptions)
+  }
+  t.after(()=>guard?.dispose())
+  await writeFile(f.file(source),(await readFile(f.file(source),'utf8')).replaceAll(date.toISOString(),at))
+  const logs=Array.from({length:99},(_,i)=>JSON.stringify({...row,t:new Date(+new Date(at)-99000+i*1000),ms:0,status:200,upstream_status:200}))
+  await writeFile(usage,logs.join('\n')+'\n');await boot()
+  assert.ok(!f.calls.some(a=>a[0]==='delegate'))
+  await appendFile(usage,JSON.stringify({...row,t:at,err:limit})+'\n');await guard.poll()
+  await ready(()=>readFile(ticket,'utf8').then(s=>s.endsWith('}')).catch(()=>false))
+  assert.doesNotMatch(await readFile(ticket,'utf8'),/任务 100|<codexhost_group|开发|审查|不要执行/)
+  f.post(102,0);await f.acknowledge(0,'',false);f.loseReply();await boot()
+  await ready(()=>f.rebinds().length===1)
+  await f.accept(0,[100,102]);await boot()
+  await ready(()=>f.archived.length===1)
+  await ready(()=>stat(ticket).then(()=>false,err=>err.code==='ENOENT'))
+  assert.equal(f.calls.filter(a=>a[0]==='delegate').length,1)
+  assert.equal(f.rebinds().length,1);assert.deepEqual(f.archived,[source])
+})

@@ -7,7 +7,8 @@ import { fileURLToPath } from 'node:url'
 import { cleanupReadBrief, digest, selectedProviders, sessionId } from './handoff.mjs'
 import { macBinaries, recoverMacWaiting, recoverPending, transfer, watchMacRuns, watchRuns, withdrawPending } from './launch.mjs'
 import { continuation, inScope } from './config.mjs'
-import { finishHandoff, followHandoff } from './codexhost.mjs'
+import { archiveChannel, archiveOriginal, finishHandoff, followHandoff, runHost } from './codexhost.mjs'
+import { watchGroups } from './group.mjs'
 import { finishBelayDeletion } from './belay.mjs'
 import { createBelaySync } from './belay-sync.mjs'
 import { createMacDesktop,macCodex,openMacThread } from './desktop.mjs'
@@ -53,7 +54,7 @@ export function archiveQueue(home, config = path.join(os.homedir(), '.config', '
       const plugin = configuredPlugin(config)
       if (plugin) {
         // 查看历史、窗口跳转和单次手动补接都不改变已确认的归档权限。
-        const {manualHandoff,followCodexHost,historyViewer,...options}=plugin.options||{}
+        const {manualHandoff,followCodexHost,historyViewer,groupHandoff,...options}=plugin.options||{}
         return digest(JSON.stringify([!!plugin.off,!!plugin.disabled,Object.entries(options).sort(([a],[b])=>a.localeCompare(b))]))
       }
     }
@@ -208,7 +209,7 @@ function belayDeleteEnabled(provider) {
   return options?.deleteBelayOriginal===true && selectedProviders(options).has(provider)
 }
 
-export function createGuard({ home, usage, platform, launch, finish = finishHandoff, connect, queue, belayConnect, macDesktop, statusPublisher=startStatus, observed={},
+export function createGuard({ home, usage, platform, launch, finish = finishHandoff, connect, queue, belayConnect, macDesktop, statusPublisher=startStatus, observed={},groupRun=runHost,
   durable=false, childLaunch=continueSubagents, verifyDelete = belayDeleteEnabled, startSync = createBelaySync,
   verifyIdle = minutes => liveBelayOptions()?.belayIdleMinutes===minutes }) {
   const target = platform==='darwin' ? 'codexhost' : undefined
@@ -233,6 +234,7 @@ export function createGuard({ home, usage, platform, launch, finish = finishHand
     return report(ticket.source,status.replace(/^desktop-archive-/, 'archive-'),surface,ticket.source,undefined,'archive')
   }
   function deliveryStatus(status) {
+    if (status?.startsWith('group-')) return status
     if (['belay-started','desktop','codexhost-started','codexhost-started-with-questions','same-tab','background-tab'].includes(status)) return 'handoff-started'
     if (/unavailable/.test(status)) return 'client-unavailable'
     if (/unconfirmed/.test(status)) return 'handoff-unconfirmed'
@@ -486,6 +488,7 @@ export function createGuard({ home, usage, platform, launch, finish = finishHand
         }
         job.done = transfer(home, { ...request, cli: durable && !request.manualTurn, belayConnect, desktop:settings.desktop,macDesktop:desktopClient,onSurface:client=>{job.client=client;observe(client)}, askBranch: settings.askBranch,
           preferences:settings.preferences, deliveryMode:settings.deliveryMode,
+          groupHandoff:settings.groupHandoff,archiveOriginal:job.archive,
           resumeAfterStop: settings.resumeAfterStop, stopOnRejection: settings.stopOnRejection,
           continueGoal: job.goal, deleteBelayOriginal: job.deleteBelayOriginal,
           followHost: durable && !belay && settings.deliveryMode !== 'background' && settings.followCodexHost ? (source, reader) =>
@@ -624,6 +627,7 @@ export function createGuard({ home, usage, platform, launch, finish = finishHand
       idleMinutes: [5,15,30,60].includes(ctx.options?.belayIdleMinutes) ? ctx.options.belayIdleMinutes : 0,
       continueGoal: target === 'codexhost' && ctx.options?.continueGoal === true,
       followCodexHost: ctx.options?.followCodexHost === true,
+      groupHandoff: durable && ctx.options?.groupHandoff === true,
       archiveOriginal: target === 'codexhost' && ctx.options?.archiveOriginal === true
     }
     for (const [id,ticket] of handoffs) {
@@ -658,7 +662,7 @@ export function createGuard({ home, usage, platform, launch, finish = finishHand
     }
     paused=false
     const archiveClosed=belay && ctx.options.archiveClosedBelay===true
-    const key = JSON.stringify([belay,archiveClosed,settings.desktop,settings.children,settings.preferences.targets,
+    const key = JSON.stringify([belay,archiveClosed,settings.desktop,settings.children,settings.groupHandoff,settings.preferences.targets,
       settings.preferences.triggers,settings.preferences.compact,...providers])
     if (timer && current === key) return
     stop()
@@ -692,6 +696,7 @@ export function createGuard({ home, usage, platform, launch, finish = finishHand
         settings.continueGoal ? 'goal-on' : 'goal-off',
         settings.archiveOriginal ? 'archive-on' : 'archive-off',
         settings.followCodexHost && settings.deliveryMode!=='background' ? 'follow-on' : 'follow-off',
+        settings.groupHandoff ? 'group-on' : 'group-off',
         settings.children ? 'subagent-on' : 'subagent-off')
       timer = setInterval(poll, 1000)
       timer.unref?.()
@@ -701,7 +706,24 @@ export function createGuard({ home, usage, platform, launch, finish = finishHand
     }
   }
 
-  let nextCliRuns = 0, following = false
+  let nextCliRuns = 0, following = false, nextGroupCheck=0, checkingGroups=false
+  function checkGroups(){
+    if (!settings.groupHandoff || checkingGroups || Date.now()<nextGroupCheck) return
+    const owner=watcher
+    const enabled=t=>owner===watcher && settings.enabled && settings.groupHandoff && settings.providers.has(t.provider) &&
+      inScope(settings.preferences,{surface:'codexhost',trigger:t.group.trigger,compact:t.group.compact})
+    checkingGroups=true
+    nextGroupCheck=Date.now()+3000
+    void watchGroups(home,{
+      run:groupRun,connect:connect||archiveChannel,archive:archiveOriginal,
+      active:async t=>enabled(t) && (!settings.stopOnRejection || !await isStopped(home,settings.resumeAfterStop)),
+      canArchive:t=>enabled(t) && settings.archiveOriginal,
+      report:async (t,status)=>{
+        console.info('[pirten-handoff]',t.source.slice(0,8),status)
+        await report(t.source,status,'codexhost',t.reader,undefined,status.startsWith('group-')?undefined:'archive')
+      },onError:code=>logError(Error(code))
+    }).catch(logError).finally(()=>{checkingGroups=false})
+  }
   function poll() {
     if (sync && Date.now()>=nextSync) {
       nextSync=Date.now()+5000
@@ -709,6 +731,7 @@ export function createGuard({ home, usage, platform, launch, finish = finishHand
     }
     if (!read || inFlight) return inFlight
     checkBackground()
+    checkGroups()
     if (durable && process.platform === 'darwin' && !following && Date.now() >= nextCliRuns) {
       nextCliRuns = Date.now() + 5000
       following = true

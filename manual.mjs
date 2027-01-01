@@ -21,6 +21,7 @@ export async function manualCandidates(home,usage,settings,now=Date.now()) {
       if (!file) continue
       const result=await readHandoff(home,file,{...request,desktop:settings.desktop})
       if (!result || result.status || !inScope(settings.preferences, {...result, compact:request.compact}) ||
+          result.group && (!settings.groupHandoff || result.group.blocked) ||
           result.goal.triggered || result.goal.updated || result.goal.status && result.goal.status!=='complete') continue
       const {turn,brief,surface:client}=result
       const key=digest(JSON.stringify([id,turn.turn_id,ended,provider,client,turn.model,brief.cwd]))
@@ -49,7 +50,8 @@ export async function claimManual(home,usage,settings,action,now=Date.now()) {
     return {status:previous?.status || 'checking'}
   }
   async function finish(result) {
-    const status=['codexhost-started','codexhost-started-with-questions','belay-started','desktop','resumed-background','forwarded'].includes(result) ? 'started' :
+    const status=['group-preparing','group-check-needed'].includes(result) ? result :
+      ['codexhost-started','codexhost-started-with-questions','belay-started','desktop','resumed-background','forwarded'].includes(result) ? 'started' :
       /unconfirmed|desktop-not-opened|needs-open/.test(result) ? 'unconfirmed' : result==='duplicate' ? 'duplicate' : 'changed'
     await writeFile(receipt,JSON.stringify({status}),{mode:0o600})
     return status

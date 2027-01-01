@@ -56,7 +56,8 @@
     "reader.html",
     "reader.js",
     "page/customize.js",
-    "page/history.js"
+    "page/history.js",
+    "group.mjs"
   ],
   "magpie": {
     "name": "Pirten百轮守护 · CodexHost",
@@ -87,6 +88,7 @@
       "reviewSince": 0,
       "askBranch": false,
       "continueGoal": false,
+      "groupHandoff": false,
       "desktop": false,
       "archiveOriginal": false,
       "belay": false,

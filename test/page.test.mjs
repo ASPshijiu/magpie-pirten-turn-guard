@@ -325,6 +325,8 @@ test('Mac 桌面端单独开启，保留原有 Belay 空闲时间、供应商和
   const page=await settingsPage(initial,[],'','MacIntel')
   assert.equal(page.element('#followCodexHost').checked,false)
   page.element('#followCodexHost').checked=true
+  assert.equal(page.element('#groupHandoff').checked,false)
+  page.element('#groupHandoff').checked=true
   assert.equal(page.element('#desktop').checked,false)
   assert.equal(page.element('#continueSubagents').checked,false)
   page.element('#continueSubagents').checked=true
@@ -333,10 +335,12 @@ test('Mac 桌面端单独开启，保留原有 Belay 空闲时间、供应商和
   const saved=page.saved.at(-1)
   assert.equal(saved.desktop,true)
   assert.equal(saved.followCodexHost,true)
+  assert.equal(saved.groupHandoff,true)
   for (const [key,value] of Object.entries(initial)) assert.deepEqual(saved[key],value,key)
   const loaded=await settingsPage(saved,[],'','MacIntel')
   assert.equal(loaded.element('#desktop').checked,true)
   assert.equal(loaded.element('#followCodexHost').checked,true)
+  assert.equal(loaded.element('#groupHandoff').checked,true)
   assert.equal(loaded.element('#continueSubagents').checked,true)
   assert.equal(loaded.element('#belayIdleMinutes').value,'5')
 })

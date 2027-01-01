@@ -9,6 +9,7 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { isStopped } from './stop.mjs'
 import { defaultPrompt, inScope } from './config.mjs'
+import { rememberGroup } from './group.mjs'
 import { archiveChannel, launchCodexHost, sourceGoal } from './codexhost.mjs'
 import { launchBelay } from './belay.mjs'
 import { findCodex as findMacCli, openMacResume, openMacTerminal, switchMacTab } from './mac-terminal.mjs'
@@ -1709,6 +1710,7 @@ async function transferMac(home, request, launch, adapter, desktop, pause, tools
   if (!result) return 'skipped'
   if (result.status) return result.status
   const active = () => !request.active || request.active(result.belayAgents)
+  if (result.group && (request.groupHandoff!==true || result.group.blocked)) return 'group-check-needed'
   if (!active()) return 'continued'
   const { turn, brief, surface } = result
   if (!inScope(request.preferences, {surface, trigger:result.trigger, compact:request.compact})) return 'out-of-scope'
@@ -1778,7 +1780,7 @@ async function transferMac(home, request, launch, adapter, desktop, pause, tools
         brief.backgroundNote = '原会话交接时仍有 ' + runningCommands.length + ' 项后台命令。完成任务后请在原授权范围内核实并正常释放本任务独占且已用完的临时资源。保留仍在使用、归属不明或其他会话依赖的进程。'
       } else delete brief.backgroundNote
       const body = JSON.stringify(brief, null, 2)
-      if (belay || macDesktop) briefDigest = digest(body)
+      if (belay || macDesktop || brief.groupHandoff) briefDigest = digest(body)
       await writeFile(saved, body, { mode: 0o600 })
     }
     await saveBrief()
@@ -1855,6 +1857,13 @@ async function transferMac(home, request, launch, adapter, desktop, pause, tools
     }
     function onHandoff(reader, readerTurn, proof) {
       if (belay && (!request.deleteBelayOriginal || !proof || brief.pendingQuestions?.length)) return
+      if (proof?.group) {
+        request.onReader?.(reader)
+        return rememberGroup(home,{source:brief.source,sourceTurn:turn.turn_id,cwd:brief.cwd,provider:request.provider,
+          sourceBytes:version.size,sourceMtime:version.mtimeMs,sourceDigest,runningCommands,commandTurns,reader,readerTurn,
+          group:{...proof.group,briefDigest,model:turn.model,effort:turn.effort,trigger:result.trigger,compact:!!request.compact},
+          archive:request.archiveOriginal===true})
+      }
       request.onHandoff?.({ source: brief.source, sourceTurn: turn.turn_id, cwd: brief.cwd,
         provider: request.provider, sourceBytes: version.size, sourceMtime: version.mtimeMs, sourceDigest, runningCommands,
         ...(belay ? {belay:{...proof,sourceFile:file,briefDigest,kind:request.kind},commandTurns,belayAgents:result.belayAgents} : {}),
@@ -1867,9 +1876,10 @@ async function transferMac(home, request, launch, adapter, desktop, pause, tools
       ...(belay ? {belayConnect:request.belayConnect,kind:request.kind,
         includeCommands:request.deleteBelayOriginal ? includeCommands : undefined} : {}),
       current, refresh, claimed: () => !existsSync(unsentMarker(saved)), claimTab, onHandoff, saveBrief,
+      home,groupWake:result.group,groupHandoff:request.groupHandoff,
       followHost:request.followHost,manual:!!request.manualTurn,questionTurns: result.questionTurns, connect: () => connect(home) })
     const rejected = request.target === 'codexhost' && /^codexhost-start-rejected-/.test(status)
-    if (belay || rejected || status === 'session-changed' || status === 'codexhost-unavailable' || status === 'codexhost-question-pending') {
+    if (belay || rejected || status === 'group-check-needed' || status === 'session-changed' || status === 'codexhost-unavailable' || status === 'codexhost-question-pending') {
       await release(rejected)
     }
     return status ?? 'launched'

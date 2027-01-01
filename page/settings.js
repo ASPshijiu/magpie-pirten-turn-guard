@@ -10,6 +10,7 @@ const archiveClosedBelay = document.querySelector('#archiveClosedBelay')
 const belayIdleMinutes = document.querySelector('#belayIdleMinutes')
 const continueGoal = document.querySelector('#continueGoal')
 const followCodexHost = document.querySelector('#followCodexHost')
+const groupHandoff = document.querySelector('#groupHandoff')
 const archiveOriginal = document.querySelector('#archiveOriginal')
 const fields = document.querySelector('fieldset')
 const enabled = document.querySelector('#enabled')
@@ -87,6 +88,10 @@ const deliveryIssues = {
 // Outcomes kept per conversation, each with what the user can do about it.
 const outcomes = {
   'handoff-started': () => '已发送接续消息，可在新会话查看进度。',
+  'group-preparing': () => '正在核对群成员交接，等待新会话读取摘要和补投消息。',
+  'group-confirming': () => '已提交群成员切换，正在核对成员绑定和消息回执。请勿重复派发。',
+  'group-resumed': () => '群成员已切换会话，已核实收到补投消息及模型响应。',
+  'group-check-needed': () => '无法确认群聊安全接续，已保留原对话。请在群成员中核对会话和最新消息，避免重复派发。',
   'handoff-stopped': () => '原对话状态已变化或有待处理事项，本次交接已停止。',
   'handoff-unconfirmed': () => '无法确认接续消息是否送达，请先检查原项目中的接续会话。',
   'client-unavailable': () => '暂时无法连接原客户端，请检查客户端和本机服务。',
@@ -198,6 +203,8 @@ function renderClient(current, paused) {
 }
 
 const manualResults = {
+  'group-preparing': outcomes['group-preparing'](),
+  'group-check-needed': outcomes['group-check-needed'](),
   checking: '正在核对原对话和交接记录…',
   started: '新对话已接收交接消息。请在原项目查看进度。',
   duplicate: '已有接续任务，未重复发送。',
@@ -362,6 +369,8 @@ function render() {
   continueGoal.disabled = !enabled.checked
   followCodexHost.checked = options.followCodexHost === true
   followCodexHost.disabled = !enabled.checked
+  groupHandoff.checked = options.groupHandoff === true
+  groupHandoff.disabled = !enabled.checked
   archiveOriginal.checked = options.archiveOriginal === true
   archiveOriginal.disabled = !enabled.checked
   const tools = options.protectTools !== false
@@ -496,7 +505,7 @@ fields.addEventListener('change', event => {
   const next = { ...options, enabled: enabled.checked,
     protectTools: protectTools ? protectTools.checked : options.protectTools !== false,
     ...(onMac ? {askBranch:askBranch.checked, continueSubagents:continueSubagents.checked,
-      followCodexHost: followCodexHost.checked, desktop: desktop.checked, archiveOriginal: archiveOriginal.checked, continueGoal: continueGoal.checked,
+      followCodexHost: followCodexHost.checked, groupHandoff: groupHandoff.checked, desktop: desktop.checked, archiveOriginal: archiveOriginal.checked, continueGoal: continueGoal.checked,
       belay: belay.checked, deleteBelayOriginal: belay.checked && deleteBelayOriginal.checked,
       archiveClosedBelay: belay.checked && archiveClosedBelay.checked,
       belayIdleMinutes: belay.checked && deleteBelayOriginal.checked ? Number(belayIdleMinutes.value) : 0} : {}),

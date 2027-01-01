@@ -346,6 +346,31 @@ export function userText(item) {
   return messageText({ content: item.content.filter(part => !context.test(part.text?.trimStart() || '')) })
 }
 
+// CodexHost 在新角色首条输入的前面注入角色和客户端说明。只移除完整的前缀块。
+function hostInput(text) {
+  while (text.startsWith('<codexhost_')) {
+    const tag=text.match(/^<(codexhost_role|codexhost_skills|codexhost_browser|codexhost_ui)(?: [^>]*)?>/)?.[1]
+    if (!tag) break
+    const close='</'+tag+'>',end=text.indexOf(close)
+    if (end<0) break
+    text=text.slice(end+close.length).trimStart()
+  }
+  return text
+}
+
+// 只取 Host 封装的消息序号。群名、角色和绑定关系还要用本机 Host 核实。
+export function groupWake(text) {
+  text=hostInput(text)
+  if (!text.includes('<codexhost_group ')) return
+  const header = text.match(/^\s*<codexhost_group room="([^"]*)" you="([^"]*)">/)
+  const block = text.match(/<messages>\s*([\s\S]*?)<\/messages>\s*<\/codexhost_group>\s*$/)
+  if (!header || !block || text.includes('private="true"') || text.includes('sender_type="system"') ||
+      text.includes('omitted; run') || text.includes('… [truncated')) return {blocked:true}
+  const seqs = [...block[1].matchAll(/<msg seq="(\d+)" [^>]*>/g)].map(m=>Number(m[1]))
+  if (!seqs.length || seqs.length>500 || seqs.some((n,i)=>!Number.isSafeInteger(n) || n<1 || i && n<=seqs[i-1])) return {blocked:true}
+  return {room:header[1],name:header[2],seqs}
+}
+
 // Pictures travel to the successor as input, capped in number and size.
 const maxImageChars = 10_000_000
 
@@ -528,7 +553,9 @@ export async function cleanupReadBrief(home, reader, target, onReceipt) {
         brief = JSON.parse(body)
         if (!samePath(brief.cwd, meta.cwd)) return 'unrelated'
         fingerprint = digest(body)
-        await writeFile(lock, JSON.stringify({reader, digest: fingerprint}))
+        if (brief.groupHandoff && (target!=='codexhost' || prompt!==briefPrompt(brief,saved) || !turn || turn!==promptTurn ||
+            p?.turn_id!==turn || p.thread_id!==reader)) return 'waiting'
+        await writeFile(lock, JSON.stringify({reader, digest: fingerprint, ...(brief.groupHandoff && {groupTurn:turn})}))
         await unlink(saved)
       } catch (error) {
         if (error.code === 'ENOENT') return 'absent'
@@ -547,7 +574,7 @@ export async function cleanupReadBrief(home, reader, target, onReceipt) {
     }
     if (record.type !== 'response_item') continue
     if (!parent && p.type === 'message' && p.role === 'user') {
-      const text = userText(p)
+      const text = target==='codexhost' ? hostInput(userText(p)) : userText(p)
       if (!text && !p.content.some(part => part.type === 'input_image')) continue
       if (first && text === branchPrompt) {
         first = false
@@ -722,6 +749,7 @@ export async function readHandoff(home, file, request) {
   // Keep only their call IDs in memory, never the tool arguments or answers.
   const questionTurns = new Map()
   let questionCalls = [], userInTurn = false
+  let group, previousGroup, groupSeen=false, privateGroup=false
   let runningCommands = new Set()
   const commandOwners = new Map()
   let belayAgents = []
@@ -851,6 +879,7 @@ export async function readHandoff(home, file, request) {
       if (parent && record.type === 'token_usage_record') replies++
       if (record.type === 'event_msg') {
         if (p.type === 'task_started') {
+          group = undefined
           // A standalone compact may end before it writes turn_context. It runs
           // with the last one, also after an interrupted turn.
           compactContext = request.compact ? turn : undefined
@@ -878,11 +907,13 @@ export async function readHandoff(home, file, request) {
           goal.updated = false
         }
         if (p.type === 'turn_aborted') {
+          previousGroup = undefined
           // The user stopped that turn, so its notice is not carried on.
           notices = notices.filter(notice => notice.turn !== (p.turn_id || started))
           if (!p.turn_id || p.turn_id === started) started = undefined
         }
         if (p.type === 'task_complete') {
+          previousGroup = group?.seqs && matchesMacLimit(p.error?.message) ? group : undefined
           contextAt = undefined
           appliedAtEnd = applied
           if (p.turn_id && p.turn_id === turn?.turn_id) completedLine = line
@@ -944,7 +975,22 @@ export async function readHandoff(home, file, request) {
       }
       if (parent) collectBriefs(p, parent, recorded)
       if (p.type === 'message' && p.role === 'user') {
-        const text = userText(p)
+        const text = own && surface==='codexhost' ? hostInput(userText(p)) : userText(p)
+        if (own && surface==='codexhost' && text) {
+          const wake=groupWake(text)
+          if (wake) {
+            groupSeen=true
+            if (wake.blocked) privateGroup=true
+            const prior=group || previousGroup
+            if (prior?.seqs && wake.seqs && prior.name===wake.name && prior.room===wake.room) {
+              wake.seqs=[...new Set([...prior.seqs,...wake.seqs])].sort((a,b)=>a-b)
+            }
+            group=wake
+          } else {
+            previousGroup=undefined
+            if (group) group={blocked:true}
+          }
+        }
         if (text) idleReview = idleReviewPrompt.test(text)
         if (own && (surface === 'desktop' || surface === 'cli') && text.startsWith('<send_user_message_question_reply>')) {
           try {
@@ -1116,6 +1162,7 @@ export async function readHandoff(home, file, request) {
   if (!mac) return { brief, turn, version, surface, earlyLimit, advanced, trigger }
   if (request.kind==='other400' && (goal.triggered || goal.updated || earlyLimit && !compactRefusal.test(error))) return
   return { brief, turn, version, surface, trigger, goal, runningCommands: [...runningCommands], sourceDigest: hash?.digest('hex'),
+    ...(groupSeen && {group:!privateGroup && matchesMacLimit(error) && group || {blocked:true}}),
     ...(surface==='desktop' ? {modelProvider:meta.model_provider,originator:meta.originator} : {}),
     ...(earlier.length ? {commandTurns:Object.fromEntries(earlier)} : {}),
     ...(belayAgents.length ? {belayAgents} : {}),
@@ -1146,6 +1193,11 @@ export function configuredPrompt(id, briefFile, template = defaultPrompt, values
 // changes before a Mac client reads the brief. Goal and pending-question
 // handoffs have their own acknowledgement protocol.
 export function briefPrompt(brief, file) {
+  if (brief.groupHandoff) return configuredPrompt(brief.source,file,
+    '请用 UTF-8 一次完整读取「{brief}」，确保没有截断。本轮只读摘要并简短确认，不要执行任务、修改文件、发群消息或调用其他角色。' +
+    '等待下一轮原生群聊消息后再继续。先看所有新消息，优先遵守最新的暂停、取消、变更及权限要求。' +
+    '只处理分配给自己的未完成工作，按群消息序号去重。先核对工作区、Git 提交与远端状态，已完成的步骤不要重复。' +
+    '无法确认发送、提交、推送或部署结果时暂停并请用户确认。不要向群里披露私有内容。')
   if (brief.customPrompt && !brief.goalHandoff && !brief.pendingQuestions?.length) {
     return configuredPrompt(brief.source, file, brief.customPrompt, {
       cwd: brief.cwd, branch: brief.gitBranch, ...brief.variables
