@@ -21,11 +21,11 @@ test('Mac goal continuation is independent of archiving and opt-in',async()=>{
   assert.match(js,/continueGoal\.disabled = !enabled.checked/)
 })
 
-test('automatic archive is a separate, opt-in Mac setting', async () => {
+test('desktop archive is opt-in on both platforms', async () => {
   const pkg = JSON.parse(await read('package.json'))
   assert.equal(pkg.magpie.options.archiveOriginal,false)
   const page = await read('page/index.html')
-  assert.match(page,/<label class="mac">\s*<span>接续成功后自动归档原对话<\/span>\s*<input id="archiveOriginal" type="checkbox" role="switch">/)
+  assert.match(page,/<label>\s*<span>接续成功后自动归档原对话<\/span>\s*<input id="archiveOriginal" type="checkbox" role="switch" aria-describedby="archive-note">/)
   const js = await read('page/settings.js')
   assert.match(js,/archiveOriginal\.checked = options\.archiveOriginal === true/)
   assert.match(js,/archiveOriginal: archiveOriginal\.checked/)
@@ -34,8 +34,8 @@ test('automatic archive is a separate, opt-in Mac setting', async () => {
 
 test('the desktop sidebar can still load either cached entry after a plugin upgrade', async () => {
   const pkg = JSON.parse(await read('package.json'))
-  // v1.16.0 used index.html. Change the entry URL to replace its cached frame.
-  assert.equal(pkg.magpie.page.file, 'page/providers.html')
+  // v1.16.1 used providers.html. Change the entry URL to replace its cached frame.
+  assert.equal(pkg.magpie.page.file, 'page/index.html')
   const html = await read(pkg.magpie.page.file)
   assert.equal(pkg.magpie.options.queueHandoff, undefined)
   assert.equal(pkg.magpie.options.askBranch, false)
@@ -324,6 +324,19 @@ test('Mac 手动接续选择明确失败轮次，避免自动选中、重复提�
   assert.match(page.element('#manual-info').textContent,/已接收/);assert.equal(button.disabled,true)
   page.update(await css({watching:true,manual:{choices:[item]},stop:{at:Date.now(),category:'rejected'}}))
   assert.equal(select.disabled,true)
+})
+
+test('Windows 自动归档开关可独立保存，停用守护时不能修改', async () => {
+  const page = await settingsPage({enabled:true, providers:['pirten','p2']}, [])
+  const toggle = page.element('#archiveOriginal')
+  assert.equal(toggle.checked,false)
+  toggle.checked = true
+  page.element('fieldset').handlers.change()
+  assert.equal(page.saved.at(-1).archiveOriginal,true)
+  assert.deepEqual(page.saved.at(-1).providers,['pirten','p2'])
+  const loaded = await settingsPage({...page.saved.at(-1),enabled:false}, [])
+  assert.equal(loaded.element('#archiveOriginal').checked,true)
+  assert.equal(loaded.element('#archiveOriginal').disabled,true)
 })
 
 test('Mac 桌面端单独开启，保留原有 Belay 空闲时间、供应商和目标开关',async()=>{

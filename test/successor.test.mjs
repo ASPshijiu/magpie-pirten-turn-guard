@@ -11,6 +11,7 @@ import { agentKinds, candidate, cleanupReadBrief, handoffFolder, promptFor, read
 import { confirmHandoff, launchDesktop, launchHandoff, recoverPending, transfer } from '../launch.mjs'
 import { appServer, handoffStarted, marker, openDesktopThread, prepareSuccessor, successorFor, withdrawHandoff } from '../successor.mjs'
 import { isStopped, recordStop, supplierStop } from '../stop.mjs'
+import { pollDesktopArchives } from '../windows-archive.mjs'
 import { followUsage, observedClient, reviewLauncher } from '../pirten.hooks.mjs'
 
 // No Codex process, desktop app, console or network is used here.
@@ -1020,5 +1021,113 @@ test('a handoff that never reached the queue is submitted once more, only after 
     open.queue.length = 0
     await made.activate()
     assert.equal(calls.filter(call => call.method === 'thread/queue/add').length, expected)
+  }
+})
+
+async function windowsHandoff(t, {enabled = true, extra = '', prompt = '读取 {brief} 并继续第 {turn} 轮', alter = ''} = {}) {
+  const root = await home(t)
+  const request = await stopped(root, id, {source:'vscode', originator:'Codex Desktop', thread_source:'user'})
+  const file = rolloutFile(root,id)
+  if (extra) await writeFile(file,(await readFile(file,'utf8')).replace(user('修复接续'),user('修复接续')+extra))
+  const open = fakeServers(root,[])
+  let link, folder
+  const prepare = (home,input) => successorFor(home,input,['offline'],open)
+  const desktop = async (_,brief,thread,controls) => {
+    assert.equal(controls.claim(),true)
+    link = JSON.parse(await readFile(surfaceFile(root,thread),'utf8'))
+    folder = handoffFolder(root,id,link.key)
+    const body = await readFile(path.join(folder,'brief.json'),'utf8')
+    const text = open.queue.shift().input[0].text
+    const line = record('session_meta',meta(thread,{source:'vscode',originator:'pirten_guard',cwd:root})) +
+      record('turn_context',{turn_id:'received'}) + user(text + (alter === 'prompt' ? ' edited' : '')) +
+      record('response_item',{type:'function_call_output',output:alter === 'partial' ? body.slice(0,-15) : body}) +
+      (alter === 'turn' ? record('turn_context',{turn_id:'second'}) : '') +
+      record('token_usage_record',{turn_id:alter === 'turn' ? 'second' : 'received',thread_id:thread})
+    await writeFile(rolloutFile(root,thread),line)
+    return 'desktop'
+  }
+  assert.equal(await transfer(root,{...request,archiveOriginal:enabled,preferences:{
+    targets:['desktop'],triggers:['turn','other'],prompt,users:24,progress:12,files:80,images:6
+  }},forbidden,prepare,desktop,instant,{binaries:()=>[['offline']]}),'desktop')
+  const archived = [], reports = [], cleanup = []
+  const state = {locked:false,active:true,stopped:false,queue:[],goal:null,reader:'completed',source:'task'}
+  const prior = {id,cwd:root,model,modelProvider:'magpie',originator:'Codex Desktop',source:'vscode',path:file}
+  const child = {...prior,id:successor,originator:'pirten_guard',path:rolloutFile(root,successor)}
+  const row = {id,cwd:root,rollout_path:file,originator:prior.originator,source:'vscode',thread_source:'user',
+    is_pinned:0,thread_section_id:null,archived:0}
+  const server = async (_cmd,_env,work) => work({call:async (method,p) => {
+    const original = p.threadId === id
+    if (method === 'thread/read') return {thread:original ? prior : child}
+    if (method === 'thread/turns/list') return {data:original
+      ? [{id:state.source,status:'failed',error:{message:limit}}]
+      : [{id:p.sortDirection === 'asc' ? 'received' : 'later',status:state.reader}]}
+    if (method === 'thread/queue/list') return {data:state.queue}
+    if (method === 'thread/goal/get') return {goal:state.goal}
+    if (method === 'thread/archive') { archived.push(p.threadId); row.archived=1; return {} }
+    assert.fail(method)
+  }})
+  const poll = () => pollDesktopArchives(root,{active:job=>state.active && job.provider === provider,
+    cleanup:thread=>cleanup.push(thread),stopped:()=>state.stopped,locked:async thread=>thread===id && state.locked,
+    find:()=>['offline'],lookup:async()=>({...row}),server,report:(_,status)=>reports.push(status)})
+  const receipt = () => cleanupReadBrief(root,successor)
+  return {root, file, folder, state, row, child, poll, receipt, archived, reports, cleanup}
+}
+
+test('Windows waits for the exact reply and writer release across restarts, then archives only the failed source once', async t => {
+  const x = await windowsHandoff(t)
+  await x.poll()
+  assert.deepEqual(x.cleanup,[successor])
+  assert.deepEqual(x.archived,[])
+  assert.equal(await x.receipt(),'removed')
+  x.state.locked=true
+  await x.poll()
+  assert.deepEqual(x.reports,[])
+  x.state.locked=false
+  await Promise.all([x.poll(),x.poll()])
+  await x.poll()
+  assert.deepEqual(x.archived,[id])
+  assert.ok(x.reports.includes('desktop-archived'))
+})
+
+test('Windows keeps unconfirmed, edited and unrelated sources even after a full read', async t => {
+  for (const alter of ['turn','prompt','partial']) {
+    const x = await windowsHandoff(t,{alter})
+    await x.receipt()
+    await x.poll()
+    assert.deepEqual(x.archived,[],alter)
+  }
+  for (const options of [{enabled:false},
+    {extra:record('response_item',{type:'function_call',name:'request_user_input_async',call_id:'q'})},
+    {extra:record('response_item',{type:'message',role:'developer',content:[{type:'input_text',text:'<command_sessions>running 12</command_sessions>'}]})}]) {
+    const x = await windowsHandoff(t,options)
+    assert.equal(await x.receipt(),'removed')
+    await x.poll()
+    assert.deepEqual(x.archived,[])
+  }
+})
+
+test('Windows rechecks source activity, scope, queue, goal, sidebar and receiving turn after lock release', async t => {
+  for (const [reason,change] of Object.entries({
+    pinned:x=>x.row.is_pinned=1, section:x=>x.row.thread_section_id='custom',
+    archived:x=>x.row.archived=1, queue:x=>x.state.queue=[{}], goal:x=>x.state.goal={},
+    failed:x=>x.state.reader='failed', interrupted:x=>x.state.reader='interrupted',
+    project:x=>x.child.projectId='other', source:x=>x.state.source='later',
+    paused:x=>x.state.stopped=true, disabled:x=>x.state.active=false,
+    moved:x=>appendFile(x.file,user('还有补充')),
+    superseded:x=>writeFile(path.join(x.folder,'superseded'),'1'),
+    expired:async x=>{
+      const file = path.join(x.folder,'launch.lock')
+      const lock = JSON.parse(await readFile(file,'utf8'))
+      await writeFile(file,JSON.stringify({...lock,verifiedAt:lock.verifiedAt+1201000}))
+    }
+  })) {
+    const x = await windowsHandoff(t)
+    assert.equal(await x.receipt(),'removed')
+    await change(x)
+    await x.poll()
+    x.state.active=true
+    x.state.stopped=false
+    await x.poll()
+    assert.deepEqual(x.archived,[],reason)
   }
 })

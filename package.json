@@ -1,6 +1,6 @@
 {
   "name": "magpie-pirten-turn-guard",
-  "version": "1.16.1",
+  "version": "1.17.0",
   "private": true,
   "license": "MIT",
   "type": "module",
@@ -38,6 +38,7 @@
     "belay.mjs",
     "belay-sync.mjs",
     "desktop.mjs",
+    "windows-archive.mjs",
     "mac-guard.mjs",
     "manual.mjs",
     "page/index.html",
@@ -125,7 +126,7 @@
         "zh": "Pirten百轮守护",
         "zh-TW": "Pirten百輪守護"
       },
-      "file": "page/providers.html"
+      "file": "page/index.html"
     }
   },
   "scripts": {

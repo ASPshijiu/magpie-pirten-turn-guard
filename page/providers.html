@@ -110,10 +110,12 @@
         <span>自动接续目标模式（/goal）</span>
         <input id="continueGoal" type="checkbox" role="switch">
       </label>
-      <label class="mac">
-        <span>接续成功后自动归档原对话</span>
-        <input id="archiveOriginal" type="checkbox" role="switch">
-      </label>
+        <label>
+          <span>接续成功后自动归档原对话</span>
+          <input id="archiveOriginal" type="checkbox" role="switch" aria-describedby="archive-note">
+        </label>
+        <small id="archive-note">仅处理开启后的新接续。确认新对话已接手，且旧对话空闲后再归档。可从 Codex 的已归档列表恢复。</small>
+        <small class="windows">仅限 Codex 桌面端。旧对话仍被占用时会暂时留在侧栏。</small>
         <label class="mac">
           <span>子代理中断后通知主会话补派</span>
           <input id="continueSubagents" type="checkbox" role="switch" aria-describedby="child-note">

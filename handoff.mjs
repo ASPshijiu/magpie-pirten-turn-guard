@@ -1,4 +1,4 @@
-import { createReadStream } from 'node:fs'
+import { createReadStream, existsSync } from 'node:fs'
 import { createHash } from 'node:crypto'
 import { lstat, open as openFile, readFile, readdir, stat, unlink, writeFile } from 'node:fs/promises'
 import { createInterface } from 'node:readline'
@@ -55,6 +55,7 @@ export function sessionSurface(meta, id, mac = false) {
   if (meta.originator === 'pirten_guard') return 'successor'
 }
 
+export const archiveDirectory = home => path.join(home, 'pirten-handoff', 'windows-archives')
 export const surfaceFile = (home, thread) => path.join(home, 'pirten-handoff', 'successors', thread + '.json')
 
 export async function threadSurface(home, meta, id, mac = false) {
@@ -299,11 +300,19 @@ export async function* threadLines(home, file) {
   for (const segment of await historyChain(home, file) || [{file}]) yield* linesOf(segment)
 }
 
-// Read archived or compressed histories only for the human viewer. These
-// records must never become candidates for an active handoff.
-export async function dialogue(home, id) {
+// The read-only viewer and offline tests can follow archived or compressed
+// histories. Never use this lookup to select an active handoff.
+export async function historyFile(home, id, {base = false} = {}) {
   if (!sessionId.test(id)) throw new Error('invalid-thread')
-  const file = await findRollout(home, id) || await findBase(home, id)
+  if (!base) {
+    const current = await findRollout(home, id)
+    if (current) return current
+  }
+  return findBase(home, id)
+}
+
+export async function dialogue(home, id) {
+  const file = await historyFile(home, id)
   if (!file) return {messages: [], status: 'missing'}
   const meta = await sessionMeta({file})
   if (!sessionSurface(meta, id, true) && !matchesSession(meta, id, 'codexhost') && !matchesSession(meta, id, 'belay')) {
@@ -533,7 +542,13 @@ export async function cleanupReadBrief(home, reader, target, onReceipt) {
         brief = JSON.parse(body)
         if (!samePath(brief.cwd, meta.cwd)) return 'unrelated'
         fingerprint = digest(body)
-        await writeFile(lock, JSON.stringify({reader, digest: fingerprint}))
+        // A desktop archive ticket also binds the exact prompt (including custom
+        // templates) to a reply after the complete read, in the receiving turn.
+        const confirmed = !target && meta.originator === 'pirten_guard' && turn && turn === promptTurn &&
+          p?.turn_id === turn && p.thread_id === reader && !brief.goalHandoff && !brief.pendingQuestions?.length &&
+          existsSync(path.join(archiveDirectory(home), reader + '.json'))
+        await writeFile(lock, JSON.stringify({reader, digest: fingerprint,
+          ...(confirmed && {readerTurn: turn, promptDigest: digest(prompt), verifiedAt: Date.now()})}))
         await unlink(saved)
       } catch (error) {
         if (error.code === 'ENOENT') return 'absent'
@@ -720,7 +735,8 @@ export async function readHandoff(home, file, request) {
   if (request.preemptive) return
   const version = await stat(file)
   const mac = request.target === 'codexhost' || request.target === 'belay'
-  const hash = mac ? createHash('sha256') : undefined
+  const archive = !mac && request.archiveOriginal === true
+  const hash = mac || archive ? createHash('sha256') : undefined
   const pendingQuestions = new Set()
   const goal = { triggered: false, updated: false }
   // A Host may still list unanswered async questions from earlier turns.
@@ -805,6 +821,7 @@ export async function readHandoff(home, file, request) {
       // Codex may still be writing the last line.
       try { record = JSON.parse(raw) } catch {
         if (mac) return
+        if (archive) pendingQuestions.add('unreadable')
         continue
       }
       const p = record.payload
@@ -868,7 +885,7 @@ export async function readHandoff(home, file, request) {
           // with the last one, also after an interrupted turn.
           compactContext = request.compact ? turn : undefined
           started = p.turn_id
-          if (mac) {
+          if (mac || archive) {
             belayAgents = []
             questionCalls = []
             userInTurn = false
@@ -947,7 +964,7 @@ export async function readHandoff(home, file, request) {
       if ((!mac || surface === 'desktop' || surface === 'cli') && record.type === 'event_msg' && bookkeeping.has(p.type)) continue
       end = record.type === 'event_msg' && p.type === 'task_complete' ? record : undefined
       if (record.type !== 'response_item') continue
-      if (mac && p.type === 'message' && p.role === 'developer') {
+      if ((mac || archive && surface === 'desktop') && p.type === 'message' && p.role === 'developer') {
         for (const part of p.content || []) {
           if (!part.text?.startsWith('<command_sessions>')) continue
           runningCommands = commandSessions(part.text)
@@ -963,7 +980,7 @@ export async function readHandoff(home, file, request) {
       if (p.type === 'message' && p.role === 'user') {
         const text = userText(p)
         if (text) idleReview = idleReviewPrompt.test(text)
-        if (mac && (surface === 'desktop' || surface === 'cli') && text.startsWith('<send_user_message_question_reply>')) {
+        if ((mac || archive) && (surface === 'desktop' || surface === 'cli') && text.startsWith('<send_user_message_question_reply>')) {
           try {
             const replies=JSON.parse(text.slice(text.indexOf('>')+1,text.lastIndexOf('</')))
             for (const answer of replies) {
@@ -1011,10 +1028,10 @@ export async function readHandoff(home, file, request) {
         progress.push({ line, text: clip(messageText(p), 2000) })
       }
       if (['custom_tool_call', 'function_call'].includes(p.type)) {
-        if (request.target === 'codexhost' && p.name === 'request_user_input_async') {
+        if ((request.target === 'codexhost' || archive && surface === 'desktop') && p.name === 'request_user_input_async') {
           if (surface === 'desktop' || surface === 'cli') pendingQuestions.add(p.call_id)
           if (typeof p.call_id === 'string' && p.call_id) questionCalls.push(p.call_id)
-          continue
+          if (mac) continue
         }
         lastTool = { name: p.name, line, resultLine: null, id: p.call_id }
         // Older logs may have patch text but no structured FileChange events.
@@ -1112,7 +1129,17 @@ export async function readHandoff(home, file, request) {
       reasoning_effort: turn.effort === undefined ? applied.reasoning_effort : turn.effort}
   }
   const trigger = request.trigger || limitType(error) || 'other'
-  if (!mac) return { brief, turn, version, surface, earlyLimit, advanced, trigger }
+  if (!mac) {
+    const result = {brief, turn, version, surface, earlyLimit, advanced, trigger}
+    if (archive && surface === 'desktop' && !advanced && !goal.triggered && !goal.updated &&
+        !pendingQuestions.size && !prior?.pendingQuestions?.length && [...runningCommands].every(id => /^\d+$/.test(id))) {
+      result.archive = {sourceBytes: version.size, sourceMtime: version.mtimeMs, sourceDigest: hash.digest('hex'),
+        runningCommands: [...runningCommands], commandTurns: Object.fromEntries(commandOwners),
+        desktop: {sourceFile: file, originator: meta.originator, modelProvider: meta.model_provider,
+          model: turn.model, kind: 'other400'}}
+    }
+    return result
+  }
   if (surface === 'cli') {
     if (!['read-only', 'workspace-write', 'danger-full-access'].includes(turn.sandbox_policy?.type) ||
         !['never', 'on-request'].includes(turn.approval_policy)) return

@@ -1,11 +1,12 @@
 import test from 'node:test'
+import * as zlib from 'node:zlib'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { scanLog, usageArchives } from '../logs.mjs'
-import { appendFile, copyFile, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { appendFile, copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
-import { candidate, findRollout, handoffFolder, readHandoff, surfaceFile } from '../handoff.mjs'
+import { candidate, historyFile, handoffFolder, readHandoff, surfaceFile } from '../handoff.mjs'
 import { onProvider } from '../privacy.middleware.mjs'
 import { helperResult, launchHandoff, launchPending, transfer } from '../launch.mjs'
 import { followUsage, handoffDelay } from '../pirten.hooks.mjs'
@@ -86,9 +87,11 @@ test('replays supplier stop decisions from local usage including the Dec 30 idle
 })
 
 async function historyFor(row) {
-  const file = await findRollout(codexHome, row.session)
+  const file = await historyFile(codexHome, row.session)
   assert.ok(file, '找不到本机会话 ' + row.session.slice(0, 8))
-  const records = (await requireLocalFile(file, 'rollout')).split('\n').filter(Boolean).map(line => JSON.parse(line))
+  const text = file.endsWith('.zst') ? zlib.zstdDecompressSync(await readFile(file)).toString('utf8')
+    : await requireLocalFile(file, 'rollout')
+  const records = text.split('\n').filter(Boolean).map(line => JSON.parse(line))
   return {file, records}
 }
 
@@ -141,19 +144,21 @@ async function replayTurn(root, row, request, label, checkDuplicate, checkLaunch
   const records = snapshot(history.records, ended, label)
   const parent = records.filter(r => r.type === 'response_item' && r.payload.role === 'user')
     .flatMap(r => r.payload.content).map(p => p.text?.match(/^【Pirten 自动接续 ([a-f0-9-]+)】/)?.[1]).find(Boolean)
-  const file = path.join(root, path.relative(codexHome, history.file))
+  // Simulate the active record at the original failure, never the live archive.
+  const day = new Date(parseInt(row.session.replaceAll('-', '').slice(0, 12), 16))
+  const file = path.join(root, 'sessions', ...day.toISOString().slice(0,10).split('-'), path.basename(history.file, '.zst'))
   await mkdir(path.dirname(file), {recursive:true})
   await writeFile(file, serialize(records))
   // A fork or rewound thread keeps its earlier records in the files it names.
   for (let base = records[0].payload.history_base; base;) {
-    const sessions = path.join(codexHome, 'sessions')
-    const name = (await readdir(sessions, {recursive: true}))
-      .find(name => name.endsWith('-' + base.thread_id + '.jsonl') || name.endsWith('_' + base.thread_id + '.jsonl'))
-    assert.ok(name, label + ' 找不到分支会话引用的历史')
-    const source = path.join(sessions, name), target = path.join(root, path.relative(codexHome, source))
+    const source = await historyFile(codexHome, base.thread_id, {base:true})
+    assert.ok(source, label + ' 找不到分支会话引用的历史')
+    const target = path.join(root, path.relative(codexHome, source))
     await mkdir(path.dirname(target), {recursive: true})
     await copyFile(source, target)
-    base = JSON.parse((await readFile(source, 'utf8')).split('\n')[0]).payload.history_base
+    const bytes = await readFile(source)
+    const text = source.endsWith('.zst') ? zlib.zstdDecompressSync(bytes) : bytes
+    base = JSON.parse(text.toString('utf8').split('\n')[0]).payload.history_base
   }
   // Validate chains against their original read-only receipts before moving
   // the working directory into the isolated terminal simulation.

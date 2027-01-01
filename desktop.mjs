@@ -2,12 +2,12 @@
 // 避免准备线程的进程直接执行交接，也不向当前窗口发送按键。
 import {execFile} from 'node:child_process'
 import {createReadStream,existsSync} from 'node:fs'
-import {lstat,readFile,readdir,writeFile} from 'node:fs/promises'
+import {lstat,readFile,readdir,realpath,writeFile} from 'node:fs/promises'
 import {createInterface} from 'node:readline'
 import path from 'node:path'
 import {promisify} from 'node:util'
 import {lookupThread} from './belay-sync.mjs'
-import {branchPrompt,findRollout,handoffError,sessionId,sourceSnapshot,surfaceFile} from './handoff.mjs'
+import {branchPrompt,findRollout,handoffError,handoffFolder,sessionId,sourceSnapshot,surfaceFile} from './handoff.mjs'
 import {handoffStarted,successorFor,withServer,withdrawHandoff} from './successor.mjs'
 
 const run=promisify(execFile)
@@ -29,8 +29,18 @@ export async function openMacThread(id,codex,execute=run) {
   await execute('/usr/bin/open',['-a',app,'codex://threads/'+id],{timeout:15000,shell:false})
 }
 
-function identity(thread,id,cwd,proof) {
-  return thread?.id===id && thread.cwd===cwd && thread.source==='vscode' &&
+// Codex indexes canonical Windows paths. The plugin can see a short name
+// or the extended-length form of the same file through CODEX_HOME.
+async function sameLocation(a,b) {
+  if (typeof a !== 'string' || typeof b !== 'string') return false
+  if (a===b) return true
+  if (process.platform!=='win32' || !path.isAbsolute(a) || !path.isAbsolute(b)) return false
+  const canonical=async value=>path.toNamespacedPath(await realpath(value)).toLowerCase()
+  return await canonical(a)===await canonical(b)
+}
+
+async function identity(thread,id,cwd,proof) {
+  return thread?.id===id && await sameLocation(thread.cwd,cwd) && thread.source==='vscode' &&
     (!thread.threadSource || thread.threadSource==='user') && !thread.parentThreadId && !thread.attachedToThreadId &&
     origins.has(thread.originator) && thread.originator===proof.originator && thread.model===proof.model &&
     thread.modelProvider===proof.modelProvider && ['openai','magpie'].includes(proof.modelProvider)
@@ -52,14 +62,15 @@ async function stillRunning(home,reader,turn) {
   return responded
 }
 
-export function createMacDesktop(home,{codex=macCodex(),server=withServer,open=openMacThread,lookup=lookupThread,pause}={}) {
+export {createDesktop as createMacDesktop}
+export function createDesktop(home,{codex=macCodex(),server=withServer,open=openMacThread,lookup=lookupThread,pause,
+    locked=id=>existsSync(path.join(home,'thread-writer-locks',id+'.lock'))}={}) {
   const env={...process.env,CODEX_HOME:home}
   for (const key of ['CODEX_INTERNAL_ORIGINATOR_OVERRIDE','CODEX_THREAD_ID','CODEX_SESSION_ID']) delete env[key]
   const use=work=>server(codex,env,work)
-  const locked=id=>existsSync(path.join(home,'thread-writer-locks',id+'.lock'))
   async function inspect(rpc,id,cwd,proof,turn) {
     const {thread}=await rpc.call('thread/read',{threadId:id,includeTurns:false})
-    if (!identity(thread,id,cwd,proof) || thread.path!==proof.sourceFile || thread.status?.type==='active') return
+    if (!await identity(thread,id,cwd,proof) || !await sameLocation(thread.path,proof.sourceFile) || thread.status?.type==='active') return
     const last=(await rpc.call('thread/turns/list',{threadId:id,limit:1,sortDirection:'desc',itemsView:'notLoaded'})).data?.[0]
     if (last?.id!==turn || last.status!=='failed' || !handoffError(last.error?.message,proof.kind)) return
     const queue=await rpc.call('thread/queue/list',{threadId:id,limit:1})
@@ -86,7 +97,7 @@ export function createMacDesktop(home,{codex=macCodex(),server=withServer,open=o
       const current=await check(rpc)
       if (!current || current.projectId!==original.projectId) return false
       const {thread}=await rpc.call('thread/read',{threadId:reader})
-      if (!identity(thread,reader,cwd,{...proof,originator:'pirten_guard'}) ||
+      if (!await identity(thread,reader,cwd,{...proof,originator:'pirten_guard'}) ||
           (thread.projectId??null)!==(original.projectId??null) || thread.status?.type==='active') return false
       const queue=await rpc.call('thread/queue/list',{threadId:reader})
       const expected=[['pirten-'+source,prompt]]
@@ -119,9 +130,11 @@ export function createMacDesktop(home,{codex=macCodex(),server=withServer,open=o
     try {
       if (!codex || !active() || !ticket.archive || ticket.belay || ticket.goal || !sessionId.test(source) ||
           !sessionId.test(reader) || source===reader || !readerTurn || !sourceTurn || !desktop) return skip
-      const receipt=JSON.parse(await readFile(path.join(home,'pirten-handoff',source,'launch.lock'),'utf8'))
+      const receipt=JSON.parse(await readFile(path.join(handoffFolder(home,source,ticket.key),'launch.lock'),'utf8'))
       const meta=JSON.parse(await readFile(surfaceFile(home,reader),'utf8'))
       if (receipt.reader!==reader || receipt.digest!==desktop.briefDigest || meta.surface!=='desktop' || meta.source!==source) return skip
+      if (ticket.key && (meta.key!==ticket.key || receipt.readerTurn!==readerTurn ||
+          receipt.promptDigest!==ticket.promptDigest)) return skip
       const snapshot=await sourceSnapshot(home,ticket,active,true)
       if (!snapshot) return skip
       const {file,info}=snapshot
@@ -131,25 +144,28 @@ export function createMacDesktop(home,{codex=macCodex(),server=withServer,open=o
         return now.isFile() && now.ino===info.ino && now.dev===info.dev && now.size===info.size && now.mtimeMs===info.mtimeMs
       }
       // 不解除其他客户端的写入锁。锁释放后还要重新核实轮次、队列和目标。
-      while (locked(source)) {
+      while (await locked(source)) {
         if (!ticket.waitForCommands || !await unchanged()) return skip
         await ticket.waitForCommands('desktop')
       }
       if (!await unchanged()) return skip
       return await use(async rpc=>{
         const next=(await rpc.call('thread/read',{threadId:reader})).thread
-        if (!identity(next,reader,cwd,{...desktop,originator:'pirten_guard'})) return skip
-        const latest=(await rpc.call('thread/turns/list',{threadId:reader,limit:1,sortDirection:'desc',itemsView:'notLoaded'})).data?.[0]
-        if (latest?.id!==readerTurn || !['completed','inProgress'].includes(latest.status) &&
-            !(latest.status==='interrupted' && locked(reader) && await stillRunning(home,reader,readerTurn))) return skip
+        if (!await identity(next,reader,cwd,{...desktop,originator:'pirten_guard'})) return skip
+        // Windows delivers the prompt as the first turn. The user can continue
+        // working in the successor while the old window still holds the lock.
+        const received=(await rpc.call('thread/turns/list',{threadId:reader,limit:1,
+          sortDirection:ticket.key?'asc':'desc',itemsView:'notLoaded'})).data?.[0]
+        if (received?.id!==readerTurn || !['completed','inProgress'].includes(received.status) &&
+            !(received.status==='interrupted' && await locked(reader) && await stillRunning(home,reader,readerTurn))) return skip
         const prior=await inspect(rpc,source,cwd,desktop,sourceTurn)
         if (!prior || prior.section || (prior.projectId??null)!==(next.projectId??null)) return skip
         const row=await lookup(home,source)
-        if (row?.id!==source || row.cwd!==cwd || row.rollout_path!==file || row.originator!==desktop.originator ||
+        if (row?.id!==source || !await sameLocation(row.cwd,cwd) || !await sameLocation(row.rollout_path,file) || row.originator!==desktop.originator ||
             row.source!=='vscode' || (row.thread_source && row.thread_source!=='user') || row.archived!==0 ||
-            row.is_pinned!==0 || row.thread_section_id || !await unchanged() || locked(source)) return skip
+            row.is_pinned!==0 || row.thread_section_id || !await unchanged() || await locked(source)) return skip
         if (ticket.claimArchive && !await ticket.claimArchive()) return skip
-        if (!await unchanged() || locked(source) || !active()) return skip
+        if (!await unchanged() || await locked(source) || !active()) return skip
         sent=true
         await rpc.call('thread/archive',{threadId:source})
         return (await lookup(home,source))?.archived===1?'desktop-archived':'desktop-archive-unconfirmed'

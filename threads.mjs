@@ -21,6 +21,18 @@ export async function indexedThreads(home, since, childrenOnly = false) {
   }
 }
 
+// App Server owns every write. Its thread/read response does not expose
+// all sidebar flags, so read the source row again just before archiving.
+export async function archiveRow(home, id) {
+  if (!threadId.test(id)) return
+  const {Database} = await import('bun:sqlite')
+  const db = new Database(path.join(home, 'state_5.sqlite'), {readonly: true})
+  try {
+    return db.query('SELECT id,cwd,rollout_path,archived,is_pinned,thread_section_id,thread_source,source,originator ' +
+      'FROM threads WHERE id=?').get(id)
+  } finally { db.close() }
+}
+
 function object(value) {
   if (typeof value !== 'string') return value
   try { return JSON.parse(value) } catch { return undefined }

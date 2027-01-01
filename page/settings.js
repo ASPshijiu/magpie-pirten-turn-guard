@@ -467,9 +467,11 @@ fields.addEventListener('change', event => {
   if (event?.target === manualSource) return
   if (editor && customPanel.contains(event.target)) return
   const next = { ...options, enabled: enabled.checked,
+    ...(onMac || archiveOriginal.checked || options.archiveOriginal !== undefined
+      ? {archiveOriginal: archiveOriginal.checked} : {}),
     protectTools: protectTools ? protectTools.checked : options.protectTools !== false,
     ...(onMac ? {askBranch:askBranch.checked, continueSubagents:continueSubagents.checked,
-      desktop: desktop.checked, archiveOriginal: archiveOriginal.checked, continueGoal: continueGoal.checked,
+      desktop: desktop.checked, continueGoal: continueGoal.checked,
       belay: belay.checked, deleteBelayOriginal: belay.checked && deleteBelayOriginal.checked,
       archiveClosedBelay: belay.checked && archiveClosedBelay.checked,
       belayIdleMinutes: belay.checked && deleteBelayOriginal.checked ? Number(belayIdleMinutes.value) : 0} : {}),
