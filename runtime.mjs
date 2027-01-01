@@ -1,5 +1,5 @@
 // Magpie's sandbox accepts styles from the page folder, but cannot fetch local
-// files. Publish a fixed set of non-executable fields without opening a port.
+// files. Publish a fixed set of non-executable fields without dialogue text.
 import { mkdir, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -10,14 +10,7 @@ const page = fileURLToPath(new URL('./page/', import.meta.url))
 const sessionId = /^[a-f0-9]{8}-[a-f0-9]{4}-7[a-f0-9]{3}-[a-f0-9]{4}-[a-f0-9]{12}$/i
 // Outcomes the user should know about. Each source keeps its latest one, plus
 // separate ones for sub-agents and drafts, until replaced, cleared or expired.
-export function installedPlugin(plugins, folder) {
-  const github = 'github:jliushi/magpie-pirten-turn-guard'
-  const resolved = value => process.platform === 'win32' ? path.resolve(value).toLowerCase() : path.resolve(value)
-  // Prefer this exact local install when the GitHub copy is also listed.
-  const local = plugins?.find(item => typeof item?.spec === 'string' && path.isAbsolute(item.spec) &&
-    resolved(item.spec) === resolved(folder))
-  return local || plugins?.find(item => typeof item?.spec === 'string' && item.spec.toLowerCase() === github)
-}
+export { installedPlugin } from './config.mjs'
 
 export const noticeStatuses = new Set(['resumed-background', 'needs-open', 'app-server-profile', 'missing-directory',
   'codex-missing', 'history-unreadable', 'subagent-queued', 'subagent-interrupted', 'draft-cut', 'early-limit',
@@ -72,10 +65,12 @@ export async function readNotices(home, now = Date.now()) {
   return found.sort((a, b) => b.at - a.at)
 }
 
-export async function publish({watching, stop, client, delivery, reviewAvailable, manual, notices, at = Date.now()}, folder = page) {
+export async function publish({watching, stop, client, delivery, reviewAvailable, manual, notices, requestAt, responseAt,
+    history, at = Date.now()}, folder = page) {
   const shown = notices?.length ? notices.slice(0, 8)
     .map(({status, thread, surface, done, at}) => ({status, thread, surface, done, at})) : undefined
-  const data = Buffer.from(JSON.stringify({at, watching, stop, client, delivery, reviewAvailable, manual, notices: shown}))
+  const data = Buffer.from(JSON.stringify({at, watching, stop, client, delivery, reviewAvailable, manual, notices: shown,
+    requestAt, responseAt, history}))
     .toString('base64')
   const tmp = path.join(folder, 'runtime.' + process.pid + '.' + Date.now() + '.tmp')
   await writeFile(tmp, ':root{--pirten-runtime:' + data + '}\n', {mode: 0o600, flag: 'wx'})
@@ -87,7 +82,7 @@ export async function publish({watching, stop, client, delivery, reviewAvailable
   }
 }
 
-export function startStatus(home, watching, observed) {
+export function startStatus(home, watching, observed, readHistory) {
   let pending, writing, failed
   async function refresh() {
     pending = true
@@ -98,7 +93,8 @@ export function startStatus(home, watching, observed) {
         pending = false
         const stop = await readStop(home).catch(() => null)
         const notices = await readNotices(home).catch(() => undefined)
-        await publish({watching: watching(), stop, notices, ...observed})
+        const history = await readHistory?.().catch(() => undefined)
+        await publish({watching: watching(), stop, notices, history, ...observed})
         failed = false
       }
     } catch {

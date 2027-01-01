@@ -4,8 +4,10 @@ import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
 import { childNotice, handoffTag, promptFor, readHandoff, surfaceFile } from '../handoff.mjs'
-import { childCandidate, continueSubagents, failedChildren, withdrawSubagents } from '../subagent.mjs'
+import { childCandidate, continueSubagents, failedChildren, recoverSubagents, withdrawSubagents } from '../subagent.mjs'
+import { continuation } from '../config.mjs'
 import { followUsage } from '../usage.mjs'
+import { observeChild } from '../threads.mjs'
 
 const time = new Date(2026, 0, 1, 12)
 const stamp = time.getTime().toString(16).padStart(12, '0')
@@ -125,6 +127,51 @@ test('parallel failures share one visible message on the root, sent only once', 
   for (const id of four) assert.ok(text.includes(path.join(home, 'pirten-handoff', 'children', id + '.brief.json')))
   assert.deepEqual(calls.map(call => call.method), ['initialize', 'thread/queue/list', 'thread/queue/add'])
   assert.equal(await continueSubagents(home, request, options), 'duplicate')
+})
+
+test('independent subagent scope, custom notices and recovery from the child record alone', async t => {
+  const {home} = await setup(t, {[root]:rootMeta + started('root') + spawned(child) + completed('root', false, 900),
+    [child]:failedThread(child)})
+  const {options, added} = harness()
+  const skipped = {...request, preferences:continuation({targets:['cli']})}
+  assert.equal(await continueSubagents(home, skipped, options), 'out-of-scope')
+  assert.deepEqual(await failedChildren(home, {...request, preferences:continuation({triggers:['context']})}), [])
+  const preferences = continuation({targets:['subagent'], triggers:['turn'], progressMessages:0,
+    subagentPrompt:'核对 {source} 的 {count} 项失败任务\n{children} 供应商 {provider}'})
+  assert.equal(await continueSubagents(home, {...request, preferences}, options), 'subagent-queued')
+  const brief = path.join(home, 'pirten-handoff', 'children', child + '.brief.json')
+  assert.deepEqual(JSON.parse(await readFile(brief, 'utf8')).progress, [])
+  assert.equal(added()[0].params.input[0].text,
+    '【Pirten 子代理接续】核对 ' + root + ' 的 1 项失败任务\n「Ada」见「' + brief + '」 供应商 pirten')
+  const [pending] = await recoverSubagents(home, new Set([provider]), 0, +time + 1000)
+  assert.equal(pending.trigger, 'turn')
+  assert.equal(await continueSubagents(home, {...pending, preferences}, options), 'subagent-queued')
+  assert.equal(added().length, 1)
+  assert.deepEqual(await recoverSubagents(home, new Set([provider]), +time, +time + 1000), [])
+})
+
+test('a child notice can wake its unattended plugin successor after the writer leaves', async t => {
+  const {home, file} = await setup(t, {
+    [root]:meta(root, {source:'vscode', originator:'pirten_guard'}) + started('root') +
+      record('turn_context', {turn_id:'root', model:request.model, cwd:'C:/work', approval_policy:'never'}) +
+      message('user', promptFor(next, 'brief.json')) + spawned(child) + completed('root', false, 900),
+    [child]:failedThread(child)
+  })
+  await mkdir(path.dirname(surfaceFile(home, root)), {recursive:true})
+  await writeFile(surfaceFile(home, root), JSON.stringify({source:next, surface:'cli'}))
+  const {options, added, entries} = harness({deliveryMode:'background'})
+  options.wake = async (dir, {thread, beforeResume}) => {
+    assert.equal(thread, root)
+    const server = {call: async method => ({data:method === 'thread/queue/list' ? entries : [{id:'root',status:'completed'}]})}
+    entries.push({clientUserMessageId:'other'})
+    assert.equal(await beforeResume(server), false)
+    entries.pop()
+    assert.equal(await beforeResume(server), true)
+    await appendFile(file(root), message('user', added()[0].params.input[0].text, 2500))
+    return true
+  }
+  assert.equal(await continueSubagents(home, request, options), 'subagent-resumed')
+  assert.equal(added().length, 1)
 })
 
 test('a re-tasked subagent gets no message', async t => {
@@ -679,6 +726,20 @@ test('a rewound root keeps the subagents spawned before; a fork does not take th
   assert.deepEqual((await failedChildren(home, {...request, id: fork})).map(item => item.child), [own])
 })
 
+test('Mac CLI queues child replacement through the active parent without a terminal helper', async t => {
+  const r = childCandidate(row, +time, provider, 60000, false, {target:'codexhost', desktop:false})
+  const parent = (rootMeta + started('root') + context('root') + spawned(child) + completed('root',false,900))
+    .replaceAll('C:/work', '/work')
+  const {home,file} = await setup(t, {[root]:parent,[child]:failedThread(child)})
+  const {options,added} = harness({mac:{desktop:false}, goal:null})
+  options.pause = async () => {
+    if (added().length) await appendFile(file(root), message('user',added()[0].params.input[0].text,2500))
+  }
+  assert.equal(await continueSubagents(home,r,options),'subagent-resumed')
+  assert.equal(added().length,1)
+  assert.equal(added()[0].params.threadId,root)
+})
+
 test('Mac 桌面主会话有目标、已有排队消息或用户已继续时不补派子任务',async t=>{
   for(const reason of ['goal','queue','user']) {
     const r=childCandidate(row,+time,provider,60000,false,{target:'codexhost',desktop:true})
@@ -722,4 +783,88 @@ test('Mac 子任务只从匹配的主会话通知，Belay 与 CodexHost 使用�
     assert.equal(calls.length,host==='desktop'?0:1)
     assert.match(calls[0]||added()[0].params.input[0].text,childNotice)
   }
+})
+
+test('an index entry or hook recovers a missing spawn event, but never another root or a success', async t => {
+  const {home} = await setup(t, {
+    [root]: rootMeta + started('root') + completed('root', false, 900),
+    [child]: failedThread(child),
+    [sibling]: failedThread(sibling).replace('"session_id":"' + root, '"session_id":"' + next),
+    [grandchild]: childMeta(grandchild, root, 1) + started('work') + context('work') + completed('work', false)
+  })
+  const children = [child, sibling, grandchild]
+  const rows = children.map(id => ({id, source: JSON.stringify({subagent:{thread_spawn:{parent_thread_id:root}}})}))
+  assert.deepEqual((await failedChildren(home, request, async () => rows)).map(item => item.child), [child])
+  for (const id of children) {
+    const metadata = {'x-codex-turn-metadata': JSON.stringify({thread_id:id, session_id:root})}
+    assert.equal(observeChild({client_metadata:metadata}, {session:next}, +time - 100), false)
+    assert.equal(observeChild({client_metadata:metadata}, {session:root}, +time - 100), true)
+  }
+  assert.deepEqual((await failedChildren(home, request)).map(item => item.child), [child])
+  const {added, options} = harness()
+  assert.equal(await continueSubagents(home, request, options), 'subagent-queued')
+  assert.deepEqual(named(added()[0], children), [true, false, false])
+})
+
+test('the completed gateway hook disambiguates parallel children on the same model and root', async t => {
+  const {home} = await setup(t, {
+    [root]:rootMeta + started('root') + spawned(child) + spawned(sibling) + completed('root', false, 900),
+    [child]:failedThread(child).replaceAll('"work"', '"' + uuid(6) + '"'),
+    [sibling]:failedThread(sibling).replaceAll('"work"', '"' + uuid(7) + '"')
+  })
+  for (const [thread, turn] of [[child, uuid(6)], [sibling, uuid(7)]]) {
+    const state = {}
+    observeChild({metadata:{thread_id:thread,turn_id:turn}}, {session:root,kind:'collab_spawn',state}, +time-100)
+    if (thread === child) state.guardChild.failedAt = +time
+  }
+  const file = path.join(home, 'usage.jsonl')
+  const found = []
+  const read = followUsage(file, item => found.push(item), undefined, undefined, home, {durable:true})
+  await writeFile(file, JSON.stringify(row)+'\n')
+  await read(+time,new Set([provider]))
+  assert.deepEqual(found[0].hint, {thread:child,turn:uuid(6)})
+  assert.deepEqual((await failedChildren(home, found[0])).map(item => item.child), [child])
+})
+
+test('a compaction tagged only by the request hook retains its exact child and turn across a restart', async t => {
+  const turn = uuid(9), target = uuid(7)
+  const {home} = await setup(t, {
+    [root]:rootMeta + started('root') + completed('root', false, 900),
+    [target]:failedThread(target).replaceAll('"work"', '"' + turn + '"')
+  })
+  const client = {'x-codex-turn-metadata':JSON.stringify({thread_id:target, session_id:root, turn_id:turn})}
+  observeChild({client_metadata:client}, {session:root,kind:'compact'}, +time - 100)
+  const usage = path.join(home, 'usage.jsonl')
+  await writeFile(usage, JSON.stringify({...row, kind:'compact'}) + '\n')
+  const seen = []
+  const read = () => followUsage(usage, item => seen.push(item), undefined, undefined, home, {durable:true})
+  await read()(+time, new Set([provider]))
+  await read()(+time + 60000, new Set([provider]))
+  assert.deepEqual(seen.map(item => item.hint), [{thread:target, turn}, {thread:target, turn}])
+  assert.deepEqual((await failedChildren(home, seen[1])).map(item => item.child), [target])
+  assert.deepEqual(await failedChildren(home, {...seen[1], hint:{thread:target, turn:uuid(8)}}), [])
+})
+
+test('nested children beyond three levels are followed without looping over repeated spawn events', async t => {
+  const threads = {[root]: rootMeta + started('root') + spawned(child) + completed('root', false, 900)}
+  const chain = [root, child, sibling, grandchild, next]
+  for (let i = 1; i < 4; i++) {
+    threads[chain[i]] = childMeta(chain[i], chain[i - 1], i) + spawned(chain[i + 1]) + spawned(child)
+  }
+  threads[next] = failedThread(next, grandchild, 4)
+  const {home} = await setup(t, threads)
+  assert.deepEqual((await failedChildren(home, request)).map(item => [item.child, item.depth]), [[next, 4]])
+})
+
+test('background mode queues a child notice without a desktop link, then verifies the same message', async t => {
+  const {home, file} = await setup(t, {
+    [root]: meta(root, {source:'vscode', originator:'Codex Desktop'}) + started('root') + spawned(child) +
+      completed('root', false, 900),
+    [child]: failedThread(child)
+  })
+  const {options, added} = harness({deliveryMode: 'background', desktop: () => assert.fail('unexpected link')})
+  assert.equal(await continueSubagents(home, request, options), 'subagent-queued')
+  await appendFile(file(root), message('user', added()[0].params.input[0].text, 2500))
+  assert.equal(await continueSubagents(home, request, options), 'subagent-resumed')
+  assert.equal(added().length, 1)
 })

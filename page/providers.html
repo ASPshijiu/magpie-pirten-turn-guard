@@ -6,6 +6,8 @@
   <title>Pirten百轮守护</title>
   <link rel="stylesheet" href="settings.css">
   <script src="_magpie/bridge.js"></script>
+  <script src="customize.js" defer></script>
+  <script src="history.js" defer></script>
   <script src="settings.js" defer></script>
 </head>
 <body>
@@ -15,6 +17,9 @@
       <span id="runtime-state" role="status"></span>
     </header>
     <p class="intro">供应商返回 HTTP 400 时，插件在本地生成交接提示，不调用模型。新会话沿用原模型设置。</p>
+    <div id="pathway" hidden>
+      <span id="hook-state"></span><span aria-hidden="true">→</span><span id="server-state"></span>
+    </div>
     <div class="client" id="client" hidden>
       <div class="client-row">
         <span id="client-name"></span>
@@ -29,9 +34,18 @@
     </div>
     <nav class="settings-tabs" role="tablist" aria-label="功能设置">
       <button id="handoff-tab" type="button" role="tab" aria-selected="true" aria-controls="handoff-panel">自动接续</button>
+      <button id="history-tab" type="button" role="tab" aria-selected="false" aria-controls="history-panel" tabindex="-1">接续记录</button>
       <button class="windows" id="review-tab" type="button" role="tab" aria-selected="false" aria-controls="review-panel" tabindex="-1">空闲审查</button>
       <button id="privacy-tab" type="button" role="tab" aria-selected="false" aria-controls="privacy-panel" tabindex="-1">脱敏</button>
     </nav>
+    <section id="history-panel" role="tabpanel" aria-labelledby="history-tab" hidden>
+      <label>开启本机只读回看<input id="historyViewer" type="checkbox" role="switch" disabled></label>
+      <small>开启后可在浏览器搜索原对话和接续对话。仅监听本机，按需读取本地记录，回看不启动 Codex。</small>
+      <input id="history-search" type="search" aria-label="搜索接续记录" placeholder="按会话编号、日期或接续方式搜索">
+      <div id="history-feedback" role="status"></div>
+      <div id="history-list"></div>
+      <button id="history-more" type="button" hidden>显示更多</button>
+    </section>
     <fieldset disabled>
       <section class="provider-settings" aria-labelledby="provider-title">
         <h2 id="provider-title">监控供应商 <small>可多选</small></h2>
@@ -45,10 +59,10 @@
       </section>
       <section id="handoff-panel" class="settings-panel" role="tabpanel" aria-labelledby="handoff-tab">
         <label>
-          <span>供应商返回 HTTP 400 时自动接续主会话</span>
+          <span>供应商返回 HTTP 400 时自动接续主会话和子代理</span>
           <input id="enabled" type="checkbox" role="switch">
         </label>
-        <p class="mac">Mac 终端接续需要 Python 3。使用 Terminal.app 时，可从插件目录运行 <code>sh bin/codex-guard</code>，以便在原标签页接续。</p>
+        <p class="mac">Mac 终端默认通过 App Server 接续。使用原标签页时可安装 Python 3，再从插件目录运行 <code>sh bin/codex-guard</code>。</p>
         <div class="mac manual-handoff">
           <div class="manual-row">
             <select id="manual-source" aria-label="选择要补接的失败对话" aria-describedby="manual-info" disabled>
@@ -106,6 +120,15 @@
         </label>
         <p class="mac" id="child-note">确认子代理因供应商 HTTP 400 中断后，给主会话排一条可见消息。主会话继续工作会消耗额度。已重新派发的任务会跳过。</p>
         <label>
+          <span class="windows">接续方式</span><span class="mac">终端接续方式</span>
+          <select id="delivery-mode" aria-describedby="delivery-help">
+            <option value="auto">自动 · App Server 优先</option>
+            <option value="background">仅后台 · App Server</option>
+            <option value="window">优先原窗口</option>
+          </select>
+        </label>
+        <small id="delivery-help"></small>
+        <label>
           <span>平台限制使用时暂停自动接续</span>
           <input id="stopOnRejection" type="checkbox" role="switch" checked>
         </label>
@@ -119,6 +142,59 @@
             <option value="30">30 秒</option>
           </select>
         </label>
+        <div id="continuation-settings">
+          <details>
+            <summary>接续范围 <small id="scope-summary"></small></summary>
+            <h3>守护对象</h3>
+            <div class="choices">
+              <label><input type="checkbox" name="targets" value="cli" checked>独立终端</label>
+              <label class="windows"><input type="checkbox" name="targets" value="shared" checked>共用后台的终端</label>
+              <label><input type="checkbox" name="targets" value="desktop" checked>桌面端</label>
+              <label><input type="checkbox" name="targets" value="subagent" checked>子代理</label>
+              <label class="windows"><input type="checkbox" name="targets" value="exec" checked>codex exec</label>
+              <label class="mac"><input type="checkbox" name="targets" value="codexhost" checked>CodexHost</label>
+              <label class="mac"><input type="checkbox" name="targets" value="belay" checked>Belay</label>
+            </div>
+            <small>子代理单独生效，可只守护子代理。补派消息发往它所属的主会话。</small>
+            <small class="windows">codex exec 仅在后台接续，原脚本的退出码和输出由原进程决定。</small>
+            <small class="mac">桌面端、Belay 和子代理需同时开启上方对应开关。目标接续、待确认问题和 Belay 自动删除沿用专用文案。</small>
+            <h3>上游 HTTP 400 触发条件</h3>
+            <div class="choices">
+              <label><input type="checkbox" name="triggers" value="turn" checked>80 / 100 轮上限</label>
+              <label><input type="checkbox" name="triggers" value="context" checked>250K 上限</label>
+              <label><input type="checkbox" name="triggers" value="other" checked>其他 400</label>
+            </div>
+            <label>包含压缩失败<input id="includeCompaction" type="checkbox" role="switch" checked></label>
+            <h3>交接摘要</h3>
+            <div class="sizes">
+              <label>主会话提问<input id="userMessages" type="number" min="1" max="100" value="24"></label>
+              <label>子代理任务<input id="childMessages" type="number" min="1" max="100" value="6"></label>
+              <label>最近进度<input id="progressMessages" type="number" min="0" max="100" value="12"></label>
+              <label>修改路径<input id="fileCount" type="number" min="0" max="500" value="80"></label>
+              <label>主会话图片<input id="imageCount" type="number" min="0" max="6" value="6"></label>
+            </div>
+            <small>提问数为 1 时只保留最新一条，更多时保留第一条和最近几条。进度、路径、图片填 0 可关闭。</small>
+            <label>附带最近工具和命令退出码<input id="includeTools" type="checkbox" role="switch" checked></label>
+            <button type="button" id="reset-scope">恢复默认范围</button>
+          </details>
+          <details>
+            <summary>接续文案 <small id="prompt-summary"></small></summary>
+            <p>可直接写给 Codex 的指令。会话标记由插件添加，省略交接文件变量时自动补上路径。留空恢复默认文案。</p>
+            <label for="handoffPrompt">主会话</label>
+            <textarea id="handoffPrompt" rows="5" maxlength="4000" spellcheck="false">请用 UTF-8 读取「{brief}」。按 user 的要求和最新修正继续，用工作区文件及 Git 状态核对进度。不要为接续读取或输出旧会话原始日志。保留已有修改，遵守原授权，避免重复提交、发送或部署。已完成则直接报告。</textarea>
+            <small>{brief} 交接文件 · {cwd} 工作目录 · {branch} 分支 · {turn} 轮次 · {time} 中断时间</small>
+            <label for="subagentPrompt">子代理补派</label>
+            <textarea id="subagentPrompt" rows="5" maxlength="4000" spellcheck="false">这些子代理被供应商拒绝后中断：{children}。仍需要的任务请派新的子代理完成，让它用 UTF-8 读取对应文件了解任务和进度；文件里没有任务原文时，按你掌握的原任务交代。已经另派、已经做完或不再需要的直接说明，不要重做。保留已有修改，遵守原授权，避免重复提交、发送或部署。</textarea>
+            <small>{children} 子代理和交接文件列表 · {count} 子代理数量</small>
+            <p>两种文案都支持 {source} 原会话编号、{model} 模型和 {provider} 供应商。</p>
+            <details class="preview">
+              <summary>预览接续消息（示例数据）</summary>
+              <p id="main-preview"></p>
+              <p id="child-preview"></p>
+            </details>
+            <button type="button" id="reset-prompts">恢复默认文案</button>
+          </details>
+        </div>
         <details>
           <summary>停止保护什么时候触发？</summary>
           <p>所选供应商明确提示疑似真实密钥、安全违规、因脱敏代理强制停止会话，或永久停用账号的 API 调用时，暂停全部自动接续。普通会话、接续会话和自动审查都适用。</p>
@@ -134,7 +210,7 @@
           <p class="mac">自动归档适用于 Codex 桌面端和 CodexHost。确认读完摘要并收到模型响应后，等旧会话释放写入锁和后台命令再归档。目标接续仅用于 CodexHost。Belay 单独设置删除和同步归档。</p>
           <p class="mac">Codex 自动加载项目指令和环境信息。插件在本机读取 Git 分支，默认只发一条交接提示。开启额外提问后，先发「查询当前git分支」，等回答结束再发交接提示。</p>
           <p>新会话收到原任务、最新要求、进度和 Git 分支。插件先核对模型、审批和权限，设置一致时才会交接。</p>
-          <p class="windows">终端优先在原标签页接续。切换焦点、输入草稿或开始新一轮对话时，插件从后台接续已中断的任务。桌面端优先打开新会话。</p>
+          <p>子代理中断后，插件等父代理空闲，再把补派任务送到主会话或它的接续会话。多名子代理同时中断时会合并通知。</p>
           <p>交接文件暂存在 Codex 数据目录下的 <code>pirten-handoff</code> 文件夹。新会话完整读取并继续工作后，插件会自动删除这份文件。</p>
         </details>
       </section>

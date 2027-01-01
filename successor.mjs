@@ -135,7 +135,7 @@ function canonical(value) {
 }
 const same = (a, b) => equal(canonical(a), canonical(b))
 
-function sandboxFor(policy) {
+export function sandboxFor(policy) {
   const type = sandboxTypes[policy?.type]
   if (!Object.hasOwn(sandboxTypes, policy?.type)) profileError('sandbox')
   const result = {type}
@@ -474,8 +474,8 @@ export async function successorFor(home, {turn, brief, prompt, surface, current,
   // The terminal helper finds a shared tab by the name in its status line.
   // Generated titles often repeat along a chain of handoffs.
   const title = async (server, id) => {
-    if (surface === 'desktop') {
-      if (desktop) await server.call('thread/name/set', {threadId: id,
+    if (surface === 'desktop' && desktop) {
+      await server.call('thread/name/set', {threadId: id,
         name: 'Pirten 接续 · ' + (path.basename(brief.cwd) || 'Codex').slice(0, 70) + ' · ' + source.slice(-6)})
       return
     }
@@ -592,11 +592,12 @@ export async function writerHeld(home, thread) {
 
 // Load an existing successor with its checked settings, so Codex runs what is
 // queued. `input` also starts a turn, to continue a run that was cut off.
-export async function resumeThread(codex, home, {turn, cwd, thread, input, clientId, onTurn}, shared, open = withServer) {
+export async function resumeThread(codex, home, {turn, cwd, thread, input, clientId, onTurn, beforeResume}, shared, open = withServer) {
   if (!codex) throw new Error('app-server-missing')
   if (!shared && turn.approval_policy !== 'never') throw new Error('needs-open')
   const options = threadOptions(turn, cwd)
   return open(codex, environment(home), async server => {
+    if (beforeResume && !await beforeResume(server)) return false
     if (!shared) server.holdForTurn(thread, onTurn)
     const response = await server.call('thread/resume', {...resumeSettings(options), threadId: thread, excludeTurns: true})
     try {

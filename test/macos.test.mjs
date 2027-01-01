@@ -143,3 +143,13 @@ test('Mac CLI goes through the Mac guard without opening a desktop or CodexHost 
   assert.equal(await transfer(home, request, deliver), 'same-tab')
   assert.equal(await transfer(home, request, deliver), 'duplicate')
 })
+
+test('Mac terminal without Python can still open a checked new tab, except for opt-in branch questions', async () => {
+  const opened = []
+  const run = askBranch => launchMacHandoff({}, {}, 'brief.json',
+    {askBranch, backgroundCurrent:async () => true, claimTab:() => true},
+    async () => ({code:26}), async () => opened.push('open'))
+  assert.equal(await run(false), 'background-tab')
+  assert.equal(await run(true), 'python-missing')
+  assert.deepEqual(opened, ['open'])
+})

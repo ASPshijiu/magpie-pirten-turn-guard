@@ -1,6 +1,6 @@
 {
   "name": "magpie-pirten-turn-guard",
-  "version": "1.13.0",
+  "version": "1.14.0",
   "private": true,
   "license": "MIT",
   "type": "module",
@@ -45,7 +45,17 @@
     "page/settings.js",
     "page/settings.css",
     "README.md",
-    "LICENSE"
+    "LICENSE",
+    "config.mjs",
+    "logs.mjs",
+    "threads.mjs",
+    "review.mjs",
+    "review.worker.mjs",
+    "history.mjs",
+    "reader.html",
+    "reader.js",
+    "page/customize.js",
+    "page/history.js"
   ],
   "magpie": {
     "name": "Pirten百轮守护",
@@ -60,7 +70,9 @@
     ],
     "options": {
       "enabled": true,
-      "providers": [],
+      "providers": [
+        "pirten"
+      ],
       "delaySeconds": 1,
       "stopOnRejection": true,
       "resumeAfterStop": 0,
@@ -80,7 +92,32 @@
       "deleteBelayOriginal": false,
       "archiveClosedBelay": false,
       "belayIdleMinutes": 0,
-      "continueSubagents": false
+      "continueSubagents": false,
+      "deliveryMode": "auto",
+      "historyViewer": false,
+      "targets": [
+        "cli",
+        "shared",
+        "desktop",
+        "subagent",
+        "exec",
+        "codexhost",
+        "belay"
+      ],
+      "triggers": [
+        "turn",
+        "context",
+        "other"
+      ],
+      "includeCompaction": true,
+      "handoffPrompt": "",
+      "subagentPrompt": "",
+      "userMessages": 24,
+      "childMessages": 6,
+      "progressMessages": 12,
+      "fileCount": 80,
+      "imageCount": 6,
+      "includeTools": true
     },
     "page": {
       "title": "Pirten百轮守护",

@@ -8,12 +8,13 @@ import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { isStopped } from './stop.mjs'
+import { defaultPrompt, inScope } from './config.mjs'
 import { archiveChannel, launchCodexHost, sourceGoal } from './codexhost.mjs'
 import { launchBelay } from './belay.mjs'
-import { openMacTerminal, switchMacTab } from './mac-terminal.mjs'
-import { createMacDesktop } from './desktop.mjs'
+import { findCodex as findMacCli, openMacResume, openMacTerminal, switchMacTab } from './mac-terminal.mjs'
+import { createMacDesktop, macCodex } from './desktop.mjs'
 
-import { branchPrompt, digest, childNotice, findRollout, handoffFolder, handoffTag, isModelRoute, promptFor, readHandoff,
+import { branchPrompt, briefPrompt, configuredPrompt, digest, childNotice, findRollout, handoffFolder, handoffTag, isModelRoute, promptFor, readHandoff,
   surfaceFile, turnKey, userText, isLimitError } from './handoff.mjs'
 import { findDesktopCodex, handoffStarted, openDesktopThread, queueMessage, resumeThread, successorFor, threadId,
   withdrawHandoff, writerHeld } from './successor.mjs'
@@ -167,6 +168,8 @@ export async function* codexBinaries(surface, cli = findCodex, desktop = findDes
     yield codex
   }
 }
+
+export const macBinaries = surface => codexBinaries(surface, findMacCli, macCodex)
 
 async function* reversed(binaries) {
   const list = []
@@ -377,6 +380,33 @@ export async function launchDesktop(home, brief, thread, options, open = openDes
   return 'desktop-not-opened'
 }
 
+// The interactive client gets only the checked thread id. No prompt text,
+// command interpolation or simulated keys. The classic console is available
+// even on Windows installations without the Windows Terminal alias.
+export async function openTerminalThread(command, cwd, thread, start = spawn) {
+  const local = process.env.LOCALAPPDATA
+  if (!threadId.test(thread) || !command?.length || command.length > 2 ||
+      [cwd, ...command].some(value => !path.isAbsolute(value) || /[;"\r\n]/.test(value))) return false
+  const options = {cwd, shell: false, windowsHide: true, stdio: 'ignore'}
+  function launch(executable, args, env) {
+    return new Promise(resolve => {
+      const child = start(executable, args, {...options, env})
+      child.once('error', () => resolve(false))
+      child.once('spawn', () => { child.unref(); resolve(true) })
+    })
+  }
+  const wt = local && path.join(local, 'Microsoft', 'WindowsApps', 'wt.exe')
+  if (wt && await launch(wt, ['-w', '0', 'new-tab', '-d', cwd, ...command, 'resume', thread], process.env)
+    .catch(() => false)) return true
+  const script = [
+    "$cliArgs = 'resume ' + $env:PIRTEN_THREAD",
+    "if ($env:PIRTEN_SCRIPT) { $cliArgs = '\"' + $env:PIRTEN_SCRIPT + '\" ' + $cliArgs }",
+    'Start-Process -FilePath $env:PIRTEN_EXE -ArgumentList $cliArgs -WorkingDirectory $env:PIRTEN_DIRECTORY'
+  ].join('\n')
+  return launch(powershell, ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')],
+    {...process.env, PIRTEN_EXE: command[0], PIRTEN_SCRIPT: command[1] || '', PIRTEN_DIRECTORY: cwd, PIRTEN_THREAD: thread})
+}
+
 // Keep the original target and queue throughout a wait. A stop can withdraw
 // the handoff while sleeping, even between two attempts to reach the daemon.
 async function resumeElsewhere(home, brief, successor, allowed, pause, request, options = {}) {
@@ -436,6 +466,7 @@ async function resumeElsewhere(home, brief, successor, allowed, pause, request, 
       if (await confirmed(started, pause, allowed)) return 'resumed-background'
       if (!await allowed()) return 'session-changed'
     }
+    if (round === 0 && options.show && await allowed() && await options.show()) return 'resumed'
     if (!request.active?.()) break
   }
   return gated ? 'needs-open' : 'resume-unconfirmed'
@@ -750,7 +781,8 @@ async function forwardNow(home, handoff, job) {
   }
   const text = '【Pirten 原会话补充】原会话撞限后又收到以下要求（那边没有执行，编号 ' + key.slice(0, 8) + '）。请继续完成未做完的工作，并一并处理：\n\n' +
     added.text
-  const input = [{type: 'text', text, text_elements: []}, ...added.images.map(url => ({type: 'image', url}))]
+  const images = added.images.slice(0, request.preferences?.images ?? 6)
+  const input = [{type: 'text', text, text_elements: []}, ...images.map(url => ({type: 'image', url}))]
   const arrived = async () => (await threadProgress(home, thread, source, text)).delivered
   if (!await arrived()) {
     await usingCodex(binaries(surface), codex =>
@@ -774,13 +806,13 @@ async function forwardNow(home, handoff, job) {
   }
   if (await arrived() || (held && (await threadProgress(home, thread, source)).open)) {
     // It runs after the current turn. Bring a desktop thread forward to show it.
-    if (surface === 'desktop' && !live.background && await allowed()) {
+    if (surface === 'desktop' && request.deliveryMode !== 'background' && !live.background && await allowed()) {
       await (tools.open || openDesktopThread)(thread).catch(() => {})
     }
     await tell('forwarded')
     return {status: 'forwarded', keep: true}
   }
-  if (surface === 'desktop') {
+  if (surface === 'desktop' && request.deliveryMode !== 'background') {
     const status = await desktop(home, brief, thread, {current: allowed, claim: () => true, surface, started: arrived})
     if (status === 'desktop') {
       await clearNotice(home, source)
@@ -791,7 +823,8 @@ async function forwardNow(home, handoff, job) {
     const successor = {thread, activate: async (shared, {onTurn} = {}) => (await usingCodex(binaries(surface), codex =>
       (tools.resume || resumeThread)(codex, home, {turn, cwd: brief.cwd, thread, onTurn}, shared))).value}
     const status = await resumeElsewhere(home, brief, successor, allowed, pause, request,
-      {started: arrived, approvalPolicy: turn.approval_policy, daemon: surface === 'shared', record: watch, onTurn})
+      {started: arrived, approvalPolicy: turn.approval_policy,
+        daemon: surface === 'shared' && request.deliveryMode !== 'background', record: watch, onTurn})
     if (status === 'resumed-background' || status === 'resumed') {
       await tell('resumed-background')
       return {status: 'resumed-background', keep: true}
@@ -872,7 +905,7 @@ async function successorStarted(home, folder, source) {
 export async function transfer(home, request, launch, prepare,
     desktop = launchDesktop, pause = sleep, tools = {}) {
   if (request.target === 'belay' || request.target === 'codexhost') {
-    return transferMac(home, request, launch, prepare, desktop)
+    return transferMac(home, request, launch, prepare, desktop, pause, tools)
   }
   launch ??= launchPending
   prepare ??= successorFor
@@ -892,6 +925,9 @@ export async function transfer(home, request, launch, prepare,
   }
   if (request.active && !request.active()) return 'session-changed'
   if (!result) return 'skipped'
+  const scope = {surface: result.surface, trigger: result.trigger, compact: request.compact}
+  if (!inScope(request.preferences, scope)) return 'out-of-scope'
+  request.onScope?.(scope)
   // A queued message of a handoff given up on must not run later.
   if (request.late && result.advanced && result.turn) {
     await abandonHandoff(home, request.id, result.turn.turn_id, async thread => usingCodex(binaries(result.surface),
@@ -924,6 +960,18 @@ export async function transfer(home, request, launch, prepare,
   const owner = String(process.pid)
   const pendingFile = path.join(folder, 'pending.json')
   const focusFile = path.join(home, 'pirten-handoff', brief.source + '.focus.json')
+  // Keep delivery evidence separate from the brief, which can be deleted
+  // once the successor has read it. Reporting must never retry a delivery.
+  async function delivered(status, via = status) {
+    if (key) {
+      try {
+        await writeAtomic(path.join(folder, 'handoff.json'), JSON.stringify({
+          turn: turn.turn_id, ended: request.ended, surface, via, trigger: result.trigger
+        }))
+      } catch { console.warn('[pirten-handoff]', brief.source.slice(0, 8), 'history-write-failed') }
+    }
+    return status
+  }
   const clearFocus = () => rm(focusFile, {force: true})
   async function saveFocus(pid) {
     if (!existsSync(unsentMarker(saved)) || await readFile(lock, 'utf8') !== owner) return
@@ -998,6 +1046,9 @@ export async function transfer(home, request, launch, prepare,
       if (error.code !== 'EEXIST') throw error
       const claimant = await lockHolder(claimFile).catch(() => undefined)
       if (claimant === process.pid) return 'duplicate'
+      // The winner may have moved its PID into launch.lock and removed
+      // reclaim.lock between our failed exclusive create and this read.
+      if (claimant === undefined && await lockHolder(lock).catch(() => undefined) === process.pid) return 'duplicate'
       // Left by a host that died mid-claim: clear it for the next attempt.
       if (claimant !== undefined && !await ownerAlive(claimant, claimFile)) await rm(claimFile, {force: true})
       return 'claimed'
@@ -1057,7 +1108,7 @@ export async function transfer(home, request, launch, prepare,
           latest.brief.stoppedAt !== brief.stoppedAt || await readFile(lock, 'utf8') !== owner) return false
       if (latest.advanced) return false
       version = latest.version
-      brief.lastCommand = latest.brief.lastCommand
+      if (request.preferences?.tools !== false) brief.lastCommand = latest.brief.lastCommand
       if (!queued) await saveBrief()
       const info = await stat(file)
       return info.size === version.size && info.mtimeMs === version.mtimeMs &&
@@ -1096,7 +1147,7 @@ export async function transfer(home, request, launch, prepare,
       if (key && !existsSync(pendingFile)) {
         const {id, model, provider, startedAt, ended, limit, background, compact} = request
         await writeAtomic(pendingFile, JSON.stringify({id, model, provider, startedAt, ended, limit, background, compact,
-          turn: turn.turn_id}))
+          surface, trigger: result.trigger, turn: turn.turn_id}))
       }
       try {
         let live, stale = []
@@ -1125,7 +1176,11 @@ export async function transfer(home, request, launch, prepare,
           }
         }
         if (!live) {
-          input = {turn, brief, surface, key, current: allowed, prompt: promptFor(brief.source, saved)}
+          const prompt = configuredPrompt(brief.source, saved, request.preferences?.prompt, {
+            cwd: brief.cwd, model: turn.model, provider: request.provider, branch: brief.gitBranch || '',
+            turn: turn.turn_id, time: brief.stoppedAt
+          })
+          input = {turn, brief, surface, key, current: allowed, prompt}
           // Every other retry after a failure starts with the other Codex.
           const order = request.reason === 'app-server-failed' && request.retry % 2
             ? reversed(binaries(surface)) : binaries(surface)
@@ -1142,7 +1197,7 @@ export async function transfer(home, request, launch, prepare,
             {allowed, pause, desktop, binaries, tools, markPending})
           keepPending = Boolean(forwarded.keep)
           await release()
-          return forwarded.status
+          return delivered(forwarded.status)
         }
       } catch (error) {
         const reason = /^[a-z-]+$/.test(error.message) ? error.message : 'app-server-failed'
@@ -1166,7 +1221,11 @@ export async function transfer(home, request, launch, prepare,
     // A desktop link types nothing, so a source that has moved on still gets it.
     const controls = {current: surface === 'desktop' ? allowed : current, claim, surface, stopFile, cancelFile,
       resumeAfterStop: request.resumeAfterStop}
-    const typed = request.retry && surface !== 'desktop' && key && (await readJson(pendingFile))?.typed
+    const typed = surface !== 'desktop' && key && (await readJson(pendingFile))?.typed
+    const mode = request.deliveryMode
+    const quiet = mode === 'background' || surface === 'exec'
+    const native = mode === 'auto' || quiet
+    const gated = turn.approval_policy !== 'never'
     // A message not seen in the queue may still be on its way into the history.
     // Never show that successor empty; wait here for it.
     if (successor?.confirming && await confirmHandoff(home, successor.thread, brief.source, pause, allowed)) {
@@ -1180,10 +1239,11 @@ export async function transfer(home, request, launch, prepare,
       // Only a consumed first-key marker proves the window may already have
       // been driven. A restart that never got that far still switches the tab.
       if (successor?.confirming || !await controls.current() || !existsSync(unsentMarker(saved))) status = 'session-changed'
+      else if (quiet && successor) status = 'same-tab-not-ready'
       else if (surface === 'desktop') {
         status = await desktop(home, brief, successor.thread,
-          {...controls, attempts: request.reason === 'resume-unconfirmed' ? 1 : 3})
-      } else if (typed) status = 'same-tab-not-ready'
+          {...controls, attempts: request.reason === 'resume-unconfirmed' || (native && !gated) ? 1 : 3})
+      } else if (typed || (native && successor)) status = 'same-tab-not-ready'
       else status = await launch(turn, brief, saved, {...controls, provider: request.provider,
         singleAttempt: Boolean(successor), askBranch: !successor && request.askBranch === true, successor: successor?.thread,
         refresh, claimed: () => !existsSync(unsentMarker(saved)), focusPid: recovery?.pid, saveFocus, clearFocus})
@@ -1197,7 +1257,7 @@ export async function transfer(home, request, launch, prepare,
     if (successor && (status === 'resumed' || status === 'resume-unconfirmed' || status === 'handoff-text-unconfirmed')) {
       if (await confirmHandoff(home, successor.thread, brief.source, pause, allowed)) {
         await clearNotice(home, brief.source)
-        return 'resumed'
+        return delivered('resumed', surface === 'desktop' ? 'desktop' : 'same-tab')
       }
       status = 'resume-unconfirmed'
     }
@@ -1205,14 +1265,15 @@ export async function transfer(home, request, launch, prepare,
     const unshown = status === 'busy' || status === 'waiting-for-focus' || status === 'desktop-not-opened' ||
         helperFailure || [...switchFailures.values()].includes(status)
     // A terminal thread now open in the desktop app: show the successor there.
-    if (unshown && queued && surface !== 'desktop' && successor?.activate && !successor.confirming && await allowed() &&
+    if (unshown && !quiet && (!native || gated) && queued && surface !== 'desktop' &&
+        successor?.activate && !successor.confirming && await allowed() &&
         await (tools.heldByDesktop || heldByDesktop)(home, brief.source)) {
       await writeFile(surfaceFile(home, successor.thread), JSON.stringify({surface: 'desktop', source: brief.source, key}),
         {mode: 0o600})
       if (await desktop(home, brief, successor.thread, {...controls, surface: 'desktop', current: allowed,
         claim: () => true}) === 'desktop') {
         await clearNotice(home, brief.source)
-        return 'desktop'
+        return delivered('desktop')
       }
     }
     // Never start a hidden copy of work the source has moved past.
@@ -1247,12 +1308,36 @@ export async function transfer(home, request, launch, prepare,
     if (unshown) {
       if (successor?.activate && await allowed()) {
         const thread = successor.thread
+        // A gated CLI needs a real window. For unattended work the same
+        // window is a last resort after both app-server transports fail.
+        async function showTerminal() {
+          if (!mode || quiet || surface === 'desktop' || typed || successor.confirming ||
+              !existsSync(unsentMarker(saved)) || !await current() || await writerHeld(home, thread)) return false
+          if (!await successor.requeue?.().catch(() => false) || !await current() || !claim()) return false
+          await markPending({typed: true})
+          const opened = await (tools.terminal ? tools.terminal(used, brief.cwd, thread, saved)
+            : openTerminalThread(used, brief.cwd, thread)).catch(() => false)
+          return opened && await confirmHandoff(home, thread, brief.source, pause, allowed)
+        }
+        if (gated && await showTerminal()) {
+          await clearNotice(home, brief.source)
+          return delivered('resumed', 'terminal')
+        }
+        let transport
         status = await resumeElsewhere(home, brief, successor, allowed, pause, request, {
-          approvalPolicy: turn.approval_policy, daemon: surface === 'shared',
-          record: shared => markPending(record => ({run: {thread, surface, shared, at: Date.now(), turns: record.run?.turns}})),
+          approvalPolicy: turn.approval_policy, daemon: !quiet && surface === 'shared',
+          show: async () => {
+            const opened = await showTerminal()
+            if (opened) transport = 'terminal'
+            return opened
+          },
+          record: shared => {
+            transport = shared ? 'proxy' : 'stdio'
+            return markPending(record => ({run: {thread, surface, shared, at: Date.now(), turns: record.run?.turns}}))
+          },
           onTurn: id => markPending(record => record.run && ({run: {...record.run, turns: [...(record.run.turns || []), id]}}))
             .catch(() => {}),
-          link: surface === 'desktop' ? () => desktop(home, brief, thread, {...controls, claim: () => true}) : undefined,
+          link: !quiet && surface === 'desktop' ? () => desktop(home, brief, thread, {...controls, claim: () => true}) : undefined,
           rebind: async () => {
             for await (const codex of binaries(surface)) {
               if (String(codex) !== String(used)) return prepare(home, input, codex)
@@ -1264,11 +1349,11 @@ export async function transfer(home, request, launch, prepare,
           console.info('[pirten-handoff]', brief.source.slice(0, 8), 'open-with /resume', thread)
           keepPending = Boolean(key)
           await notify(home, brief.source, 'resumed-background', {thread, surface, event: request.ended})
-          return status
+          return delivered(status, transport)
         }
         if (status === 'resumed' || status === 'desktop') {
           await clearNotice(home, brief.source)
-          return status
+          return delivered(status, status === 'desktop' ? 'desktop' : transport)
         }
         if (status === 'needs-open') {
           keepPending = Boolean(key)
@@ -1278,7 +1363,7 @@ export async function transfer(home, request, launch, prepare,
           }
           await notify(home, brief.source, status, {thread, surface, event: request.ended})
           await release()
-          return status
+          return delivered(status)
         }
         keepPending = status === 'resume-unconfirmed'
         if (keepPending) await notify(home, brief.source, status, {thread, surface, event: request.ended})
@@ -1293,7 +1378,7 @@ export async function transfer(home, request, launch, prepare,
     }
     if (existsSync(supersededFile)) return 'superseded'
     if (shown.has(status)) await clearNotice(home, brief.source)
-    return status ?? 'launched'
+    return status === 'desktop' ? delivered(status) : status ?? 'launched'
   } catch (error) {
     // An unreadable receipt is not a cancellation. The target may be open
     // with the queue still waiting for the user's directory confirmation.
@@ -1326,7 +1411,7 @@ export async function withdrawPending(home, codex, keep, open) {
     const folder = path.join(root, name)
     try {
       const request = JSON.parse(await readFile(path.join(folder, 'pending.json'), 'utf8'))
-      if (keep(request.provider)) continue
+      if (keep(request.provider, request)) continue
       const saved = path.join(folder, 'successor.json')
       if (existsSync(saved)) {
         const record = JSON.parse(await readFile(saved, 'utf8'))
@@ -1366,14 +1451,14 @@ export async function recoverPending(home, providers, resumedAt = 0) {
     const file = path.join(folder, 'pending.json')
     if (!existsSync(file)) continue
     try {
-      const {id, provider, startedAt, ended, model, turn, limit, background, compact, run, waiting} =
+      const {id, provider, startedAt, ended, model, turn, limit, trigger, surface, background, compact, run, waiting} =
         JSON.parse(await readFile(file, 'utf8'))
       if (id !== match[1] || !providers.has(provider) || !isModelRoute(model) || typeof turn !== 'string' ||
           !Number.isFinite(startedAt) || !Number.isFinite(ended) || startedAt > ended || ended <= resumedAt ||
           await turnKey(home, id, turn) !== match[2]) continue
       // Waiting for the user, or already in a background run: watchRuns follows it.
       if (waiting || run?.followup || (run && await handoffStarted(home, run.thread, id))) continue
-      requests.push({id, provider, startedAt, ended, model, turn, limit, background, compact, retry: 1})
+      requests.push({id, provider, startedAt, ended, model, turn, limit, trigger, surface, background, compact, retry: 1})
     } catch {
       // An incomplete record cannot identify a specific turn.
     }
@@ -1669,7 +1754,8 @@ async function watchRun(home, folder, record, thread, tools) {
       await notify(home, source, 'resumed-background',
         {thread, surface: run.surface, done: progress.failed ? 'failed' : true, event: record.ended})
       // Show the finished work once; the writer is free by now.
-      if (run.surface === 'desktop' && !progress.failed && tools.now() - progress.endedAt < 30 * 60_000) {
+      if (tools.deliveryMode !== 'background' && run.surface === 'desktop' &&
+          !progress.failed && tools.now() - progress.endedAt < 30 * 60_000) {
         await (tools.open || openDesktopThread)(thread).catch(() => {})
       }
     }
@@ -1696,7 +1782,7 @@ export async function watchRuns(home, providers, options = {}) {
     const record = await readJson(path.join(folder, 'pending.json'))
     const thread = record?.run?.thread || record?.waiting?.thread
     if (record?.id !== match[1] || !threadId.test(thread) || !providers.has(record.provider) ||
-        !tools.active(record.provider) || delivering.has(folder)) continue
+        !tools.active(record.provider, record) || delivering.has(folder)) continue
     try {
       if (await watchRun(home, folder, record, thread, tools)) changed = true
     } catch {
@@ -1767,7 +1853,7 @@ async function settleChildNotices(home) {
 export async function launchMacHandoff(turn, brief, saved, options, same = switchMacTab, separate = openMacTerminal) {
   const result = await same(turn, brief, saved, options.askBranch, options.provider)
   const code = helperResult(result.code, result.diagnostic || '')
-  if (code !== 28) return launchHandoff(turn, brief, saved, options, async () => code)
+  if (code !== 28 && !(code === 26 && !options.askBranch)) return launchHandoff(turn, brief, saved, options, async () => code)
   if (!await options.backgroundCurrent()) return 'session-changed'
   if (!options.claimTab()) return 'duplicate'
   await separate(turn, brief, saved, options.askBranch, {terminalHint: result.terminalHint})
@@ -1779,7 +1865,7 @@ export function recoverMacWaiting(home, providers) {
 }
 
 // Mac 的三种客户端需要独立的交接回执，并在原对话恢复时立即停止。
-async function transferMac(home, request, launch, adapter, desktop = launchDesktop) {
+async function transferMac(home, request, launch, adapter, desktop, pause, tools) {
   const connect = adapter ?? archiveChannel
   const belay = request.target === 'belay'
   const desktopEnabled = request.target==='codexhost' && request.desktop===true
@@ -1801,6 +1887,7 @@ async function transferMac(home, request, launch, adapter, desktop = launchDeskt
   const active = () => !request.active || request.active(result.belayAgents)
   if (!active()) return 'continued'
   const { turn, brief, surface } = result
+  if (!inScope(request.preferences, {surface, trigger:result.trigger, compact:request.compact})) return 'out-of-scope'
   const macDesktop = desktopEnabled && surface === 'desktop'
   const cli = surface === 'cli'
   if (request.manualTurn && (turn.turn_id!==request.manualTurn || result.goal.triggered || result.goal.updated ||
@@ -1808,6 +1895,17 @@ async function transferMac(home, request, launch, adapter, desktop = launchDeskt
   request.onSurface?.(surface)
   if ((belay || macDesktop || cli) && (result.goal.triggered || result.goal.updated || result.goal.status && result.goal.status !== 'complete')) {
     return surface + '-goal-stopped'
+  }
+  // Reuse the checked app-server delivery and recovery path on Mac CLI.
+  // Only an explicit original-tab preference needs terminal simulation.
+  if (cli && request.deliveryMode && (request.nativePending || request.deliveryMode === 'background' ||
+      (request.deliveryMode === 'auto' && !request.askBranch))) {
+    if (existsSync(path.join(home, 'pirten-handoff', brief.source, 'launch.lock'))) return 'duplicate'
+    const native = {...request, target:undefined, turn:turn.turn_id,
+      deliveryMode: request.deliveryMode === 'background' ? 'background' : 'auto'}
+    return transfer(home, native, undefined, tools.prepare, desktop, pause, {
+      binaries: macBinaries, heldByDesktop: async () => false, terminal: openMacResume, ...tools
+    })
   }
   let { version, sourceDigest, runningCommands, commandTurns } = result
   if (!(await stat(brief.cwd)).isDirectory()) return 'missing-directory'
@@ -1841,6 +1939,11 @@ async function transferMac(home, request, launch, adapter, desktop = launchDeskt
   }
   try {
     brief.gitBranch = await currentBranch(brief.cwd)
+    if (request.preferences?.prompt && request.preferences.prompt !== defaultPrompt &&
+        !goal && !brief.pendingQuestions?.length && !(belay && request.deleteBelayOriginal)) {
+      brief.customPrompt = request.preferences.prompt
+      brief.variables = {turn: turn.turn_id, provider: request.provider, model: turn.model, time: brief.stoppedAt}
+    }
     let briefDigest
     async function saveBrief() {
       brief.sourceBytes = version.size
@@ -1913,7 +2016,7 @@ async function transferMac(home, request, launch, adapter, desktop = launchDeskt
     }
     if (macDesktop) {
       const client = request.macDesktop || createMacDesktop(home)
-      const resultCode = await client.start(result,file,promptFor(brief.source,saved),{
+      const resultCode = await client.start(result,file,briefPrompt(brief,saved),{
         current,active,claimTab,onHandoff,provider:request.provider,askBranch:request.askBranch===true,kind:request.kind
       },desktop)
       // An unconfirmed queue/add may already have reached this reader. Retry

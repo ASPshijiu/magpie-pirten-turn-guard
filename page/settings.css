@@ -14,6 +14,23 @@ h1 { font-size: 24px; line-height: 1.35; margin: 0 }
 h2 { font-size: 15px; font-weight: 600; margin: 0 0 10px }
 p { color: var(--muted); margin: 10px 0 22px }
 .intro { margin: 8px 0 20px; font-size: 14px }
+#pathway { display: flex; align-items: center; gap: 4px 10px; flex-wrap: wrap; font-size: 13px; color: var(--muted); margin: -8px 0 18px }
+#hook-state[data-live="true"] { color: var(--accent) }
+#history-panel { min-width: 0 }
+#history-panel > label { padding: 6px 0 }
+#history-search { width: 100%; border-radius: 8px; border: 1px solid var(--line); background: transparent; color: inherit; font: inherit; padding: 8px 12px; margin: 14px 0 6px }
+#history-feedback { font-size: 13px; color: var(--muted); overflow-wrap: anywhere }
+#history-list article { background: light-dark(#fff, #1c2224); border: 1px solid var(--line); border-radius: 12px; margin-top: 12px; padding: 12px 15px }
+#history-list article.current { border-color: var(--accent) }
+#history-list .chain { margin-top: 6px; width: 100%; background: color-mix(in srgb, var(--accent) 7%, transparent) }
+#history-list header { display: flex; justify-content: space-between; gap: 4px 10px; flex-wrap: wrap; font-size: 14px; margin-bottom: 8px }
+#history-list .thread-line { display: flex; gap: 4px 8px; align-items: center; flex-wrap: wrap; padding: 6px 0 }
+#history-list .thread-line + .thread-line { border-top: 1px solid var(--line) }
+#history-list code { overflow-wrap: anywhere; font-size: 13px; flex: 1; min-width: 118px }
+#history-panel button { color: var(--accent); cursor: pointer; font: inherit; font-size: 13px; padding: 4px 8px; border-radius: 6px; border: 1px solid var(--line); background: transparent }
+#history-panel button:hover { border-color: var(--accent) }
+#history-more { margin-top: 14px; width: 100% }
+#history-list .command { width: 100%; font-size: 13px; overflow-wrap: anywhere; user-select: all; margin: 2px 0 }
 .client {
   --tint: var(--accent);
   margin: 0 0 18px;
@@ -58,6 +75,25 @@ fieldset { background: light-dark(#fff, #1c2224); margin: 0; padding: 0 18px; bo
 .settings-tabs button:focus-visible, .provider-list button:focus-visible, summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px }
 .settings-panel { padding-bottom: 17px }
 .settings-panel > details { margin-top: 16px }
+#delivery-help { display: block; padding-bottom: 12px; border-bottom: 1px solid var(--line) }
+#continuation-settings { padding: 14px 0; border-block: 1px solid var(--line) }
+#continuation-settings h3 { margin: 18px 0 6px; font-size: 14px }
+#continuation-settings summary small { margin-left: 6px }
+#continuation-settings details > small { display: block }
+#continuation-settings p { font-size: 14px; margin: 10px 0; overflow-wrap: anywhere }
+#continuation-settings label { font-size: 14px; gap: 8px; padding: 9px 0; border: 0 }
+#continuation-settings .choices { display: flex; flex-wrap: wrap; gap: 0 18px }
+#continuation-settings .choices input { appearance: auto; width: 16px; height: 16px; margin: 0; accent-color: var(--accent) }
+#continuation-settings .choices input::before { content: none }
+#continuation-settings .sizes { display: grid; grid-template-columns: repeat(auto-fit, minmax(168px, 1fr)); column-gap: 22px }
+#continuation-settings input[type=number], #continuation-settings textarea {
+  color: inherit; background: transparent; padding: 6px 8px; border: 1px solid var(--line);
+  border-radius: 6px; font: inherit; font-size: 14px;
+}
+#continuation-settings input[type=number] { width: 72px }
+#continuation-settings textarea { width: 100%; resize: vertical; min-height: 90px; display: block; margin-bottom: 5px }
+#continuation-settings button { color: var(--accent); background: transparent; border: 1px solid var(--line); border-radius: 6px; padding: 5px 10px; margin-top: 12px; font: inherit; font-size: 13px; cursor: pointer }
+.preview p { white-space: pre-wrap; background: color-mix(in srgb, var(--muted) 8%, transparent); padding: 10px; border-radius: 6px }
 .settings-panel > .privacy-help { margin-top: 0; padding-top: 16px; border-top: 1px solid var(--line) }
 .privacy-help dl { margin: 0; font-size: 14px }
 .privacy-help dt { margin-top: 12px; font-weight: 600 }
@@ -102,7 +138,10 @@ small { color: var(--muted); font-size: 13px; font-weight: 400 }
   main { padding: 16px }
   h1 { font-size: 21px }
   fieldset { padding-inline: 14px }
-  .settings-tabs button { font-size: 14px }
+  .settings-tabs button { font-size: 13px; padding-inline: 1px }
+  #history-list .thread-line { display: grid; grid-template-columns: 1fr 1fr }
+  #history-list .thread-line code { text-align: right }
+  #history-list .command { grid-column: 1/-1 }
   .client { padding: 12px 14px }
   #client-detail { font-size: 13px }
 }

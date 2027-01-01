@@ -5,6 +5,7 @@ import path from 'node:path'
 import {digest,findRollout,readHandoff} from './handoff.mjs'
 import {isStopped} from './stop.mjs'
 import {manualFailures} from './usage.mjs'
+import {inScope} from './config.mjs'
 
 export async function manualCandidates(home,usage,settings,now=Date.now()) {
   if (!settings.enabled || !settings.providers.size ||
@@ -19,7 +20,8 @@ export async function manualCandidates(home,usage,settings,now=Date.now()) {
       const file=await findRollout(home,id,target==='codexhost' && settings.desktop?'desktop':target)
       if (!file) continue
       const result=await readHandoff(home,file,{...request,desktop:settings.desktop})
-      if (!result || result.goal.triggered || result.goal.updated || result.goal.status && result.goal.status!=='complete') continue
+      if (!result || !inScope(settings.preferences, {...result, compact:request.compact}) ||
+          result.goal.triggered || result.goal.updated || result.goal.status && result.goal.status!=='complete') continue
       const {turn,brief,surface:client}=result
       const key=digest(JSON.stringify([id,turn.turn_id,ended,provider,client,turn.model,brief.cwd]))
       const project=encodeURIComponent(Array.from(path.basename(brief.cwd)).slice(0,48).join(''))

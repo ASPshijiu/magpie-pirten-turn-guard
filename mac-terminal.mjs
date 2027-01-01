@@ -4,7 +4,7 @@ import { spawn } from 'node:child_process'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { branchPrompt, isModelRoute, promptFor } from './handoff.mjs'
+import { branchPrompt, briefPrompt, isModelRoute, sessionId } from './handoff.mjs'
 
 const macHelper = fileURLToPath(new URL('./same_tab_macos.py', import.meta.url))
 
@@ -46,20 +46,20 @@ function validateLaunchProfile(turn, brief) {
 }
 
 function helperArgs(turn, brief, file, askBranch) {
-  const args = ['-I', '-B', macHelper, file, turn.model, promptFor(brief.source, file)]
+  const args = ['-I', '-B', macHelper, file, turn.model, briefPrompt(brief, file).replace(/[\r\n]+/g, ' ')]
   if (askBranch) args.push(branchPrompt)
   return args
 }
 
 function codexArgs(turn, brief, file, codex, { includePrompt = true } = {}) {
-  const { cwd, source } = brief
+  const { cwd } = brief
   const sandbox = validateLaunchProfile(turn, brief)
   const args = [...codex, '-C', cwd, '-m', turn.model, '-c', 'model_provider=magpie']
   // Keep CLI defaults for unrestricted sessions. Never elevate a more restricted session.
   if (sandbox !== 'danger-full-access') args.push('-s', sandbox)
   if (turn.approval_policy === 'on-request') args.push('-a', 'on-request')
   if (/^[a-z-]+$/.test(turn.effort || '')) args.push('-c', 'model_reasoning_effort=' + turn.effort)
-  if (includePrompt) args.push(promptFor(source, file))
+  if (includePrompt) args.push(briefPrompt(brief, file).replace(/[\r\n]+/g, ' '))
   if (args.some(arg => /[\r\n\0]/.test(arg))) throw new Error('unsupported-path')
   return args
 }
@@ -220,6 +220,17 @@ export async function openMacTerminal(turn, brief, file, askBranch = false, opti
   }
 
   // Default macOS Terminal.app launch via a private self-deleting .command launcher.
+  return openLauncher(brief.cwd, file, argv)
+}
+
+export async function openMacResume(command, cwd, thread, file) {
+  if (!sessionId.test(thread) || !command?.length || !path.isAbsolute(cwd) ||
+      [cwd, ...command].some(value => /[\r\n\0]/.test(value))) return false
+  await openLauncher(cwd, file, [...command, 'resume', thread])
+  return true
+}
+
+async function openLauncher(cwd, file, argv) {
   // Uses LaunchServices (`open -a Terminal`) so zero AppleScript or Accessibility
   // permissions are required and UTF-8 / quotes in cwd or prompt are never mangled.
   const launcher = path.join(path.dirname(file), 'launch.command')
@@ -231,7 +242,7 @@ export async function openMacTerminal(turn, brief, file, askBranch = false, opti
     `export PATH=${shellQuote(extraPath)}:"$PATH"`,
     `export CODEX_HOME=${shellQuote(codexHome)}`,
     "printf '\\033]0;Pirten百轮守护\\007'",
-    `cd -- ${shellQuote(brief.cwd)} || exit 1`,
+    `cd -- ${shellQuote(cwd)} || exit 1`,
     `exec ${argv.map(shellQuote).join(' ')}`
   ].join('\n') + '\n'
   await writeFile(launcher, script, { mode: 0o700, flag: 'wx' })

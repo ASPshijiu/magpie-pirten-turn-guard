@@ -4,8 +4,9 @@ import path from 'node:path'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import * as zlib from 'node:zlib'
-import { findRollout, promptFor, readHandoff, surfaceFile } from '../handoff.mjs'
+import { configuredPrompt, findRollout, promptFor, readHandoff, surfaceFile } from '../handoff.mjs'
 import { transfer } from '../launch.mjs'
+import { continuation, defaultChildPrompt, defaultPrompt, renderTemplate } from '../config.mjs'
 import { handoffStarted, successorFor } from '../successor.mjs'
 
 // No Codex process, desktop app, console or network is used here.
@@ -457,6 +458,46 @@ test('a fork of a successor keeps its window and the chain of requirements', asy
 })
 
 const picture = (n, size = 8) => 'data:image/png;base64,' + String(n).padStart(size, 'A')
+
+test('editor, package and runtime agree on defaults including literal backslashes and braces', async () => {
+  const manifest = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'))
+  const html = await readFile(new URL('../page/index.html', import.meta.url), 'utf8')
+  assert.deepEqual(continuation(manifest.magpie.options), continuation())
+  assert.ok(html.includes('>' + defaultPrompt + '</textarea>'))
+  assert.ok(html.includes('>' + defaultChildPrompt + '</textarea>'))
+  assert.equal(continuation({handoffPrompt:'   '}).prompt, defaultPrompt)
+  assert.equal(continuation({subagentPrompt:'\0'}).childPrompt, defaultChildPrompt)
+  assert.equal(renderTemplate('{cwd} {provider} {unknown}', {cwd:'D:\\{provider}\\$&', provider:'local'}),
+    'D:\\{provider}\\$& local {unknown}')
+  assert.equal(configuredPrompt(id, 'b.json', '继续'), '【Pirten 自动接续 ' + id + '】请用 UTF-8 读取「b.json」。\n继续')
+})
+
+test('configurable summary size keeps only the chosen requirements, progress, paths and images', async t => {
+  const root = await home(t)
+  const file = rollout(root, id)
+  await save(file, [meta(root, id), started('turn'), contextOf(root, 'turn'), settings(root, id),
+    said('原要求', undefined, [picture(1)]), said('较早修正'), said('最新修正', undefined, [picture(2)]),
+    message('assistant', [{type:'output_text',text:'进度'}], undefined, {phase:'commentary'}),
+    record('response_item', {type:'custom_tool_call', name:'apply_patch', call_id:'a', input:'*** Update File: pay.java'}),
+    event('item_completed', {turn_id:'turn', item:{type:'CommandExecution', exit_code:1}}),
+    completed('turn', limit)])
+  const preferences = continuation({userMessages:2, progressMessages:0, fileCount:0, imageCount:0, includeTools:false})
+  const {brief, turn} = await readHandoff(root, file, request(id, {preferences}))
+  assert.deepEqual(brief.user.map(item => item.text), ['原要求','最新修正'])
+  assert.equal(brief.omittedMessages, 1)
+  assert.equal(brief.omittedImages, 2)
+  assert.equal(turn.attachments, undefined)
+  assert.deepEqual(brief.progress, [])
+  assert.deepEqual(brief.files, [])
+  assert.equal(brief.lastTool, undefined)
+  assert.equal(brief.lastCommand, undefined)
+  const single = await readHandoff(root, file, request(id, {preferences:continuation({userMessages:1})}))
+  assert.deepEqual(single.brief.user.map(item => item.text), ['最新修正'])
+  assert.deepEqual(single.turn.attachments.map(image => image.url), [picture(2)])
+  assert.equal(single.brief.lastCommand.exitCode, 1)
+  assert.equal(single.brief.progress[0].text, '进度')
+  assert.deepEqual(single.brief.files, ['pay.java'])
+})
 
 test('pictures of the kept messages go with the handoff, capped, and on to the next one', async t => {
   const root = await home(t)

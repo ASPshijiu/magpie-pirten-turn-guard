@@ -1,16 +1,18 @@
 // Continue subagents that a supplier rejected. Codex accepts no input for a
 // subagent thread, so one visible message is queued on the root conversation,
 // or on the thread that continued it, and that agent starts new subagents.
-// Nothing is typed and no model is called here: the message runs once a Codex
-// window has that conversation open.
+// No keyboard input. A plugin-owned background continuation may reopen its
+// own queue after its standalone server exits.
 import { createReadStream } from 'node:fs'
 import { mkdir, readdir, readFile, rename, rm, stat, utimes, writeFile } from 'node:fs/promises'
 import { createInterface } from 'node:readline'
 import path from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
-import { childNotice, findRollout, isLocalCodexUsage, isModelRoute, threadLines, threadSurface,
+import { childNotice, findRollout, handoffTag, isLocalCodexUsage, isModelRoute, limitType, threadLines, threadSurface,
   unsafeFailure, userText } from './handoff.mjs'
 import { appServer, handoffStarted, openDesktopThread } from './successor.mjs'
+import { indexedThreads, parentOf, recentChildren } from './threads.mjs'
+import { continuation, defaultChildPrompt, inScope, renderTemplate } from './config.mjs'
 import { notifyHostParent } from './codexhost.mjs'
 import { notifyBelayParent } from './belay.mjs'
 
@@ -38,7 +40,8 @@ export function childCandidate(row, now, provider, maxAge = 60_000, includeGuard
   const ended = startedAt + Number(row.ms)
   if (!Number.isFinite(ended) || ended < startedAt || Math.abs(now - ended) > maxAge) return
   // The usage row only names the root conversation, not the subagent thread.
-  return {id: row.session, provider, model, startedAt, ended, child: true,
+  const trigger = limitType(row.err)
+  return {id: row.session, provider, model, startedAt, ended, child: true, ...(trigger && {trigger}),
     ...(mac ? {target:mac.target,desktopOnly:!isModelRoute(model) || row.agent==='pirten_guard'} : {})}
 }
 
@@ -76,6 +79,7 @@ async function scan(home, file) {
     if (record.type === 'turn_context') seen.turn = item
     else if (record.type === 'token_usage_record') seen.replies++
     else if (record.type === 'event_msg') {
+      if (item.type === 'thread_settings_applied' && item.thread_id === seen.meta?.id) seen.applied = item.thread_settings
       if (item.type === 'task_started') {
         seen.running = item.turn_id
         seen.aborted = false
@@ -87,7 +91,7 @@ async function scan(home, file) {
       if (item.type === 'task_complete') {
         seen.running = undefined
         seen.aborted = false
-        seen.end = {at, error: Boolean(item.error), turn: item.turn_id, unsafe: unsafeFailure(item.error?.message)}
+        seen.end = {at, error: Boolean(item.error), turn: item.turn_id, trigger: limitType(item.error?.message), unsafe: unsafeFailure(item.error?.message)}
       }
       const done = item.type === 'item_completed' && item.item
       if (done?.type === 'CollabAgentToolCall' && done.tool === 'spawn_agent') {
@@ -143,31 +147,54 @@ async function writerLock(home, thread) {
 const turning = async (home, seen, owner) => Boolean(seen?.running) && await writerLock(home, owner) !== 'left'
 
 // Every subagent under this root whose last turn failed with the rejected request.
-export async function failedChildren(home, request) {
-  const found = [], queue = [{thread: request.id, depth: 0}], visited = new Set()
+export async function failedChildren(home, request, index = indexedThreads) {
+  const preferences = request.preferences || continuation()
+  const found = [], visited = new Set()
+  const queue = request.hint ? [{thread: request.hint.thread, depth: 1, hinted: true}] : [{thread: request.id, depth: 0}]
+  const indexed = new Map()
+  // The parent may lack a spawn event after a restart. Only the child's
+  // own rollout can confirm its identity, root, model and failed turn.
+  const rows = request.hint ? [] : await index(home, 0, true).catch(() => [])
+  for (const row of rows) {
+    const parent = parentOf(row)
+    if (!parent || !threadId.test(row.id)) continue
+    if (!indexed.has(parent)) indexed.set(parent, [])
+    indexed.get(parent).push(row.id)
+  }
   while (queue.length) {
-    const {thread, depth} = queue.shift()
-    if (depth > 3 || visited.has(thread)) continue
+    const {thread, depth, hinted} = queue.shift()
+    if (visited.has(thread)) continue
     visited.add(thread)
     const seen = await open(home, thread)
     if (!seen) continue
-    for (const child of seen.spawns) queue.push({thread: child, depth: depth + 1})
-    if (!depth || seen.meta?.thread_source !== 'subagent' || seen.meta.id !== thread) continue
-    // A fork's history also lists the subagents of the thread it came from.
-    if (seen.meta.session_id && seen.meta.session_id !== request.id) continue
+    if (depth && (seen.meta?.thread_source !== 'subagent' || seen.meta.id !== thread ||
+        (seen.meta.model_provider !== 'magpie' && !(request.target && seen.meta.model_provider === 'openai')) ||
+        ((hinted || seen.meta.session_id) && seen.meta.session_id !== request.id))) continue
+    if (request.hint && seen.end?.turn !== request.hint.turn) continue
+    if (!request.hint) for (const child of seen.spawns) queue.push({thread: child, depth: depth + 1})
+    for (const child of indexed.get(thread) || []) queue.push({thread: child, depth: depth + 1, hinted: true})
+    if (!depth) {
+      for (const child of recentChildren(request)) queue.push({thread: child, depth: 1, hinted: true})
+      continue
+    }
     if (!seen.end?.error || seen.running || Math.abs(seen.end.at - request.ended) > 10_000) continue
+    if (seen.end.at < request.startedAt || (!request.compact && seen.end.turn && seen.turn?.turn_id !== seen.end.turn)) continue
     if (request.target && (seen.end.unsafe || seen.end.turn!==seen.turn?.turn_id)) continue
     if (seen.turn?.model !== request.model && !(request.target && request.model===request.provider+'/'+seen.turn?.model)) continue
+    const trigger = request.trigger || seen.end.trigger || 'other'
+    if (!inScope(preferences, {child: true, trigger})) continue
     // A rejected idle review is not an interrupted task.
     if (reviewPrompt.test(seen.users.at(-1)?.text || '')) continue
     const spawn = seen.meta.source?.subagent?.thread_spawn
-    found.push({child: thread, root: request.id, parent: spawn?.parent_thread_id || request.id, depth,
+    if (hinted && !threadId.test(spawn?.parent_thread_id)) continue
+    found.push({child: thread, root: request.id, parent: spawn?.parent_thread_id || request.id, depth: spawn?.depth || depth, trigger,
       nickname: spawn?.agent_nickname || spawn?.agent_path || thread.slice(0, 8), role: spawn?.agent_role,
       spawnedAt: Date.parse(seen.meta.timestamp) || 0, stoppedAt: seen.end.at, replies: seen.replies,
       cwd: seen.turn?.cwd || seen.meta.cwd, model: seen.turn?.model,
       task: seen.sealed ? [] : seen.users.filter(user => !childNotice.test(user.text))
-        .map(user => clip(user.text, 16000)).slice(-6),
-      progress: seen.progress.slice(-12), files: [...seen.files].slice(0, 80), lastCommand: seen.lastCommand})
+        .slice(-preferences.childUsers).map(user => clip(user.text, 16000)),
+      progress: preferences.progress ? seen.progress.slice(-preferences.progress) : [],
+      files: [...seen.files].slice(0, preferences.files), ...(preferences.tools && {lastCommand: seen.lastCommand})})
   }
   return found
 }
@@ -194,6 +221,24 @@ async function records(home) {
     if (record) found.push({...record, touched})
   }
   return found
+}
+
+// A queued child notice may outlive the usage cursor. Never reconstruct a
+// request from a brief or from a record cancelled by the user.
+export async function recoverSubagents(home, providers, resumedAt = 0, now = Date.now()) {
+  const requests = new Map()
+  for (const record of await records(home)) {
+    const {root, child, provider, model, startedAt, ended, status} = record
+    if (!unfinished.has(status) || !threadId.test(root) || !threadId.test(child) || child === root ||
+        !providers.has(provider) || !isModelRoute(model) || !Number.isFinite(startedAt) || !Number.isFinite(ended) ||
+        startedAt > ended || ended <= resumedAt || ended > now + 60_000 ||
+        (status === 'pending' && now - ended > 7 * 86400_000)) continue
+    const key = [root, provider, model, ended].join(':')
+    const hint = threadId.test(record.hint?.turn) ? {thread: child, turn: record.hint.turn} : undefined
+    requests.set(key, {id: root, model, provider, startedAt, ended, trigger: record.trigger, compact: record.compact, hint,
+      child: true, retry: 1, late: now - ended > 300_000})
+  }
+  return [...requests.values()]
 }
 
 // A reader, or a host that starts after a crash, never sees half a file.
@@ -278,7 +323,7 @@ async function take(home, child, request) {
   const record = {child: child.child, root: child.root, parent: child.parent, nickname: child.nickname,
     provider: request.provider, model: request.model, startedAt: request.startedAt, ended: request.ended,
     stoppedAt: child.stoppedAt, spawnedAt: child.spawnedAt, replies: child.replies, owner: process.pid,
-    status: 'pending'}
+    trigger: child.trigger, compact: request.compact, hint: request.hint, status: 'pending'}
   const file = recordFile(home, child.child)
   try {
     await writeFile(file, JSON.stringify(record), {flag: 'wx', mode: 0o600})
@@ -337,7 +382,9 @@ const createdAt = id => parseInt(id.replaceAll('-', '').slice(0, 12), 16)
 // limit continuation created. `wait` means that continuation is not ready.
 async function current(home, root, now) {
   let thread = root
-  for (let hop = 0; hop < 6; hop++) {
+  const visited = new Set()
+  while (!visited.has(thread)) {
+    visited.add(thread)
     const seen = await open(home, thread)
     if (!seen) return {}
     if (!seen.end?.error) return {thread, seen}
@@ -369,13 +416,15 @@ async function current(home, root, now) {
   return {thread, wait: true}
 }
 
-export const childPrompt = list => '【Pirten 子代理接续】这些子代理被供应商拒绝后中断：' +
-  list.map(item => '「' + item.nickname + '」见「' + item.file + '」').join('；') +
-  '。仍需要的任务请派新的子代理完成，让它用 UTF-8 读取对应文件了解任务和进度；文件里没有任务原文时，按你掌握的原任务交代。' +
-  '已经另派、已经做完或不再需要的直接说明，不要重做。保留已有修改，遵守原授权，避免重复提交、发送或部署。'
+export function childPrompt(list, template = defaultChildPrompt) {
+  const children = list.map(item => '「' + item.nickname + '」见「' + item.file + '」').join('；')
+  const reference = template.includes('{children}') ? '' : children + '。\n'
+  return '【Pirten 子代理接续】' + reference + renderTemplate(template, {children, count: list.length,
+    source: list[0]?.root, provider: list[0]?.provider, model: [...new Set(list.map(item => item.model))].join('、')})
+}
 
-const prompt = (home, list) => [{type: 'text', text_elements: [],
-  text: childPrompt(list.map(record => ({...record, file: briefFile(home, record.child)})))}]
+const prompt = (home, list, template) => [{type: 'text', text_elements: [],
+  text: childPrompt(list.map(record => ({...record, file: briefFile(home, record.child)})), template)}]
 // A notice names each of its subagents by their brief file.
 const names = (text, record) => childNotice.test(text || '') && text.includes(record.child)
 const about = (entry, record) => names(entry.input?.[0]?.text, record)
@@ -446,7 +495,7 @@ export async function withdrawSubagents(home, codex, keep = () => false, start =
   const queued = []
   for (const record of await records(home)) {
     // 'cancelling' is a withdrawal that an earlier attempt could not finish.
-    if (record.status !== 'cancelling' && (!unfinished.has(record.status) || keep(record.provider))) continue
+    if (record.status !== 'cancelling' && (!unfinished.has(record.status) || keep(record.provider, record))) continue
     const thread = record.thread || record.attempt?.thread
     if (!thread) await update(home, record, {status: 'cancelled'})
     else {
@@ -488,7 +537,8 @@ async function post(home, request, claims, options, sent, limited) {
   const root = request.id
   // Released failures of the same supplier that are still recent come along.
   const waiting = async () => (await records(home)).filter(record => record.root === root && record.status === 'pending' &&
-    (record.owner === process.pid || (record.provider === request.provider && !holder(home, record) &&
+    record.provider === request.provider && inScope(request.preferences, record) &&
+    (record.owner === process.pid || (!holder(home, record) &&
       Date.now() - record.touched < patience)))
   const own = list => list.map(record => record.child).filter(child => claims.has(child))
   const deadline = now() + patience
@@ -537,7 +587,11 @@ async function post(home, request, claims, options, sent, limited) {
   let surface = await threadSurface(home, meta, target.thread, Boolean(options.mac))
   const changed = seen => !seen || seen.running || !seen.end || seen.end.error || seen.end.turn !== end?.turn ||
     seen.turn?.turn_id !== turn?.turn_id || seen.users.some(user => user.at > seen.end.at)
-  if (options.mac) {
+  if (options.mac && surface === 'cli') {
+    if (request.target !== 'codexhost' || request.desktopOnly || meta.model_provider !== 'magpie' ||
+        changed(target.seen) || !turn?.turn_id || end.turn !== turn.turn_id || turn.cwd !== meta.cwd ||
+        !path.isAbsolute(turn.cwd || '')) return close(home, list, 'parent-changed')
+  } else if (options.mac) {
     if (meta?.id !== target.thread || meta.source !== 'vscode' || (meta.thread_source && meta.thread_source !== 'user') ||
         !['openai', 'magpie'].includes(meta.model_provider) || changed(target.seen) || !turn?.turn_id || end.turn !== turn.turn_id ||
         typeof meta.cwd !== 'string' || !path.isAbsolute(meta.cwd) || turn.cwd !== meta.cwd || turn.approval_policy !== 'never' ||
@@ -556,7 +610,7 @@ async function post(home, request, claims, options, sent, limited) {
     await close(home, list, 'sending', attempt)
     let delivered = false
     try {
-      const text = prompt(home, list)[0].text
+      const text = prompt(home, list, request.preferences?.childPrompt)[0].text
       delivered = surface === 'belay'
         ? await notifyBelayParent(target.thread, turn, text, current, options.belayConnect)
         : await notifyHostParent(home, target.thread, turn, text, current, options.connect, options.run)
@@ -597,10 +651,11 @@ async function post(home, request, claims, options, sent, limited) {
         if (signal?.aborted || !await allowed()) return 'cancelled'
       }
       const attempt = {thread: target.thread, clientId: 'pirten-child-' + left[0].child, notified: now()}
+      if (signal?.aborted || !await allowed()) return close(home, left, 'cancelled')
       for (const record of left) await update(home, record, {attempt})
       for (const record of left) record.attempt = attempt
       await app.call('thread/queue/add', {threadId: target.thread, clientUserMessageId: attempt.clientId,
-        input: prompt(home, left)})
+        input: prompt(home, left, request.preferences?.childPrompt)})
       await queued(left, {...attempt, codex})
     }, start)
     if (skipped) return close(home, list.filter(record => !sent.has(record.child)), skipped)
@@ -616,6 +671,29 @@ async function post(home, request, claims, options, sent, limited) {
 const opened = new Map()
 const looked = new Map()
 const sentAs = (home, record) => [home, record.clientId, record.notified].join(' ')
+
+// A standalone handoff server exits just after its turn. A child notice
+// queued a few seconds later would otherwise wait for a window forever.
+// Only wake our own unattended successor, for exactly the outstanding item.
+async function wakeSuccessor(home, thread, seen, list, options) {
+  const turn = seen.turn
+  if (!options.wake || seen.meta?.originator !== 'pirten_guard' || seen.meta.id !== thread ||
+      seen.running || seen.aborted || !seen.end || seen.end.error || seen.end.turn !== turn?.turn_id ||
+      turn?.approval_policy !== 'never' || !turn.cwd || !isModelRoute(turn.model) ||
+      !await threadSurface(home, seen.meta, thread) || await writerLock(home, thread) === 'held') return
+  const last = seen.users.at(-1)?.text
+  if (!handoffTag.test(last) && !childNotice.test(last) && !/^【Pirten (?:接续恢复|原会话补充)】/.test(last)) return
+  const beforeResume = async app => {
+    const entries = await queue(app, thread)
+    if (entries.length !== 1 || entries[0].clientUserMessageId !== list[0].clientId ||
+        !list.every(record => about(entries[0], record))) return false
+    const reply = await app.call('thread/turns/list', {threadId: thread, limit: 1, sortDirection: 'desc'})
+    const latest = reply.data[0]
+    return latest?.id === turn.turn_id && latest.status === 'completed' && !latest.error &&
+      !options.signal?.aborted && await options.allowed() && await writerLock(home, thread) !== 'held'
+  }
+  return options.wake(home, {thread, cwd: turn.cwd, turn: {...turn, applied: seen.applied}, beforeResume})
+}
 
 // See one thread's queued message through to the conversation.
 async function follow(home, thread, list, options, justSent) {
@@ -644,7 +722,10 @@ async function follow(home, thread, list, options, justSent) {
   // Codex does not run its queue after a stopped turn, so there is nothing to
   // open until the user sends a message there.
   if (!await delivered() && !seen.aborted) {
-    if (surface === 'desktop' && (justSent || await writerLock(home, thread) !== 'held')) {
+    if (await wakeSuccessor(home, thread, seen, waiting, options).catch(() => false)) {
+      await poll(10)
+    } else if (options.deliveryMode !== 'background' && surface === 'desktop' &&
+        (justSent || await writerLock(home, thread) !== 'held')) {
       // The desktop app runs the queue once it shows the thread. A later check
       // leaves alone a thread that is already loaded: it runs when idle.
       const link = sentAs(home, waiting[0])
@@ -714,12 +795,15 @@ async function deliver(home, request, claims, options) {
 }
 
 export async function continueSubagents(home, request, options = {}) {
+  if (!inScope(request.preferences, request)) return 'out-of-scope'
   const settings = {pause: sleep, now: Date.now, start: appServer, desktop: openDesktopThread,
     allowed: async () => true, ...options}
   // Failures already claimed for this request. A subagent since given more work
   // no longer lists as failed, but its message may still be on the way.
   const earlier = async () => (await records(home)).filter(record => record.root === request.id &&
-    record.provider === request.provider && unfinished.has(record.status) &&
+    (!request.hint || record.child === request.hint.thread) &&
+    record.provider === request.provider && record.model === request.model && inScope(request.preferences, record) &&
+    unfinished.has(record.status) &&
     Math.abs(record.stoppedAt - request.ended) <= 10_000)
   let children = await failedChildren(home, request)
   let known = await earlier()
