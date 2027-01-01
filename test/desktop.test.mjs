@@ -18,8 +18,12 @@ const usage={t:date,ms:0,ep:'/backend-api/codex/responses',status:400,upstream_s
 const request={...candidate(usage,+date,'pirten','codexhost'),desktop:true}
 const mac={desktop:true,belay:true,children:true}
 const row={...usage,err:''}
-test('80 轮上限在三种 Mac 客户端均属于明确限额，保留新开会话指令校验',async t=>{
-  const failure='pirten: 当前会话已达 80 轮上限，请新开会话继续。上限按历史助手轮数计算，工具调用也可能增加轮数。'
+for (const failure of [
+  '当前会话已达 80 轮上限，请新开会话继续。',
+  '当前会话已达 80 轮上限，建议整理交接摘要后在新会话中继续。',
+  '本会话累计调用已达 95 次上限，请新开会话继续。'
+])
+test(failure + '三种 Mac 客户端均核对上限和新开会话指令',async t=>{
   for(const [originator,target,surface] of [['Codex Desktop','codexhost','desktop'],['codexhost_identity_reader','codexhost','codexhost'],['belay','belay','belay']]) {
     const {home,file,log}=await fixture(t,{originator})
     const event={...usage,agent:target==='belay'?'belay':'codex',err:failure}
@@ -31,6 +35,34 @@ test('80 轮上限在三种 Mac 客户端均属于明确限额，保留新开会
     await writeFile(file,log.replace(err,'当前会话已达 80 轮上限，等待用户确认'))
     assert.equal(await readHandoff(home,file,{...r,desktop:true}),undefined)
   }
+})
+
+test('Mac 主会话从网关成功记录提前接续，桌面端复查最新一轮和排队消息', async t=>{
+  const {home,file,log}=await fixture(t)
+  const found=[],gateway=path.join(home,'usage.jsonl')
+  const poll=monitor(gateway,r=>found.push(r),undefined,undefined,home,{durable:true,mac})
+  await poll(+date,'pirten')
+  const rows=Array.from({length:56},(_,i)=>JSON.stringify({...usage,err:undefined,status:200,upstream_status:200,response_id:'r'+i}))
+  await writeFile(gateway,rows.join('\n')+'\n')
+  const beforeComplete=log.trimEnd().split('\n').slice(0,-1).join('\n')+'\n'
+  await writeFile(file,beforeComplete+
+    rows.map((_,i)=>line('token_usage_record',{thread_id:id,turn_id:'old',response_id:'r'+i})).join('')+
+    line('event_msg',{type:'task_complete',turn_id:'old'}))
+  await poll(+date,'pirten')
+  assert.equal(found.length,1)
+  assert.equal(found[0].target,'codexhost')
+  const seen=[]
+  const server=async(_cmd,_env,run)=>run({call:async method=>{
+    seen.push(method)
+    if (method==='thread/read') return {thread:{id,source:'vscode',originator:'Codex Desktop',
+      modelProvider:'openai',threadSource:'user',cwd:home,model,path:file}}
+    if (method==='thread/turns/list') return {data:[{id:'old',status:'completed'}]}
+    if (method==='thread/queue/list') return {data:[{id:'new-user-message'}]}
+    assert.fail(method)
+  }})
+  const client=createMacDesktop(home,{codex:['test'],server})
+  assert.equal(await transfer(home,{...found[0],desktop:true,macDesktop:client}),'desktop-source-changed')
+  assert.deepEqual(seen,['thread/read','thread/turns/list','thread/queue/list'])
 })
 
 test('Mac 游标在重载后恢复两种路径的主任务和子任务，不保存报错正文，完成后不重放',async t=>{

@@ -3,7 +3,7 @@
   "version": "1.8.10-codexhost.7",
   "private": true,
   "type": "module",
-  "description": "Pirten百轮守护 · 支持 macOS 和 Windows 的 Codex CLI、Codex 桌面端，以及 Mac 版 CodexHost 与 Belay。",
+  "description": "Pirten百轮守护 · 在 Windows 和 macOS 上为 Codex CLI 和桌面端提前交接或在上游 HTTP 400 后接续任务，Mac 另支持 CodexHost 和 Belay。",
   "keywords": [
     "codexhost",
     "belay",
@@ -58,12 +58,13 @@
     "page/customize.js",
     "page/history.js",
     "group.mjs",
-    "monitor.mjs"
+    "monitor.mjs",
+    "preempt.mjs"
   ],
   "magpie": {
     "name": "Pirten百轮守护 · CodexHost",
     "summary": {
-      "zh": "在 Codex 桌面端和终端接续普通对话。Mac 还支持 CodexHost、Belay 自动删除和关闭后同步归档。",
+      "zh": "接续 Codex、CodexHost 群聊和 Belay 任务。支持 100 轮预警、提前接续、响应核对和自动归档。",
       "en": "Continue Codex desktop and CLI sessions on Mac and Windows. Also supports CodexHost and Belay on Mac."
     },
     "hooks": "./pirten.hooks.mjs",
@@ -115,6 +116,9 @@
         "other"
       ],
       "includeCompaction": true,
+      "preemptEnabled": true,
+      "preemptRounds": 56,
+      "preemptCalls": 67,
       "handoffPrompt": "",
       "subagentPrompt": "",
       "userMessages": 24,
@@ -131,7 +135,7 @@
         "zh": "Pirten百轮守护 · CodexHost",
         "zh-TW": "Pirten百輪守護 · CodexHost"
       },
-      "file": "page/index.html"
+      "file": "page/providers.html"
     }
   },
   "scripts": {
@@ -146,7 +150,7 @@
     "test:idle-history": "python3 -B test/idle-history.local.py",
     "test:terminal:macos": "python3 -B test/test_same_tab_macos.py"
   },
-  "upstreamVersion": "1.14.0",
+  "upstreamVersion": "1.15.2",
   "license": "MIT",
   "bin": {
     "codex-guard": "./bin/codex-guard"

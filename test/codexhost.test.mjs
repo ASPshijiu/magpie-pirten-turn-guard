@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { appendFile, mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
-import { branchPrompt, candidate, cleanupReadBrief, promptFor } from '../handoff.mjs'
+import { branchPrompt, candidate, cleanupReadBrief, digest, promptFor } from '../handoff.mjs'
 import { createGuard, followUsage } from '../pirten.hooks.mjs'
 import { transfer } from '../launch.mjs'
 
@@ -404,10 +404,24 @@ async function hostFixture(t, changes = {}) {
   }
   const invoke = async (askBranch=false,onHandoff) => {
     const { launchCodexHost } = await import('../codexhost.mjs')
-    return transfer(home,{...request,askBranch,onHandoff,manualTurn:changes.manualTurn,followHost:changes.followHost},(...args) => launchCodexHost(...args,run),changes.connect)
+    return transfer(home,{...request,...changes.request,askBranch,onHandoff,manualTurn:changes.manualTurn,followHost:changes.followHost},(...args) => launchCodexHost(...args,run),changes.connect)
   }
   return {...data,calls,invoke}
 }
+
+test('CodexHost 提前接续只在同一轮完成且用户没有排队消息时运行', async t=>{
+  for (const queued of [true,false]) {
+    const {invoke,calls,file,log}=await hostFixture(t,{
+      request:{turn:'t1',startedAt:+date,trigger:'turn',limit:true,preemptive:{rounds:56,calls:56,response:digest('last')}},
+      source:{status:'completed',turn:{turnId:'t1',status:'completed'}},
+      connect:async()=>({queueEmpty:async()=>!queued,getGoal:async()=>null})
+    })
+    await writeFile(file,log+event('token_usage_record',{thread_id:id,turn_id:'t1',response_id:'last'})+
+      event('event_msg',{type:'task_complete',turn_id:'t1'}))
+    assert.equal(await invoke(),queued?'session-changed':'codexhost-started')
+    assert.equal(calls.filter(c=>c[0]==='delegate').length,queued?0:1)
+  }
+})
 
 test('CodexHost 在交接消息确认后才跳转，导航故障不重复发送也不丢失归档回执',async t=>{
   for(const mode of ['no-branch','success','uncertain','branch-failed','send-failed','navigation-failed']) {
@@ -1368,4 +1382,14 @@ test('群聊常驻监听收到100轮上限才接续，两次重载不重复重�
   await ready(()=>stat(ticket).then(()=>false,err=>err.code==='ENOENT'))
   assert.equal(f.calls.filter(a=>a[0]==='delegate').length,1)
   assert.equal(f.rebinds().length,1);assert.deepEqual(f.archived,[source])
+})
+
+test('群聊即使符合独立主会话提前接续条件，也不会因成功响应换人',async t=>{
+  const f=await roomFixture(t),source=f.uid(1),file=f.file(source)
+  const token=event('token_usage_record',{thread_id:source,turn_id:'t1',response_id:'last'})
+  await writeFile(file,(await readFile(file,'utf8')).replace(stop(limit),token+event('event_msg',{type:'task_complete',turn_id:'t1'})))
+  const previous=f.states.get(source)
+  f.states.set(source,{...previous,status:'completed',turn:{turnId:'t1',status:'completed'}})
+  const status=await f.launch(0,{turn:'t1',startedAt:+date,trigger:'turn',limit:true,preemptive:{rounds:99,calls:99,response:digest('last')}})
+  assert.equal(status,'skipped');assert.deepEqual(f.rebinds(),[]);assert.ok(!f.calls.some(a=>a[0]==='delegate'))
 })

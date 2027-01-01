@@ -12,7 +12,7 @@ function createHistoryPanel(save) {
     'same-tab': 'App Server · 原标签页', forwarded: 'App Server · 已转交',
     'needs-open': 'App Server · 等待打开', resumed: '已接续'
   }
-  const clients = {cli: '独立终端', shared: '共用终端', desktop: '桌面端', exec: 'codex exec'}
+  const clients = {cli: '独立终端', shared: '共用终端', desktop: '桌面端', exec: 'codex exec', belay: 'Belay', codexhost: 'CodexHost'}
   const date = at => new Date(at).toLocaleString('zh-CN', {hour12:false})
   let rows = [], limit = 12, port, canView = false, previous
   function element(tag, text, className) {
@@ -70,7 +70,7 @@ function createHistoryPanel(save) {
     for (const [index, row] of rows.entries()) {
       const route = routes[row.via] || (row.confirmed ? '已接续' : '已创建')
       const client = clients[row.surface]
-      const title = [row.current && '当前会话', client && !route.includes(client) && client, route].filter(Boolean).join(' · ')
+      const title = [row.current && '当前会话', row.preemptive && '提前接续', client && !route.includes(client) && client, route].filter(Boolean).join(' · ')
       const time = date(row.at)
       if (![title, row.source, row.thread, time].join(' ').toLowerCase().includes(query)) continue
       if (++found > limit) continue
@@ -116,8 +116,8 @@ function createHistoryPanel(save) {
       port = data?.history?.port
       canView = current && viewer.checked && Number.isInteger(port) && port > 0 && port <= 65535 && typeof magpie.open === 'function'
       // Rotating short-lived links must not steal focus from a command.
-      const key = JSON.stringify([canView, viewer.checked, rows.map(({source, thread, at, via, surface, confirmed, current, length}) =>
-        [source, thread, at, via, surface, confirmed, current, length])])
+      const key = JSON.stringify([canView, viewer.checked, rows.map(({source, thread, at, via, surface, confirmed, current, length, preemptive}) =>
+        [source, thread, at, via, surface, confirmed, current, length, preemptive])])
       if (key === previous) return
       previous = key
       render()

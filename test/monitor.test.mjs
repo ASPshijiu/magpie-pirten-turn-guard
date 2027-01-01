@@ -30,7 +30,8 @@ async function fixture(t){
 test('轮数按同一会话和供应商的响应去重，预警不依赖本地轮数触发接续',async t=>{
   const {usage,read}=await fixture(t)
   await appendFile(usage,Array.from({length:74},(_,i)=>sample(i+1)).join('')+sample(76,{kind:'compact'})+
-    sample(77,{provider:'other'})+sample(78,{status:503})+sample(79,{client_ip:'192.0.2.1'})+sample(80,{out:0}))
+    sample(77,{provider:'other'})+sample(78,{status:503})+sample(79,{client_ip:'192.0.2.1'})+sample(80,{out:0})+
+    sample(81,{thread_id:id.slice(0,-1)+'e'})+sample(82,{stop:'failed'})+sample(83,{err_type:'canceled'}))
   const [normal]=await read();assert.equal(normal.rounds,74);assert.equal(normal.peak,9900);assert.equal(normal.level,'normal')
   await appendFile(usage,sample(75).trimEnd());assert.equal((await read())[0].rounds,74)
   await appendFile(usage,'\n');assert.equal((await read())[0].level,'warning')

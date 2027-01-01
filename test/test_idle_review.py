@@ -574,7 +574,7 @@ class IdleReview(unittest.TestCase):
             review.direct_review(rpc, target, "review", Mock(), False, file)
 
     def test_shortfall_near_the_call_limit_is_not_reported_complete(self):
-        for replies, questions, status in ((90, 1, "due"), (91, 1, "near-limit"), (99, 1, "near-limit"),
+        for replies, questions, status in ((80, 1, "due"), (90, 1, "due"), (91, 1, "near-limit"), (99, 1, "near-limit"),
                                            (91, 2, "complete"), (100, 1, "limit")):
             target = analyze(CHILD, *history(CHILD, replies, questions))
             self.assertEqual(review.review_status(target, {"state": "completed"}, self.settings, TIME + review.IDLE),

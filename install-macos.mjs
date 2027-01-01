@@ -77,7 +77,7 @@ const addedModules = new Set([
   'mac-terminal.mjs', 'same_tab_macos.py', 'bin/codex-guard', 'codexhost-follow/manifest.json',
   'codexhost-follow/follow.mjs', 'config.mjs', 'logs.mjs', 'threads.mjs',
   'review.mjs', 'review.worker.mjs', 'history.mjs', 'reader.html',
-  'reader.js', 'page/customize.js', 'page/history.js', 'group.mjs', 'monitor.mjs',
+  'reader.js', 'page/customize.js', 'page/history.js', 'group.mjs', 'monitor.mjs', 'preempt.mjs',
 ])
 
 async function upgradeKnownBuild(pkg) {

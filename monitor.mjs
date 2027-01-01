@@ -15,6 +15,7 @@ const progressEvents=new Set(['agent_message','agent_reasoning','user_message','
 function observe(sessions,row,settings,now){
   const target=row.agent==='belay'?'belay':'codexhost'
   if (!settings.providers.has(row.provider) || row.kind || row.status!==200 || row.upstream_status!==200 ||
+      row.err_type || row.stop && row.stop!=='completed' || row.thread_id && row.thread_id!==row.session ||
       !count(row.out) || !endpoints.has(row.ep?.split(' → ')[0]) || target==='belay' && !settings.belay ||
       !isLocalCodexUsage(row,target,true)) return
   const response=row.response_id || row.rid
