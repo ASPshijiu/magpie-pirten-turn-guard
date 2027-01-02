@@ -43,7 +43,8 @@ async function sameLocation(a,b) {
 async function identity(thread,id,cwd,proof) {
   return thread?.id===id && await sameLocation(thread.cwd,cwd) && thread.source==='vscode' &&
     (!thread.threadSource || thread.threadSource==='user') && !thread.parentThreadId && !thread.attachedToThreadId &&
-    (origins.has(thread.originator) || thread.originator==='orca_desktop' && proof.orcaSource && proof.orcaReader) &&
+    (origins.has(thread.originator) || thread.originator==='orca_desktop' &&
+      (proof.adopted===true || proof.orcaSource && proof.orcaReader)) &&
     thread.originator===proof.originator && thread.model===proof.model &&
     thread.modelProvider===proof.modelProvider && ['openai','magpie'].includes(proof.modelProvider)
 }
@@ -84,7 +85,7 @@ export function createDesktop(home,{codex=macCodex(),server=withServer,open=open
     if (!codex) return 'desktop-unavailable'
     const {turn,brief,modelProvider,originator}=result
     const {cwd,source}=brief
-    const proof={modelProvider,originator,model:turn.model,sourceFile:file,kind:options.kind}
+    const proof={modelProvider,originator,model:turn.model,sourceFile:file,kind:options.kind,...(result.desktopOwner && {adopted:true})}
     const check=rpc=>inspect(rpc,source,cwd,proof,turn.turn_id)
     const original=await use(check)
     if (!original || !await options.current()) return 'desktop-source-changed'
@@ -154,7 +155,7 @@ export function createDesktop(home,{codex=macCodex(),server=withServer,open=open
   // 复用接手线程时再次核对两端，绝不在读取状态时隐式加载待处理的消息。
   async function reuse(result,file,reader,action) {
     const {turn,brief:{source,cwd},modelProvider,originator}=result
-    const proof={sourceFile:file,kind:action.kind,modelProvider,originator,model:turn.model}
+    const proof={sourceFile:file,kind:action.kind,modelProvider,originator,model:turn.model,...(result.desktopOwner && {adopted:true})}
     if (!codex || !sessionId.test(reader) || reader===source) return false
     const link=JSON.parse(await readFile(surfaceFile(home,reader),'utf8'))
     if (link.source!==source || link.surface!=='desktop') return false
@@ -209,13 +210,15 @@ export function createDesktop(home,{codex=macCodex(),server=withServer,open=open
   async function archive(ticket,active) {
     const {source,reader,readerTurn,cwd,sourceTurn,desktop}=ticket
     const skip='desktop-archive-skipped'
-    const orca=desktop?.originator==='orca_desktop'
+    const orca=desktop?.originator==='orca_desktop' && !desktop.adopted
     let sent=false
     try {
       if (!codex || !active() || !ticket.archive || ticket.belay || ticket.goal || !sessionId.test(source) ||
           !sessionId.test(reader) || source===reader || !readerTurn || !sourceTurn || !desktop) return skip
       const receipt=JSON.parse(await readFile(path.join(handoffFolder(home,source,ticket.key),'launch.lock'),'utf8'))
       if (receipt.reader!==reader || receipt.digest!==desktop.briefDigest) return skip
+      if (desktop.adopted && (desktop.originator!=='orca_desktop' || ticket.key || receipt.surface==='orca' ||
+          desktop.orcaSource || desktop.orcaReader)) return skip
       if (orca) {
         if (ticket.key || receipt.surface!=='orca' || receipt.readerTurn!==readerTurn || !await orcaClient.confirm(ticket)) return skip
       } else {

@@ -35,6 +35,7 @@ function list() {
 // Only replace byte-for-byte, unmodified Mac builds. Keep custom
 // installations untouched. Each rename is atomic, with the manifest last.
 const knownBuilds = new Set([
+  'd0951f61199eb3e4c53c338a244f2999fb2f5bbbf35da89bc6a637e4460b310b',
   'b46584d6f11d6b60bbeb4349a51e9207f82041b5ce1995318af817c9420a841d',
   'b22f3f0c275856e28add014040ab9a4dd5a8386603abe511bdf677286353c43e',
   '0a528c87a5be45f453b982f6a82c8dd7b5d5f5aa16e1cfc520d90baed2ea5185',

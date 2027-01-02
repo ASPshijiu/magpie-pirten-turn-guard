@@ -18,7 +18,7 @@ import { createMacDesktop, macCodex } from './desktop.mjs'
 import { queueDesktopArchive } from './windows-archive.mjs'
 
 import { branchPrompt, briefPrompt, configuredPrompt, digest, childNotice, findRollout, handoffFolder, handoffTag, isModelRoute, promptFor, readHandoff,
-  surfaceFile, turnKey, userText, isLimitError } from './handoff.mjs'
+  surfaceFile, turnKey, userText, isLimitError, desktopWriter } from './handoff.mjs'
 import { findDesktopCodex, handoffStarted, openDesktopThread, queueMessage, resumeThread, successorFor, threadId,
   withdrawHandoff, writerHeld } from './successor.mjs'
 import { clearNotice, notify, readNotices } from './runtime.mjs'
@@ -1839,6 +1839,7 @@ async function transferMac(home, request, launch, adapter, desktop, pause, tools
         active()
     }
     async function current() {
+      if (result.desktopOwner && result.desktopOwner!==await (request.desktopWriter || desktopWriter)(home,request.id,file,request.ended)) return false
       if (belay && await findRollout(home, request.id, 'belay') !== file) return false
       if ((macDesktop || orca || cli) && await findRollout(home,request.id)!==file) return false
       const info = await stat(file)

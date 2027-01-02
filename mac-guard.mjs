@@ -42,7 +42,7 @@ export function handoffDelay(ended, seconds, now = Date.now()) {
 }
 
 function clientOf(ticket){
-  return ticket.belay?'belay':ticket.desktop?.originator==='orca_desktop'?'orca':ticket.desktop?'desktop':'codexhost'
+  return ticket.belay?'belay':ticket.desktop?.originator==='orca_desktop' && !ticket.desktop.adopted?'orca':ticket.desktop?'desktop':'codexhost'
 }
 
 // 归档和删除各自核对已验证的接手回执。单独的 launch.lock 不能授权这两项操作。
@@ -126,7 +126,8 @@ export function archiveQueue(home, config = path.join(os.homedir(), '.config', '
       const {sourceFile,originator,modelProvider,model,kind,briefDigest}=ticket.desktop
       if (briefDigest!==digest) throw new Error('desktop-receipt')
       record.desktop={sourceFile,originator,modelProvider,model,kind,briefDigest}
-      if (originator==='orca_desktop') {
+      if (ticket.desktop.adopted===true) record.desktop.adopted=true
+      else if (originator==='orca_desktop') {
         const {orcaSource,orcaReader}=ticket.desktop
         Object.assign(record.desktop,{orcaSource,orcaReader})
       }

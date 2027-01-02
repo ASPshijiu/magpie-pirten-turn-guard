@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import {mkdir,mkdtemp,readFile,writeFile,rm,realpath,appendFile} from 'node:fs/promises'
 import path from 'node:path'
 import os from 'node:os'
-import {candidate,readHandoff,cleanupReadBrief,branchPrompt,promptFor,surfaceFile} from '../handoff.mjs'
+import {candidate,readHandoff,cleanupReadBrief,branchPrompt,promptFor,surfaceFile,desktopWriter} from '../handoff.mjs'
 import {launchDesktop,transfer,watchMacRuns} from '../launch.mjs'
 import {archiveQueue,createGuard,followUsage} from '../pirten.hooks.mjs'
 import {createMacDesktop,openMacThread} from '../desktop.mjs'
@@ -234,10 +234,38 @@ test('Mac 只向指定的桌面应用传入已校验的线程链接，慢启动�
   assert.equal(calls[0][2].shell,false)
 })
 
-test('Mac 桌面端核实来源、交接回执和接手轮次，等待写入锁释放后归档一次', {skip: process.platform === 'win32' && 'requires POSIX owner and mode checks'}, async t=>{
-  const {home,file,dest,saved,response}=await fixture(t)
+test('Orca 创建的会话只有同一桌面进程持有写锁且正在写入该记录才可改道',{skip:process.platform==='win32'},async t=>{
+  const {home,file}=await fixture(t,{originator:'orca_desktop'})
+  const lock=path.join(home,'thread-writer-locks',id+'.lock')
+  await mkdir(path.dirname(lock));await writeFile(lock,'')
+  const {lstat}=await import('node:fs/promises')
+  const fd=async f=>{const s=await lstat(f);return ['f4','au','D0x'+s.dev.toString(16),'i'+s.ino].join('\n')+'\n'}
+  const held=await fd(lock),writing=await fd(file)
+  const app='/Applications/ChatGPT.app/Contents/'
+  const cli=app+'Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex'
+  const owner=async (list,exe=cli,parent=app+'Frameworks/Codex Helper')=>desktopWriter(home,id,file,Date.now()+5000,
+    async (command,args)=>({stdout:command.endsWith('lsof')?list:args.includes('123')?'44 '+exe+'\n':parent+'\n'}))
+  const valid='p123\n'+held+writing
+  assert.ok(await owner(valid))
+  for(const bad of ['p123\n'+held,'p123\n'+held+'p124\n'+writing,valid+'p456\n'+held,valid.replaceAll('au','ar')])
+    assert.ok(!await owner(bad))
+  assert.ok(!await owner(valid,'/tmp/codex'))
+  assert.ok(!await owner(valid,cli,'/usr/bin/python3'))
+  assert.ok(!await desktopWriter(home,id,file,+date-86400000,async()=>({stdout:valid})))
+  const route={...request,orca:true,desktopWriter:async()=>'verified'}
+  assert.equal(await readHandoff(home,file,{...route,desktop:false}),undefined)
+  let checks=0
+  const status=await transfer(home,{...route,desktopWriter:async()=>++checks===1?'first':'changed',
+    macDesktop:{start:()=>assert.fail('已换写入方，不能启动')}})
+  assert.equal(status,'continued')
+})
+
+for(const migrated of [false,true])
+test((migrated?'Orca 转到桌面后':'Mac 桌面端')+'核实来源、交接回执和接手轮次，等待写入锁释放后归档一次', {skip: process.platform === 'win32' && 'requires POSIX owner and mode checks'}, async t=>{
+  const originator=migrated?'orca_desktop':'Codex Desktop'
+  const {home,file,dest,saved,response}=await fixture(t,{originator})
   const opened=[],archived=[],queued=[]
-  const source={id,source:'vscode',originator:'Codex Desktop',modelProvider:'openai',threadSource:'user',cwd:home,model,path:file,projectId:'project'}
+  const source={id,source:'vscode',originator,modelProvider:'openai',threadSource:'user',cwd:home,model,path:file,projectId:'project'}
   const child={...source,id:reader,originator:'pirten_guard',path:dest}
   const state={archived:false,readerStatus:'completed',pending:[]}
   const api=async(_cmd,_env,run)=>run({call:async(method,p)=>{
@@ -266,7 +294,8 @@ test('Mac 桌面端核实来源、交接回执和接手轮次，等待写入锁�
   const lookup=async()=>({id,cwd:home,rollout_path:file,source:'vscode',originator:source.originator,thread_source:'user',archived:+state.archived,is_pinned:0})
   const desktop=createMacDesktop(home,{codex:['test'],server:api,lookup,open:async thread=>{opened.push(thread);await response();queued.splice(0)},pause:async()=>{}})
   let ticket,proof
-  const invoke=()=>transfer(home,{...request,askBranch:true,macDesktop:desktop,onHandoff:t=>{ticket=t}},()=>assert.fail('不应调用 CodexHost'))
+  const invoke=()=>transfer(home,{...request,askBranch:true,macDesktop:desktop,onHandoff:t=>{ticket=t},
+    desktopWriter:async()=>{assert.ok(migrated);return 'verified'}},()=>assert.fail('不应调用 CodexHost'))
   assert.equal(await invoke(),'desktop');assert.deepEqual(opened,[reader]);assert.equal(ticket.reader,reader)
   assert.equal(await invoke(),'duplicate')
   assert.equal(await cleanupReadBrief(home,reader,'desktop',r=>{proof=r}),'removed')
@@ -290,7 +319,8 @@ test('Mac 桌面端核实来源、交接回执和接手轮次，等待写入锁�
   let waiting
   ticket.waitForCommands=async reason=>{
     assert.equal(reason,'desktop');assert.deepEqual(archived,[])
-    await queue.save(ticket);[waiting]=await queue.pending();assert.ok(waiting?.desktop);await rm(lock)
+    await queue.save(ticket);[waiting]=await queue.pending();assert.ok(waiting?.desktop)
+    assert.equal(!!waiting.desktop.adopted,migrated);await rm(lock)
   }
   ticket.claimArchive=()=>queue.claim(waiting)
   assert.equal(await desktop.archive(ticket,()=>true),'desktop-archived')

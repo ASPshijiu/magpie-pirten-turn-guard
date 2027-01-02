@@ -3,7 +3,8 @@ import { createHash } from 'node:crypto'
 import { lstat, open as openFile, readFile, readdir, stat, unlink, writeFile } from 'node:fs/promises'
 import { createInterface } from 'node:readline'
 import { setTimeout as sleep } from 'node:timers/promises'
-import { isDeepStrictEqual } from 'node:util'
+import { isDeepStrictEqual, promisify } from 'node:util'
+import { execFile } from 'node:child_process'
 import path from 'node:path'
 import * as zlib from 'node:zlib'
 import { continuation, defaultPrompt, renderTemplate } from './config.mjs'
@@ -73,6 +74,41 @@ export function sessionSurface(meta, id, mac = false) {
 
 export const archiveDirectory = home => path.join(home, 'pirten-handoff', 'windows-archives')
 export const surfaceFile = (home, thread) => path.join(home, 'pirten-handoff', 'successors', thread + '.json')
+
+// 从 Orca 转到 Codex 后 session_meta 仍记着创建者。只接受在失败前已取得写锁、
+// 同时写入这份记录的桌面应用子进程。未运行 Orca、同名进程或只读查看都不是接管证据。
+const runLocal = promisify(execFile)
+export async function desktopWriter(home,id,file,ended,run=runLocal) {
+  if ((process.platform!=='darwin' && run===runLocal) || !sessionId.test(id) || !Number.isFinite(ended)) return
+  const lock=path.join(home,'thread-writer-locks',id+'.lock')
+  const opts={timeout:2500,maxBuffer:65536,shell:false,env:{PATH:'/usr/bin:/bin:/usr/sbin:/sbin',LC_ALL:'C'}}
+  try {
+    const a=await lstat(lock),b=await lstat(file)
+    if (a.mtimeMs>ended || [a,b].some(x=>!x.isFile() || x.uid!==process.getuid())) return
+    const {stdout}=await run('/usr/sbin/lsof',['-nP','-FpfaiD',lock,file],opts)
+    const writers=new Set(),owned=new Set()
+    let pid,access,device
+    for (const line of stdout.split('\n')) {
+      const value=line.slice(1)
+      if (line[0]==='p') pid=value
+      if (line[0]==='f') access=device=undefined
+      if (line[0]==='a') access=value
+      if (line[0]==='D') device=Number(value)
+      if (line[0]!=='i' || !['w','u'].includes(access)) continue
+      if (device===a.dev && value===String(a.ino)) owned.add(pid)
+      if (device===b.dev && value===String(b.ino)) writers.add(pid)
+    }
+    const [owner]=owned
+    if (owned.size!==1 || writers.size!==1 || !writers.has(owner) || !/^\d+$/.test(owner)) return
+    const ps=async (p,fields)=>(await run('/bin/ps',['-ww','-p',p,'-o',fields],opts)).stdout.trim()
+    const match=/^(\d+)\s+(\/Applications\/(?:ChatGPT|Codex)\.app\/Contents\/)Resources\/(?:codex-cli\/CodexCLI\.app\/Contents\/MacOS\/)?codex$/.exec(await ps(owner,'ppid=,comm='))
+    if (!match || !(await ps(match[1],'comm=')).startsWith(match[2])) return
+    return [owner,a.dev,a.ino,b.dev,b.ino].join('/')
+  } catch {
+    // 只读探测，无法核对时保留原有客户端的全部校验。
+    return undefined
+  }
+}
 
 export async function threadSurface(home, meta, id, mac = false) {
   const surface = sessionSurface(meta, id, mac)
@@ -841,6 +877,7 @@ export async function sourceSnapshot(home, ticket, active, archiving = false, id
 // Read public dialogue only. Tool output, reasoning and system prompts stay in the original log.
 export async function readHandoff(home, file, request) {
   if (request.preemptive) return
+  let desktopOwner
   const version = await stat(file)
   const chain = await historyChain(home, file)
   const mac = request.target === 'codexhost' || request.target === 'belay'
@@ -955,6 +992,10 @@ export async function readHandoff(home, file, request) {
         if (mac && !matchesSession(meta,request.id,request.target)) {
           if (request.target !== 'codexhost') return
           surface = await threadSurface(home, meta, request.id, true)
+          if (surface==='orca') {
+            desktopOwner=await (request.desktopWriter || desktopWriter)(home,request.id,file,request.ended)
+            if (desktopOwner) surface='desktop'
+          }
           if (!(surface === 'desktop' && request.desktop || surface === 'cli' && request.cli ||
               surface === 'orca' && request.orca===true)) return
         }
@@ -1287,6 +1328,7 @@ export async function readHandoff(home, file, request) {
     ...(hostSettingsDigest && !groupSeen && !goal.triggered && !goal.updated && {hostSettingsDigest}),
     ...(groupSeen && {group:!privateGroup && matchesMacLimit(error,request.model) && group || {blocked:true}}),
     ...(['desktop','orca'].includes(surface) ? {modelProvider:meta.model_provider,originator:meta.originator} : {}),
+    ...(desktopOwner && {desktopOwner}),
     ...(earlier.length ? {commandTurns:Object.fromEntries(earlier)} : {}),
     ...(belayAgents.length ? {belayAgents} : {}),
     questionTurns: userInTurn && !goal.triggered && !goal.updated ? questionTurns : null }
