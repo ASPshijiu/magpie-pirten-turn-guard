@@ -18,7 +18,7 @@ const row = {session: root, native_session: root, agent: 'codex', kind: 'collab_
   ep: '/v1/responses', status: 400, upstream_status: 400, client_ip: '127.0.0.1',
   t: new Date(+time - 100).toISOString(), ms: 100}
 const request = childCandidate(row, +time, provider)
-const limit = 'pirten: 本会话累计调用已达 100 次上限，请新开会话继续'
+const limit = 'pirten: 当前会话已达 130 轮上限，请新开会话继续'
 
 const record = (type, payload, offset = 0) =>
   JSON.stringify({timestamp: new Date(+time + offset).toISOString(), type, payload}) + '\n'

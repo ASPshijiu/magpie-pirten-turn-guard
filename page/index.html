@@ -162,12 +162,14 @@
             <small class="mac">桌面端、Belay 和子代理需同时开启上方对应开关。目标接续、待确认问题和 Belay 自动删除沿用专用文案。</small>
             <h3>触发条件</h3>
             <div class="choices">
-              <label><input type="checkbox" name="triggers" value="turn" checked>100 轮 / 100 次调用上限</label>
-              <label><input type="checkbox" name="triggers" value="context" checked>上下文上限（GPT 250K / Gemini 1M）</label>
+              <label><input type="checkbox" name="triggers" value="turn" checked>轮数或累计调用上限</label>
+              <label><input type="checkbox" name="triggers" value="context" checked>单次输入上下文上限</label>
               <label><input type="checkbox" name="triggers" value="other" checked>其他 400</label>
             </div>
             <label>包含压缩失败<input id="includeCompaction" type="checkbox" role="switch" checked></label>
-            <small>70 轮或 70 次调用是上游预警。原会话继续使用，直到上游拦截且 Codex 确认本轮失败。</small>
+            <small>GPT 实验上限为 130 轮 / 140 次调用 / 400K 输入。</small>
+            <small>Gemini 上限为 140 轮 / 140 次调用 / 1M 输入。</small>
+            <small>GPT 的 85% 预警为 111 轮 / 119 次调用 / 340K 输入。预警后继续使用原会话。</small>
             <h3>交接摘要</h3>
             <div class="sizes">
               <label>主会话提问<input id="userMessages" type="number" min="1" max="100" value="24"></label>
@@ -201,12 +203,13 @@
         <details>
           <summary>停止保护什么时候触发？</summary>
           <p>所选供应商明确提示疑似真实密钥、安全违规、因脱敏代理强制停止会话，或永久停用账号的 API 调用时，暂停全部自动接续。普通会话、接续会话和自动审查都适用。</p>
-          <p>达到 100 轮、100 次调用或输入上下文上限时继续接续。其他 400 错误若在交接后不足 3 次回复时连续出现，将停止该接续链。</p>
+          <p>新会话再次因轮数、调用次数或输入上下文超限而中断时，仍会接续。其他 400 错误若在交接后不足 3 次回复时连续出现，将停止该接续链。</p>
         </details>
         <details>
           <summary>什么时候会自动接续？</summary>
           <p class="mac">Mac 接续前会确认原对话仍停在同一轮。原对话恢复、取消、出现权限或安全限制时跳过。</p>
-          <p>所选供应商返回 HTTP 400，且 Codex 同一轮以错误结束时，插件会尝试接续一次。支持 100 轮、100 次调用、GPT 250K 或 Gemini 1M 上下文上限及其他 400 报错，报错内容可以为空。</p>
+          <p>所选供应商返回 HTTP 400，且 Codex 同一轮以错误结束时，插件会尝试接续一次。默认也处理其他上游 400，报错内容可以为空。</p>
+          <p>工具调用与重发也计入累计调用。上游黄金加分区间为 GPT 75–130 轮、Gemini 85–140 轮，含两端，每场最多加分一次（+10%）。预警和加分都不会触发接续。</p>
         </details>
         <details>
           <summary>新会话会接到哪些内容？</summary>
@@ -231,7 +234,7 @@
         </div>
         <details>
           <summary>空闲审查什么时候停止？</summary>
-          <p>每个子代理单独检查 2 次有效提问和 15 次助手回复，还会检查工具定义和实际工具调用与返回。全部满足或回复超过 90 次时停止补审。每轮最多分派 3 个审查。</p>
+          <p>每个子代理单独检查 2 次有效提问和 15 次助手回复，还会检查工具定义和实际工具调用与返回。全部满足时停止补审。为审查预留 10 次回复，GPT 回复超过 120 次、Gemini 超过 130 次时也会停止补审。每轮最多分派 3 个审查。</p>
           <p>每条提交只派一次。每次审查正常完成后重新计时。</p>
         </details>
       </section>

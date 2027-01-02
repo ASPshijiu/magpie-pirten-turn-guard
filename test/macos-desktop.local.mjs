@@ -16,7 +16,7 @@ const bin=macCodex()
 assert.ok(bin,'请先安装 Mac 版 Codex 桌面端')
 let root,home,cwd,env
 const manual=process.argv.includes('--manual')
-const model='gpt-6.3-astra', failure='pirten: 当前会话已达 '+(manual?80:100)+' 轮上限，请新开会话继续'
+const model='gpt-6.3-astra', failure='pirten: 当前会话已达 '+(manual?80:130)+' 轮上限，请新开会话继续'
 let source,reader,guard,original,successor
 const requests=[]
 const local=createServer(async(req,res)=>{
@@ -140,7 +140,7 @@ try {
   assert.deepEqual(await queue.awaiting(),[])
   assert.equal((await lookupThread(home,reader)).archived,0)
   assert.equal(requests.length,4)
-  console.info('Mac 本机 Codex 验证通过，'+(manual?'手动补接 80 轮错误':'自动接续 100 轮错误')+'，重载后交接仅执行一次，释放写入锁后原对话已归档。')
+  console.info('Mac 本机 Codex 验证通过，'+(manual?'手动补接 80 轮错误':'自动接续 130 轮错误')+'，重载后交接仅执行一次，释放写入锁后原对话已归档。')
 } finally {
   guard?.dispose()
   await Promise.allSettled([original?.close(),successor?.close()])

@@ -17,6 +17,7 @@ import { indexedThreads, parentOf } from './threads.mjs'
 const run = promisify(execFile)
 const idle = 30 * 60_000
 const retry = 10 * 60_000
+const reviewHeadroom = 10
 const reviews = new Set()
 export const finishReviews = () => Promise.allSettled([...reviews])
 const context = /^(?:# AGENTS\.md instructions|Sent by Codex from task |<(?:environment_context|turn_aborted|subagent_notification|external_browser_tabs|codex_delegation|permissions instructions|collaboration_mode|system_reminder|send_user_message))/
@@ -48,7 +49,10 @@ async function* events(file) {
 export function indexResponse(index, row) {
   if (!row?.response_id || !row.provider || row.status !== 200 || (row.kind && row.kind !== 'collab_spawn') ||
       !isLocalCodexUsage(row, {includeGuard: true}) || row.ep?.split(' → ')[0] !== '/v1/responses') return
-  const entry = {session: row.session, model: row.req || row.provider + '/' + row.model,
+  // A group route can hide the model. Use the served model when available.
+  const model = row.req || row.provider + '/' + row.model
+  const replyLimit = /(?:^|[/._-])gemini(?:[\d._-]|$)/i.test(row.model || model) ? 140 : 130
+  const entry = {session: row.session, model, replyLimit,
     provider: row.provider, tools: Boolean(row.up_parts?.tools)}
   const id = row.response_id
   index.set(id, index.has(id) && !equal(index.get(id), entry) ? null : entry)
@@ -201,6 +205,7 @@ export async function summarize(records, id, index, observation = {}, home) {
   const surface = !parent && (home ? await threadSurface(home, meta, id) : sessionSurface(meta, id))
   const requiresOwner = !parent && !['cli', 'shared', 'exec'].includes(surface)
   return {thread: id, session, parent, turn: started, model: latest.model, provider: latest.provider, cwd, permissions,
+    replyLimit: latest.replyLimit,
     requiresOwner, finished: complete, direct: !(parent && meta.multi_agent_version === 'v2'), ...counts.get(latest.provider)}
 }
 
@@ -209,9 +214,9 @@ function reviewStatus(target, record, settings, now) {
   if (!target) return record.state === 'completed' ? 'unverified' : record.state
   if (target.finished < settings.reviewSince) return 'before-enabled'
   if (!settings.providers.includes(target.provider)) return 'unselected'
-  if (target.replies >= 100) return 'limit'
+  if (target.replies >= target.replyLimit) return 'limit'
   if (!target.missingQuestions && !target.missingReplies && target.tools && target.pair) return 'complete'
-  if (target.replies > 90) return 'near-limit'
+  if (target.replies > target.replyLimit - reviewHeadroom) return 'near-limit'
   if (!target.direct) return 'unsupported'
   return now - target.finished >= idle ? 'due' : 'waiting'
 }

@@ -21,7 +21,7 @@ const env = {HOME:root, USERPROFILE:root, CODEX_HOME:home, TEMP:root, TMP:root,
   GIT_ALLOW_PROTOCOL:'file', GIT_TERMINAL_PROMPT:'0', NO_PROXY:'127.0.0.1,localhost',
   HTTP_PROXY:'http://127.0.0.1:1', HTTPS_PROXY:'http://127.0.0.1:1',
   SystemRoot:process.env.SystemRoot, Path:process.env.PATH, ComSpec:process.env.ComSpec}
-const model = 'isolated/example', failure = '当前会话已达 100 轮上限，请新开会话继续。'
+const model = 'isolated/example', failure = '当前会话已达 130 轮上限，请新开会话继续。'
 let old, next, reader, source, calls = 0
 const local = createServer(async (req,res) => {
   if (req.method !== 'POST' || !req.url.endsWith('/responses')) { res.writeHead(404); res.end(); return }
@@ -94,6 +94,7 @@ try {
   const usage = {t:failed.timestamp,ms:0,agent:'codex',session:source,provider:'isolated',req:model,
     status:400,upstream_status:400,ep:'/v1/responses',err:failure}
   const request = {...candidate(usage,Date.parse(usage.t),usage.provider),archiveOriginal:true}
+  assert.equal(request.trigger,'turn')
   const server = (cmd,_,work) => withServer(cmd,env,work)
   const status = await transfer(home,request,undefined,(dir,input)=>successorFor(dir,input,bin,server),
     async (_dir, _brief, thread, controls) => {

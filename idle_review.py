@@ -24,7 +24,7 @@ import same_tab
 IDLE = 30 * 60 * 1000
 MIN_QUESTIONS = 2
 MIN_REPLIES = 15
-# A review takes several replies of its own; near the 100-call limit it would only hit it.
+# Reserve room for the review itself against the assistant reply limit.
 REVIEW_HEADROOM = 10
 RETRY = 10 * 60 * 1000
 PER_PASS = 3  # after a long sleep many threads fall due at once
@@ -44,6 +44,7 @@ class Target:
     turn: str
     model: str
     provider: str
+    reply_limit: int
     replies: int
     questions: int
     tools: bool
@@ -62,7 +63,7 @@ class Target:
 
     @property
     def needs_review(self):
-        return self.replies <= 100 - REVIEW_HEADROOM and self.shortfall
+        return self.replies <= self.reply_limit - REVIEW_HEADROOM and self.shortfall
 
 
 def records(file):
@@ -99,8 +100,9 @@ def usage_index(rows, providers=None):
         response = row.get("response_id")
         if not response:
             continue
-        item = (row.get("session"), row["provider"], row.get("req") or
-                row["provider"] + "/" + row.get("model", ""), bool((row.get("up_parts") or {}).get("tools")))
+        model = row.get("req") or row["provider"] + "/" + row.get("model", "")
+        reply_limit = 140 if re.search(r"(?:^|[/._-])gemini(?:[\d._-]|$)", row.get("model") or model, re.I) else 130
+        item = (row.get("session"), row["provider"], model, bool((row.get("up_parts") or {}).get("tools")), reply_limit)
         index[response] = item if index.get(response, item) == item else None
     return index
 
@@ -246,7 +248,7 @@ def summarize(events, thread, index, observation=None, home=None):
     requires_owner = not parent and not cli
     if not parent and origin == "pirten_guard":
         requires_owner = home is None or surface(home, thread) not in ("cli", "shared")
-    return Target(thread, session, parent, started, latest[2], latest[1], *counts[latest[1]], finished,
+    return Target(thread, session, parent, started, latest[2], latest[1], latest[4], *counts[latest[1]], finished,
                   cwd, cli, permissions, direct=not (parent and meta.get("multi_agent_version") == "v2"),
                   requires_owner=requires_owner)
 
@@ -409,7 +411,7 @@ def review_status(target, record, settings, now):
         return "before-enabled"
     if target.provider not in providers:
         return "unselected"
-    if target.replies >= 100:
+    if target.replies >= target.reply_limit:
         return "limit"
     if not target.needs_review:
         return "near-limit" if target.shortfall else "complete"

@@ -43,9 +43,15 @@ test('the desktop sidebar can still load either cached entry after a plugin upgr
   assert.match(html, /<label class="mac">\s*<span>接续前多发.*\s*<input id="askBranch"/)
   assert.equal(pkg.magpie.options.stopOnRejection, true)
   assert.match(html, /自动接续主会话和子代理/)
-  assert.match(html, /100 轮 \/ 100 次调用上限/)
-  assert.match(html, /GPT 250K \/ Gemini 1M/)
-  assert.match(html, /70 轮或 70 次调用是上游预警/)
+  for (const text of [html, pkg.magpie.summary.zh, await read('README.md')]) {
+    assert.match(text, /GPT.*130 轮.*140 次调用.*400K/)
+    assert.match(text, /Gemini.*140 轮.*140 次调用.*1M/)
+  }
+  assert.match(html, /85%.*111 轮.*119 次调用.*340K/)
+  assert.match(html, /GPT 75–130 轮.*Gemini 85–140 轮.*\+10%/)
+  assert.match(html, /GPT.*120 次.*Gemini.*130 次/)
+  assert.match(pkg.magpie.summary.en, /GPT.*130 replies.*140 calls.*400K.*Gemini.*140 replies.*140 calls.*1M/)
+  assert.doesNotMatch(html, /70 轮|100 轮|250K|超过 90 次/)
   assert.doesNotMatch(html, /preemptEnabled|preemptRounds|preemptCalls/)
   assert.ok(!pkg.files.includes('preempt.mjs'))
   assert.equal(pkg.magpie.options.preemptEnabled, undefined)

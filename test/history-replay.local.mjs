@@ -149,6 +149,15 @@ async function replayTurn(root, row, request, label, checkDuplicate, checkLaunch
   const file = path.join(root, 'sessions', ...day.toISOString().slice(0,10).split('-'), path.basename(history.file, '.zst'))
   await mkdir(path.dirname(file), {recursive:true})
   await writeFile(file, serialize(records))
+  const copyLocal = async (from, to) => {
+    try {
+      await mkdir(path.dirname(to), {recursive:true})
+      await copyFile(from, to)
+      if (to === surfaceFile(root, row.session)) return JSON.parse(await readFile(to, 'utf8'))
+    } catch (error) {
+      if (error.code !== 'ENOENT') throw error
+    }
+  }
   // A fork or rewound thread keeps its earlier records in the files it names.
   for (let base = records[0].payload.history_base; base;) {
     const source = await historyFile(codexHome, base.thread_id, {base:true})
@@ -156,6 +165,8 @@ async function replayTurn(root, row, request, label, checkDuplicate, checkLaunch
     const target = path.join(root, path.relative(codexHome, source))
     await mkdir(path.dirname(target), {recursive: true})
     await copyFile(source, target)
+    // A fork of a handoff inherits the original thread's desktop or CLI window.
+    await copyLocal(surfaceFile(codexHome, base.thread_id), surfaceFile(root, base.thread_id))
     const bytes = await readFile(source)
     const text = source.endsWith('.zst') ? zlib.zstdDecompressSync(bytes) : bytes
     base = JSON.parse(text.toString('utf8').split('\n')[0]).payload.history_base
@@ -164,6 +175,8 @@ async function replayTurn(root, row, request, label, checkDuplicate, checkLaunch
   // the working directory into the isolated terminal simulation.
   const result = await readHandoff(codexHome, file, request)
   assert.ok(result, label)
+  if (sampleLabel(row) === 'turn or call limit') assert.equal(result.trigger, 'turn', label)
+  if (sampleLabel(row) === 'input limit') assert.equal(result.trigger, 'context', label)
   // Ensure the faster default still waits for the actual Codex stop
   // record, including when usage.jsonl was read late in a poll cycle.
   const stop = Date.parse(result.brief.stoppedAt)
@@ -178,15 +191,6 @@ async function replayTurn(root, row, request, label, checkDuplicate, checkLaunch
   }
   // Reuse the original parent receipt and cwd. Only the isolated copy is
   // writable. The launcher and the queue below are in-memory stand-ins.
-  const copyLocal = async (from, to) => {
-    try {
-      await mkdir(path.dirname(to), {recursive:true})
-      await copyFile(from, to)
-      if (to === surfaceFile(root, row.session)) return JSON.parse(await readFile(to, 'utf8'))
-    } catch (error) {
-      if (error.code !== 'ENOENT') throw error
-    }
-  }
   const link = await copyLocal(surfaceFile(codexHome, row.session), surfaceFile(root, row.session))
   if (parent) {
     for (const name of ['brief.json', 'launch.lock']) {
@@ -425,13 +429,13 @@ test('Dec 30 23:05 loss of the writer diagnostic continues by id without typing 
 function sampleLabel(row) {
   const text = row.err || ''
   if (/敏感违规内容|脱敏代理用占位符/.test(text)) return 'explicit supplier stop'
-  if (/100\s*(?:次|轮)上限/.test(text)) return '100-call'
-  if (/250\s*K\s*上限/i.test(text)) return '250K'
+  if (/(?:(?:80|100|130|140)\s*轮|(?:95|100|140)\s*次(?:调用)?)\s*上限/.test(text)) return 'turn or call limit'
+  if (/(?:(?:250|400)\s*K|1\s*M)\s*上限/i.test(text)) return 'input limit'
   if (/历史上下文引用无效/.test(text)) return 'invalid history reference'
   return 'other upstream 400'
 }
 
-for (const title of ['100-call', '250K', 'invalid history reference', 'other upstream 400', 'explicit supplier stop']) {
+for (const title of ['turn or call limit', 'input limit', 'invalid history reference', 'other upstream 400', 'explicit supplier stop']) {
   test('replays all local ' + title + ' failures at the original turn', async t => {
     const rows = failures.filter(row => sampleLabel(row) === title)
     const expected = title !== 'explicit supplier stop'
@@ -445,8 +449,8 @@ for (const title of ['100-call', '250K', 'invalid history reference', 'other ups
       if (repeated && simulated) duplicateChecks++
       seen.add(row.session)
     }
-    if (title === '100-call') assert.ok(duplicateChecks > 0, '缺少重复的真实 400 回放')
-    if (title === '100-call' || title === '250K') assert.equal(resumed, rows.length)
+    if (title === 'turn or call limit') assert.ok(duplicateChecks > 0, '缺少重复的真实 400 回放')
+    if (title === 'turn or call limit' || title === 'input limit') assert.equal(resumed, rows.length)
     t.diagnostic(title + ' rows=' + rows.length + ' resumed=' + resumed + ' lost ACKs recovered once=' + resumed +
       ' duplicate checks=' + duplicateChecks)
   })

@@ -164,16 +164,19 @@ test('a native review requires an idle writable thread and restores only that co
   assert.deepEqual(restored, {threadId:id, ...target.permissions})
 })
 
-test('an incomplete native review stops above 90 replies and reaches the limit at 100', async t => {
+for (const [upstream, cap] of [['gpt-6.3-astra',130], ['Gemini-3-pro',140], [undefined,130]])
+test('idle review reserves ten replies for ' + (upstream || 'an unknown route'), async t => {
   const home = await repo(t)
   const pathRoot = path.join(home, 'sessions')
   await mkdir(pathRoot)
   const file = path.join(pathRoot, 'rollout-test-' + id + '.jsonl')
   const log = path.join(home, 'usage.jsonl')
   await writeFile(path.join(home, 'state_5.sqlite'), '')
-  await writeFile(log, lines(Array.from({length:100}, (_,i) => usage(i+1))))
+  await writeFile(log, lines(Array.from({length:cap}, (_,i) => ({...usage(i+1),model:upstream}))))
   const lookup = async () => [{id, rollout_path:file, updated_at_ms:time, thread_source:'subagent', source:JSON.stringify(source)}]
-  for (const [count, status] of [[70,'due'],[90,'due'],[91,'near-limit'],[99,'near-limit'],[100,'limit']]) {
+  for (const [count, status] of [
+    [100,'due'],[cap-10,'due'],[cap-9,'near-limit'],[cap-1,'near-limit'],[cap,'limit']
+  ]) {
     await writeFile(file, lines([...events.slice(0,-1), ...Array.from({length:count-2}, (_,i) => token(i+3)), events.at(-1)]))
     await utimes(file, new Date(time), new Date(time))
     await reviewScanner(home,log,{lookup})({reviewSince:1,reviewRepo:home,providers:['pirten']},[],()=>true)

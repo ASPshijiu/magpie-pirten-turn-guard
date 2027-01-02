@@ -10,11 +10,12 @@ import { continuation, defaultPrompt, renderTemplate } from './config.mjs'
 
 export const sessionId = /^[a-f0-9]{8}-[a-f0-9]{4}-7[a-f0-9]{3}-[a-f0-9]{4}-[a-f0-9]{12}$/i
 // Mac 客户端和终端还要核对新会话或交接提醒。仅有轮数、预警、重试提示均不足以切换。
-const sessionLimit = /(?:(?:(?:本|当前|单)会话)?累计调用(?:次数)?\s*(?:已达到?|达到)?\s*(?:95|100)\s*次|(?:本|当前|单)会话\s*(?:助手轮数)?\s*(?:已达到?|达到)?\s*(?:80|100)\s*轮|当前会话已达\s*(?:95|100)\s*次)\s*上限/
+// GPT 130 轮，Gemini 140 轮，均为 140 次调用。保留此前的上限以兼容旧记录和实验回调。
+const sessionLimit = /(?:(?:累计调用(?:次数)?\s*(?:已达到?|达到)?|当前会话已达到?)\s*(?:95|100|140)\s*次(?:调用)?|(?:本|当前|单)会话\s*(?:助手轮数)?\s*(?:已达到?|达到)?\s*(?:80|100|130|140)\s*轮)\s*上限/
 const handoffAdvice = /(?:请|建议|可(?:以)?)\s*(?:直接)?(?:(?:整理|生成|保存|完成|使用)?交接(?:摘要|文档|模板)?(?:后|并)?[，,、]?\s*)?(?:新开|新建|在新|到新|开启新)(?:一个)?(?:会话|对话)(?:中|里)?(?:继续|接续|续接)/
 const callLimitError = new RegExp(sessionLimit.source +
   /[，,。.]\s*(?:跨日不清零[，,]\s*重发也可能计次[。.]\s*)?/.source + handoffAdvice.source)
-const contextLimit = /(?:输入)?上下文(?:已接近|已达到?|达到)\s*(?:250\s*K|1\s*M)\s*上限/i
+const contextLimit = /(?:输入)?上下文(?:已接近|已达到或接近|已达到?|达到)\s*(?:(?:250|400)\s*K|1\s*M)\s*上限/i
 const contextLimitError = new RegExp(contextLimit.source + /[，,。.]\s*/.source + handoffAdvice.source, 'i')
 const compactRefusal = /本站不支持上下文压缩[，,]\s*请直接新开一个会话继续/
 export const matchesMacLimit = text => callLimitError.test(text) || contextLimitError.test(text)

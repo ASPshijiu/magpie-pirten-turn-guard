@@ -59,13 +59,16 @@ def classify(status, error):
     for pattern, label in (
         ("接口认证头代码", "auth_header"),
         ("疑似真实密钥", "credential"), ("历史上下文引用无效", "invalid_reference"),
-        ("100 轮上限", "turn_limit"), ("100 次上限", "turn_limit"),
-        ("250K 上限", "context_limit"), ("不支持上下文压缩", "compact"),
+        ("不支持上下文压缩", "compact"),
         ("带工具调用", "tools_required"), ("只收文本", "text_only"),
         ("仅开放 OpenAI Responses", "protocol"), ("not asked again", "gateway_cooldown"),
     ):
         if pattern in error:
             return label
+    if re.search(r"(?:(?:80|100|130|140)\s*轮|(?:95|100|140)\s*次(?:调用)?)\s*上限", error):
+        return "turn_limit"
+    if re.search(r"(?:(?:250|400)\s*K|1\s*M)\s*上限", error, re.I):
+        return "context_limit"
     return "stream_error" if status == 200 else "status_" + str(status)
 
 

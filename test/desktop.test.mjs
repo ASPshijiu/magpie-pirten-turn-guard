@@ -18,6 +18,10 @@ const request={...candidate(usage,+date,'pirten','codexhost'),desktop:true}
 const mac={desktop:true,belay:true,children:true}
 const row={...usage,err:''}
 for (const failure of [
+  '当前会话已达 130 轮上限，建议整理交接摘要后在新会话中继续。',
+  '当前会话已达 140 轮上限，请在新会话中继续。',
+  '本会话累计调用已达 140 次上限，跨日不清零，重发也可能计次。请新开会话继续。',
+  '当前会话输入上下文已达 400K 上限，请直接新开一个会话继续。',
   '当前会话已达 100 轮上限，建议整理交接摘要后在新会话中继续。',
   '本会话累计调用已达 100 次上限，请新开会话继续。',
   '当前会话输入上下文已达 1M 上限，请直接新开一个会话继续。',
@@ -47,11 +51,11 @@ test('Mac 只在上游拒绝时接续，跳过旧版提前接续游标和成功�
   state.pending=[{...request,startedAt:+date,trigger:'turn',turn:'old',preemptive:{rounds:70,calls:70}}]
   await writeFile(cursorFile(home),JSON.stringify(state))
   const poll=boot()
-  await writeFile(gateway,Array.from({length:100},(_,i)=>JSON.stringify({...usage,err:'70 轮预警',
+  await writeFile(gateway,Array.from({length:130},(_,i)=>JSON.stringify({...usage,err:'111 轮 / 119 次调用 / 340K 输入预警',
     status:200,upstream_status:200,response_id:'r'+i})+'\n').join(''))
   await poll(+date,'pirten')
   assert.equal(found.length,0)
-  await appendFile(gateway,JSON.stringify({...usage,err:'当前会话已达 100 轮上限，请新开会话继续。'})+'\n')
+  await appendFile(gateway,JSON.stringify({...usage,err:'当前会话已达 130 轮上限，请新开会话继续。'})+'\n')
   await poll(+date,'pirten')
   assert.equal(found.length,1)
   assert.equal(found[0].limit,true)
