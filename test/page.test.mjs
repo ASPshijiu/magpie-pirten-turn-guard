@@ -4,7 +4,7 @@ import { mkdtemp, readFile, readdir, rm } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { runInNewContext } from 'node:vm'
-import { publish } from '../runtime.mjs'
+import { publish,notify,readNotices } from '../runtime.mjs'
 import { readStop, recordStop } from '../stop.mjs'
 
 const root = new URL('../', import.meta.url)
@@ -560,6 +560,24 @@ test('Mac 逐条区分接续、等待删除与同步归档，隐藏通知不修�
   assert.match(list.children[2].children[0].textContent,/确认归档/)
   list.children[0].children[2].handlers.click()
   assert.equal(list.children.length,2);assert.equal(page.saved.length,0)
+})
+
+test('Mac 归档复核晚于用户操作时只核对同一线程的现状，不改写原派发结果',async t=>{
+  const home=await mkdtemp(path.join(os.tmpdir(),'pirten-notices-'))
+  t.after(()=>rm(home,{recursive:true,force:true}))
+  const id='00000000-0000-7000-8000-000000000001'
+  const {css}=await statusFiles(t)
+  for (const status of ['archive-skipped','archive-unconfirmed']) {
+    await notify(home,id,status,{kind:'archive',surface:'desktop'})
+    const checked=await readNotices(home,Date.now(),async(h,key)=>h===home&&key===id?{id,archived:1}:null)
+    assert.equal(checked[0].done,true)
+    const page=await settingsPage({enabled:true,desktop:true},[{id:'pirten'}],await css({watching:true,notices:checked}),'MacIntel')
+    assert.match(page.element('#notices').children[0].children[0].textContent,/原对话已归档/)
+    for(const lookup of [undefined,async()=>({id,archived:0}),async()=>({id:'other',archived:1}),async()=>{throw Error('unavailable')}]) {
+      const [item]=await readNotices(home,Date.now(),lookup)
+      assert.equal(item.status,status);assert.ok(!item.done)
+    }
+  }
 })
 
 test('Mac 面板显示 100 轮预警、上下文峰值和静默分钟数，关闭后保留群聊接续',async t=>{

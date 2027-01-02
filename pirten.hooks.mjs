@@ -21,7 +21,7 @@ import { childThread, codexBinaries, findCodex, recoverDrafts, recoverFocus, rec
 import { findDesktopCodex, resumeThread, threadId } from './successor.mjs'
 import { clearNotice, notify, startStatus } from './runtime.mjs'
 import { continueSubagents, recoverSubagents, withdrawSubagents } from './subagent.mjs'
-import { observeChild } from './threads.mjs'
+import { archiveRow, observeChild } from './threads.mjs'
 import { pollDesktopArchives } from './windows-archive.mjs'
 import { continuation, inScope, installedPlugin } from './config.mjs'
 import { historyPanel } from './history.mjs'
@@ -612,7 +612,7 @@ export function installedOptions(plugins, folder) {
 
 const macGuard = process.platform === 'darwin' ? createGuard({
   home, usage, platform: 'darwin', durable: true, queue: archiveQueue(home, config), observed,
-  statusPublisher: (dir, watching, state) => startStatus(dir, watching, state, () => panel.read(viewerEnabled(), recentSession))
+  statusPublisher: (dir, watching, state) => startStatus(dir, watching, state, () => panel.read(viewerEnabled(), recentSession), archiveRow)
 }) : undefined
 
 if (process.versions.bun && (refreshStatus || macGuard)) {
