@@ -24,7 +24,8 @@ self.onmessage = async ({data}) => {
     stopped = true
     await current?.catch(() => {})
     await finishReviews()
-    self.close()
+    // Bun releases the worker when the last message listener is removed.
+    self.onmessage = null
     return
   }
   try {

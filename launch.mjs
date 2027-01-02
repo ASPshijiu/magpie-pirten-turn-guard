@@ -7,6 +7,7 @@ import { setTimeout as sleep } from 'node:timers/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { imageText } from './images.mjs'
 import { isStopped } from './stop.mjs'
 import { defaultPrompt, inScope } from './config.mjs'
 import { archiveChannel, launchCodexHost, sourceGoal } from './codexhost.mjs'
@@ -15,7 +16,7 @@ import { findCodex as findMacCli, openMacResume, openMacTerminal, switchMacTab }
 import { createMacDesktop, macCodex } from './desktop.mjs'
 import { queueDesktopArchive } from './windows-archive.mjs'
 
-import { branchPrompt, briefPrompt, configuredPrompt, digest, childNotice, findRollout, handoffFolder, handoffTag, isModelRoute, promptFor, readHandoff,
+import { branchPrompt, briefPrompt, digest, childNotice, findRollout, handoffFolder, handoffTag, isModelRoute, readHandoff, removeBrief,
   surfaceFile, turnKey, userText, isLimitError } from './handoff.mjs'
 import { findDesktopCodex, handoffStarted, openDesktopThread, queueMessage, resumeThread, successorFor, threadId,
   withdrawHandoff, writerHeld } from './successor.mjs'
@@ -31,7 +32,14 @@ const pendingAge = 7 * 24 * 60 * 60_000
 const carryOn = '【Pirten 接续恢复】上一轮接续在插件重启时中断了。请先用工作区文件和 Git 状态核对已完成的部分，' +
   '再继续完成剩下的工作，避免重复提交、发送或部署。'
 // Messages this plugin sends. None of them is the user taking over.
-const ownMessage = text => /^【Pirten |^review [0-9a-f]{40}(?:[0-9a-f]{24})?，仓库「/.test(text) || text === branchPrompt
+const ownMessage = text => handoffTag.test(text) || /^【Pirten |^review [0-9a-f]{40}(?:[0-9a-f]{24})?，仓库「/.test(text) || text === branchPrompt
+
+function applyTemplate(request, brief, turn) {
+  const prompt = request.preferences?.prompt
+  if (!prompt || prompt === defaultPrompt || brief.goalHandoff || brief.pendingQuestions?.length) return
+  brief.customPrompt = prompt
+  brief.variables = {turn: turn.turn_id, provider: request.provider, model: turn.model, time: brief.stoppedAt}
+}
 
 async function currentBranch(cwd) {
   try {
@@ -123,7 +131,7 @@ async function abandoned(lock, unsent) {
 }
 
 function helperArgs(turn, brief, file, askBranch) {
-  const args = ['-3', '-I', '-B', helper, file, turn.model, promptFor(brief.source, file)]
+  const args = ['-3', '-I', '-B', helper, file, turn.model, briefPrompt(brief, file).replace(/[\r\n]+/g, ' ')]
   if (askBranch === true) args.push(branchPrompt)
   return args
 }
@@ -780,9 +788,13 @@ async function forwardNow(home, handoff, job) {
     await notify(home, source, 'forward-refused', {thread, surface, event: request.ended})
     return {status: 'app-server-profile'}
   }
-  const text = '【Pirten 原会话补充】原会话撞限后又收到以下要求（那边没有执行，编号 ' + key.slice(0, 8) + '）。请继续完成未做完的工作，并一并处理：\n\n' +
+  let text = '【Pirten 原会话补充】原会话撞限后又收到以下要求（那边没有执行，编号 ' + key.slice(0, 8) + '）。请继续完成未做完的工作，并一并处理：\n\n' +
     added.text
   const images = added.images.slice(0, request.preferences?.images ?? 6)
+  if (request.preferences?.imagesAsPaths && images.length) {
+    text += '\n' + images.map(url => imageText(url, home)).join('\n')
+    images.length = 0
+  }
   const input = [{type: 'text', text, text_elements: []}, ...images.map(url => ({type: 'image', url}))]
   const arrived = async () => (await threadProgress(home, thread, source, text)).delivered
   if (!await arrived()) {
@@ -1096,6 +1108,7 @@ export async function transfer(home, request, launch, prepare,
       return earlier.waiting ? 'needs-open' : 'already-continued'
     }
     brief.gitBranch = await currentBranch(brief.cwd)
+    applyTemplate(request, brief, turn)
     async function saveBrief() {
       brief.sourceBytes = version.size
       const tmp = saved + '.' + owner + '.tmp'
@@ -1103,7 +1116,10 @@ export async function transfer(home, request, launch, prepare,
       await rename(tmp, saved)
     }
     const freshBrief = !queued || !existsSync(saved)
-    if (freshBrief) await saveBrief()
+    if (freshBrief && !queued) {
+      await result.saveImages?.(folder)
+      await saveBrief()
+    }
     async function refresh() {
       if (request.active && !request.active()) return false
       const latest = await readHandoff(home, file, request)
@@ -1179,10 +1195,11 @@ export async function transfer(home, request, launch, prepare,
           }
         }
         if (!live) {
-          const prompt = configuredPrompt(brief.source, saved, request.preferences?.prompt, {
-            cwd: brief.cwd, model: turn.model, provider: request.provider, branch: brief.gitBranch || '',
-            turn: turn.turn_id, time: brief.stoppedAt
-          })
+          if (freshBrief) {
+            await result.saveImages?.(folder)
+            await saveBrief()
+          }
+          const prompt = briefPrompt(brief, saved)
           input = {turn, brief, surface, key, current: allowed, prompt}
           // Every other retry after a failure starts with the other Codex.
           const order = request.reason === 'app-server-failed' && request.retry % 2
@@ -1937,7 +1954,7 @@ async function transferMac(home, request, launch, adapter, desktop, pause, tools
     // for a reader that took over while this attempt was waiting.
     if (await readFile(lock, 'utf8') !== owner) return
     if (!rejected && !existsSync(unsentMarker(saved))) return
-    if (!keepBrief) await rm(saved, { force: true })
+    if (!keepBrief) await removeBrief(home, folder, brief)
     await rm(unsentMarker(saved), { force: true })
     await unlink(lock)
   }
@@ -1952,11 +1969,8 @@ async function transferMac(home, request, launch, adapter, desktop, pause, tools
   }
   try {
     brief.gitBranch = await currentBranch(brief.cwd)
-    if (request.preferences?.prompt && request.preferences.prompt !== defaultPrompt &&
-        !goal && !brief.pendingQuestions?.length && !(belay && request.deleteBelayOriginal)) {
-      brief.customPrompt = request.preferences.prompt
-      brief.variables = {turn: turn.turn_id, provider: request.provider, model: turn.model, time: brief.stoppedAt}
-    }
+    if (!(belay && request.deleteBelayOriginal)) applyTemplate(request, brief, turn)
+    await result.saveImages?.(folder)
     let briefDigest
     async function saveBrief() {
       brief.sourceBytes = version.size

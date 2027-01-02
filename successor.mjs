@@ -18,7 +18,7 @@ export function appServer(codex, env, timeout = 60_000, shared = false) {
   const child = spawn(codex[0], [...codex.slice(1), 'app-server', shared ? 'proxy' : '--stdio'],
     {env, windowsHide: true, shell: false, stdio: ['pipe', 'pipe', 'ignore']})
   const waiting = new Map()
-  let sequence = 0, failed, observeTurn
+  let sequence = 0, failed, observeTurn, listener
   const exited = new Promise(resolve => { child.once('exit', resolve); child.once('error', resolve) })
   function fail(error) {
     failed ??= error
@@ -36,6 +36,7 @@ export function appServer(codex, env, timeout = 60_000, shared = false) {
     // Through the shared daemon, leave them to the user's own window.
     if (message.method) {
       observeTurn?.(message.method, message.params)
+      listener?.(message.method, message.params)
       if (message.id !== undefined && !shared) send({id: message.id, error: {code: -32601, message: 'unsupported'}})
       return
     }
@@ -46,6 +47,8 @@ export function appServer(codex, env, timeout = 60_000, shared = false) {
     else call.resolve(message.result)
   })
   return {
+    exited,
+    onEvent(fn) { listener = fn },
     // A standalone server owns the task. Install this listener before resume
     // so a fast start or finish cannot race its RPC reply.
     holdForTurn(thread, onTurn) {
@@ -84,10 +87,10 @@ export function appServer(codex, env, timeout = 60_000, shared = false) {
       })
     },
     // The writer lock is released when the process exits, so wait for it.
-    async close() {
-      if (child.exitCode !== null) return
-      const timer = setTimeout(() => child.kill(), 10_000)
-      child.stdin.end()
+    async close(grace = 10_000) {
+      if (child.exitCode !== null || child.signalCode !== null) return
+      const timer = setTimeout(() => child.kill(), grace)
+      if (!child.stdin.writableEnded) child.stdin.end()
       await exited
       clearTimeout(timer)
     }
@@ -474,6 +477,10 @@ export async function successorFor(home, {turn, brief, prompt, surface, current,
   // The terminal helper finds a shared tab by the name in its status line.
   // Generated titles often repeat along a chain of handoffs.
   const title = async (server, id) => {
+    if (brief.handoffTitle) {
+      await server.call('thread/name/set', {threadId: id, name: brief.handoffTitle})
+      return
+    }
     if (surface === 'desktop' && desktop) {
       await server.call('thread/name/set', {threadId: id,
         name: 'Pirten 接续 · ' + (path.basename(brief.cwd) || 'Codex').slice(0, 70) + ' · ' + source.slice(-6)})

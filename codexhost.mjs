@@ -121,7 +121,7 @@ export async function launchCodexHost(turn, brief, saved, options, run = runHost
   const args = ['delegate', 'start', '--harness', 'codex', '--cwd', cwd, '--model', turn.model,
     ...(turn.effort ? ['--thinking', turn.effort] : []),
     '--ref', 'codex://threads/' + source, '--request-id', 'pirten-' + source, '--watch', 'false',
-    '--task-name', 'Pirten 接续 · ' + (path.basename(cwd) || 'Codex').slice(0, 70) + ' · ' + source.slice(-6),
+    '--task-name', brief.handoffTitle || 'Pirten 接续 · ' + (path.basename(cwd) || 'Codex').slice(0, 70) + ' · ' + source.slice(-6),
     '--task', options.askBranch ? branchPrompt : message]
   if (!await options.current()) return 'session-changed'
   if (!options.claimTab()) return 'duplicate'

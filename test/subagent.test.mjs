@@ -66,7 +66,7 @@ function harness(extra = {}) {
     async close() {}
   })
   const options = {codex: ['codex'], start, pause: async () => {}, now: () => +time + 2000,
-    desktop: async () => {}, ...extra}
+    desktop: async () => {}, ...(!extra.usage && {parentAllowed: async () => true}), ...extra}
   return {calls, entries, options, added: () => calls.filter(call => call.method === 'thread/queue/add')}
 }
 
@@ -129,9 +129,82 @@ test('parallel failures share one visible message on the root, sent only once', 
   assert.equal(await continueSubagents(home, request, options), 'duplicate')
 })
 
+function ownerTurn(route, turn, response, failed = false) {
+  return started(turn) + record('turn_context', {turn_id: turn, model: route, cwd: 'C:/work'}) +
+    record('token_usage_record', {thread_id: root, session_id: root, turn_id: turn, model: route, response_id: response}) +
+    spawned(child) + completed(turn, failed, 900)
+}
+
+const ownerRow = (req, provider, response_id) => ({...row, kind: undefined, req, provider, response_id,
+  status: 200, upstream_status: 200})
+
+test('a selected child cannot notify an unselected parent, even after a failed main turn or through a group', async t => {
+  for (const route of ['myag/' + model, 'group/team']) {
+    const {home} = await setup(t, {[root]: rootMeta + ownerTurn(route, 'root', 'main', true), [child]: failedThread(child)})
+    const usage = path.join(home, 'usage.jsonl')
+    const rows = [ownerRow(route, 'myag', 'main'), {...ownerRow(route, provider, 'child'), kind: 'collab_spawn'},
+      {...ownerRow(route, provider, 'main'), kind: 'compact'}]
+    await writeFile(usage, rows.map(item => JSON.stringify(item)).join('\n') + '\n')
+    const {options, calls} = harness({usage, now: () => +time + 65_000})
+    assert.equal(await continueSubagents(home, request, options), 'parent-unselected')
+    assert.equal(await status(home, child), 'parent-unselected')
+    assert.deepEqual(calls, [])
+    assert.deepEqual(await recoverSubagents(home, new Set([provider]), 0, +time + 70_000), [])
+  }
+})
+
+test('only a verified parent reply authorizes a notice and a provider switch withdraws the queued notice', async t => {
+  const route = 'group/team'
+  const {home, file} = await setup(t, {[root]: rootMeta + ownerTurn(route, 'root', 'ok'), [child]: failedThread(child)})
+  const usage = path.join(home, 'usage.jsonl')
+  const allowed = async (id = provider) => [provider, 'p2'].includes(id)
+  const {options, entries, calls} = harness({usage, allowed})
+  await writeFile(usage, JSON.stringify(ownerRow(route, 'p2', 'ok')) + '\n')
+  assert.equal(await continueSubagents(home, request, options), 'subagent-queued')
+  assert.equal(entries.length, 1)
+  await appendFile(file(root), ownerTurn(route, 'later', 'changed'))
+  await appendFile(usage, JSON.stringify(ownerRow(route, 'myag', 'changed')) + '\n')
+  assert.equal(await continueSubagents(home, request, options), 'cancelled')
+  assert.equal(entries.length, 0)
+  assert.equal(calls.filter(c => c.method === 'thread/queue/start').length, 0)
+  assert.equal(await status(home, child), 'cancelled')
+})
+
+for (const cap of [100, 140])
+test(`a ${cap}-call refusal asks the parent to continue in an independent Codex session`, async t => {
+  const route = 'p2/' + model
+  const {home} = await setup(t, {[root]: rootMeta + ownerTurn(route, 'root', 'ok'), [child]: failedThread(child)})
+  const usage = path.join(home, 'usage.jsonl')
+  await writeFile(usage, JSON.stringify(ownerRow(route, 'p2', 'ok')) + '\n')
+  const allowed = async (id = provider) => [provider, 'p2'].includes(id)
+  const {options, added} = harness({usage, allowed})
+  const err = `pirten: 本会话累计调用已达 ${cap} 次上限，跨日不清零，重发也可能计次。请新开会话继续。`
+  const failure = childCandidate({...row, err}, +time, provider)
+  assert.equal(await continueSubagents(home, failure, options), 'subagent-queued')
+  const text = added()[0].params.input[0].text
+  assert.match(text, /独立的新 Codex 会话/)
+  assert.doesNotMatch(text, cap === 100 ? /140 次/ : /100 次/)
+  assert.doesNotMatch(text, /请派新的子代理/)
+  assert.ok(text.includes(child + '.brief.json'))
+  const [recovered] = await recoverSubagents(home, new Set([provider]), 0, +time + 3000)
+  assert.equal(recovered.sharedLimit, true)
+  assert.equal(await continueSubagents(home, recovered, options), 'subagent-queued')
+  assert.equal(added().length, 1)
+})
+
+test('a child success under the same session cannot supply a missing parent receipt', async t => {
+  const {home} = await setup(t, {[root]: rootMeta + ownerTurn(request.model, 'root', 'main'), [child]: failedThread(child)})
+  const usage = path.join(home, 'usage.jsonl')
+  await writeFile(usage, JSON.stringify({...ownerRow(request.model, provider, 'main'), kind: 'collab_spawn'}) + '\n')
+  const {options, calls} = harness({usage})
+  assert.equal(await continueSubagents(home, request, options), 'parent-unselected')
+  assert.deepEqual(calls, [])
+})
+
 test('independent subagent scope, custom notices and recovery from the child record alone', async t => {
+  // Older pending requests omit the shared limit. The failed turn still has the supplier message.
   const {home} = await setup(t, {[root]:rootMeta + started('root') + spawned(child) + completed('root', false, 900),
-    [child]:failedThread(child)})
+    [child]:failedThread(child).replace(limit, '本会话累计调用已达100次上限，请新开会话继续。')})
   const {options, added} = harness()
   const skipped = {...request, preferences:continuation({targets:['cli']})}
   assert.equal(await continueSubagents(home, skipped, options), 'out-of-scope')
@@ -145,6 +218,7 @@ test('independent subagent scope, custom notices and recovery from the child rec
     '【Pirten 子代理接续】核对 ' + root + ' 的 1 项失败任务\n「Ada」见「' + brief + '」 供应商 pirten')
   const [pending] = await recoverSubagents(home, new Set([provider]), 0, +time + 1000)
   assert.equal(pending.trigger, 'turn')
+  assert.equal(pending.sharedLimit, true)
   assert.equal(await continueSubagents(home, {...pending, preferences}, options), 'subagent-queued')
   assert.equal(added().length, 1)
   assert.deepEqual(await recoverSubagents(home, new Set([provider]), +time, +time + 1000), [])
@@ -348,14 +422,17 @@ test('a waiting subagent failure survives a host restart in the usage cursor', a
   }
   const first = boot()
   await first.read(+time, new Set([provider]))
-  await appendFile(usage, JSON.stringify(row) + '\n')
+  const rejected = {...row, err: '本会话累计调用已达 100 次上限，请新开会话继续。'}
+  await appendFile(usage, JSON.stringify(rejected) + '\n')
   await first.read(+time, new Set([provider]))
-  assert.deepEqual(first.seen, [request])
+  assert.deepEqual(first.seen, [childCandidate(rejected, +time, provider)])
+  assert.equal(first.seen[0].sharedLimit, true)
   // Much later, with no newer traffic, a new host still has it until it completes.
   const second = boot()
   await second.read(+time + 3600_000, new Set([provider]))
   assert.equal(second.seen.length, 1)
   assert.equal(second.seen[0].child, true)
+  assert.equal(second.seen[0].sharedLimit, true)
   second.read.complete(second.seen[0])
   await second.read(+time + 3600_000, new Set([provider]))
   const third = boot()

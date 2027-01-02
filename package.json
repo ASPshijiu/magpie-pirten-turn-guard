@@ -1,9 +1,10 @@
 {
   "name": "magpie-pirten-turn-guard",
-  "version": "1.17.4",
+  "version": "1.17.5",
   "private": true,
   "license": "MIT",
   "type": "module",
+  "main": "./worker-tools.mjs",
   "description": "Pirten百轮守护 · 在 Windows 和 macOS 上在上游 HTTP 400 中断后接续 Codex CLI 和桌面端任务，Mac 另支持 CodexHost 和 Belay。",
   "keywords": [
     "magpie-plugin",
@@ -21,8 +22,13 @@
   },
   "files": [
     "pirten.hooks.mjs",
+    "worker-tools.mjs",
+    "workers.mjs",
+    "worker-session.mjs",
+    "worker-gateway.mjs",
     "usage.mjs",
     "privacy.middleware.mjs",
+    "images.mjs",
     "handoff.mjs",
     "launch.mjs",
     "successor.mjs",
@@ -61,8 +67,8 @@
   "magpie": {
     "name": "Pirten百轮守护",
     "summary": {
-      "zh": "GPT 实验上限 130 轮 / 140 次调用 / 400K 输入。上游返回 HTTP 400 且 Codex 同轮失败后自动接续。",
-      "en": "Continue after an upstream HTTP 400 ends a Codex turn. GPT (experimental) 130 replies / 140 calls / 400K input."
+      "zh": "GPT 单会话上限 100 轮 / 100 次调用 / 250K 单次输入。上游返回 HTTP 400 且 Codex 同轮失败后自动接续。",
+      "en": "Continue after an upstream HTTP 400 ends a Codex turn. GPT session limits are 100 replies / 100 calls / 250K input tokens per request."
     },
     "hooks": "./pirten.hooks.mjs",
     "middleware": "./privacy.middleware.mjs",
@@ -94,6 +100,8 @@
       "archiveClosedBelay": false,
       "belayIdleMinutes": 0,
       "continueSubagents": false,
+      "workerRoot": "",
+      "workerWrite": false,
       "deliveryMode": "auto",
       "historyViewer": false,
       "targets": [
@@ -118,6 +126,8 @@
       "progressMessages": 12,
       "fileCount": 80,
       "imageCount": 6,
+      "imagesAsPaths": false,
+      "handoffRetentionHours": 24,
       "includeTools": true
     },
     "page": {
@@ -126,7 +136,7 @@
         "zh": "Pirten百轮守护",
         "zh-TW": "Pirten百輪守護"
       },
-      "file": "page/index.html"
+      "file": "page/providers.html"
     }
   },
   "scripts": {

@@ -9,19 +9,21 @@ import { createInterface } from 'node:readline'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { isDeepStrictEqual as equal, promisify } from 'node:util'
 import * as zlib from 'node:zlib'
-import { isLocalCodexUsage, isModelRoute, sessionSurface, samePath, threadSurface } from './handoff.mjs'
+import { isLocalCodexUsage, isModelRoute, sessionSurface, samePath, sharedCallLimit, threadSurface } from './handoff.mjs'
 import { scanLog, usageArchives } from './logs.mjs'
 import { sandboxFor, threadId, withServer, writerHeld } from './successor.mjs'
 import { indexedThreads, parentOf } from './threads.mjs'
 
 const run = promisify(execFile)
 const idle = 30 * 60_000
-const childIdle = 30_000
+export const childIdle = 30_000
 const retry = 10 * 60_000
+const replyLimit = 100
 const reviewHeadroom = 10
 const reviews = new Set()
 export const finishReviews = () => Promise.allSettled([...reviews])
-const context = /^(?:# AGENTS\.md instructions|Sent by Codex from task |<(?:environment_context|turn_aborted|subagent_notification|external_browser_tabs|codex_delegation|permissions instructions|collaboration_mode|system_reminder|send_user_message))/
+const agentsHeader = /^# AGENTS\.md instructions(?=\s|$)/
+const context = /^(?:Sent by Codex from task |<(?:environment_context|turn_aborted|subagent_notification|external_browser_tabs|codex_delegation|permissions instructions|collaboration_mode|system_reminder|send_user_message))/
 const report = (id, status) => console.info('[pirten-review]', id.slice(-8), status)
 const stamp = async file => {
   const info = await stat(file)
@@ -47,13 +49,22 @@ async function* events(file) {
   } finally { input.destroy() }
 }
 
-export function indexResponse(index, row) {
-  if (!row?.response_id || !row.provider || row.status !== 200 || (row.kind && row.kind !== 'collab_spawn') ||
-      (row.upstream_status != null && row.upstream_status !== 200) ||
+export function indexResponse(index, row, exhausted) {
+  if (!row?.provider || (row.kind && row.kind !== 'collab_spawn') ||
       !isLocalCodexUsage(row, {includeGuard: true}) || row.ep?.split(' → ')[0] !== '/v1/responses') return
-  // A group route can hide the model. Use the served model when available.
+  // A cumulative call refusal applies to siblings. Never infer it from a
+  // local reply count, a context error or another supplier on the same root.
+  if (row.status === 400 && row.upstream_status === 400 && row.err_type !== 'agent_canceled' &&
+      sharedCallLimit(row.err)) {
+    exhausted?.add(row.session + ':' + row.provider)
+  }
+  if (!row.response_id || row.status !== 200 || (row.upstream_status != null && row.upstream_status !== 200) ||
+      row.usage_unknown || row.err_type === 'agent_canceled' || (row.out != null && !(row.out > 0))) return
+  // Some older logs lack both stop and token counts. A current Pirten stream
+  // can have an ID and HTTP 200 before a completed response has arrived.
+  if (row.provider === 'pirten' && (row.ws || row.out != null || row.stop != null) &&
+      (row.stop !== 'completed' || row.upstream_status !== 200 || !(row.out > 0))) return
   const model = row.req || row.provider + '/' + row.model
-  const replyLimit = /(?:^|\/)gpt(?:[\d._-]|$)/i.test(row.model || model) ? 130 : 100
   const entry = {session: row.session, model, replyLimit,
     provider: row.provider, tools: Boolean(row.up_parts?.tools)}
   const id = row.response_id
@@ -64,19 +75,22 @@ async function responseIndex(file, cache) {
   const archives = await usageArchives(file)
   const versions = await Promise.all(archives.map(stamp))
   if (!equal(cache.archives, {archives, versions})) {
-    const past = new Map()
+    const past = new Map(), exhausted = new Set()
     for (const name of archives) {
-      try { await scanLog(name, row => indexResponse(past, row)) }
+      try { await scanLog(name, row => indexResponse(past, row, exhausted)) }
       catch { report('worker', 'unreadable-archive') }
     }
     cache.past = past
+    cache.pastExhausted = exhausted
     cache.archives = {archives, versions}
     cache.live = undefined
   }
   const live = existsSync(file) ? await stamp(file) : null
   if (!equal(cache.live, live)) {
     const index = new Map(cache.past)
-    if (live) await scanLog(file, row => indexResponse(index, row))
+    const exhausted = new Set(cache.pastExhausted)
+    if (live) await scanLog(file, row => indexResponse(index, row, exhausted))
+    cache.exhausted = exhausted
     cache.index = index
     cache.live = live
   }
@@ -99,10 +113,16 @@ function restoreSettings(turn, applied) {
     ? {approvalPolicy, permissions: ':workspace'} : {approvalPolicy, sandboxPolicy: policy}
 }
 
-function hasQuestion(content) {
+export function userInput(content) {
   const parts = typeof content === 'string' ? [{text: content}] : content || []
-  return parts.some(part => part.text?.trim() && !context.test(part.text.trim()) &&
-    !part.text.trimStart().startsWith('【Pirten 子代理补审】'))
+  let rules = false, task = false
+  for (const part of parts) {
+    const text = part.text?.trim()
+    if (!text) continue
+    if (agentsHeader.test(text)) rules = true
+    else if (!context.test(text) && !text.startsWith('【Pirten 子代理补审】')) task = true
+  }
+  return {rules, task}
 }
 
 // Counts are per response ID, per provider and per child, even for siblings
@@ -110,6 +130,9 @@ function hasQuestion(content) {
 export async function summarize(records, id, index, observation = {}, home) {
   let meta, session, parent, turn, started, complete, latest, applied, restored, workspace
   let agentPath, delegated = false, questionProvider
+  // Codex can send AGENTS.md and a task before the same response.
+  let pendingRules = false, rulesProvider, workerTools = false, firstTurn
+  const countedRules = new Set()
   const answered = new Set()
   const counts = new Map(), replies = new Set(), calls = new Map()
   const pending = new Set(), returned = new Set()
@@ -129,7 +152,9 @@ export async function summarize(records, id, index, observation = {}, home) {
         trusted = item.thread_source === 'subagent' &&
           ['codex-tui', 'Codex Desktop', 'codex_work_desktop', 'pirten_guard'].includes(item.originator)
         Object.assign(observation, {parent, session})
-      } else if (session !== id || observation.parent || !sessionSurface(item, id)) return
+      } else if (session !== id || observation.parent ||
+          (!sessionSurface(item, id) && !(observation.worker && item.thread_source === 'pirten_worker' &&
+            item.originator === 'pirten_guard'))) return
       meta = item
     } else if (type === 'turn_context') {
       turn = item
@@ -137,9 +162,14 @@ export async function summarize(records, id, index, observation = {}, home) {
       if (item.sandbox_policy?.type === 'workspace-write') workspace = item
     } else if (type === 'event_msg') {
       if (item.type === 'task_started') {
+        // Keep the initial preamble, never a previous or inherited turn's rules.
+        if (state !== 'waiting') pendingRules = false
+        rulesProvider = undefined
         started = item.turn_id
+        firstTurn ??= started
         turn = complete = latest = restored = undefined
         state = 'running'
+        calls.clear()
         pending.clear()
         returned.clear()
         asked = false
@@ -152,6 +182,11 @@ export async function summarize(records, id, index, observation = {}, home) {
         started = complete = undefined
       } else if (item.type === 'task_complete') {
         const ok = !item.error && item.turn_id === started
+        if (ok && threadId.test(started) && rulesProvider && !countedRules.has(rulesProvider)) {
+          countedRules.add(rulesProvider)
+          questions++
+          counts.get(rulesProvider).questions++
+        }
         if (ok && parent && threadId.test(started) && questionProvider && !answered.has(started)) {
           answered.add(started)
           questions++
@@ -161,19 +196,25 @@ export async function summarize(records, id, index, observation = {}, home) {
         complete = ok ? Date.parse(timestamp) : undefined
       }
     } else if (type === 'response_item') {
+      // Magpie omits up_parts on some Codex transports. Only a real developer
+      // tool declaration in this worker's input can supply the missing evidence.
+      if (observation.worker && item.type === 'additional_tools' && item.role === 'developer' &&
+          Array.isArray(item.tools) && item.tools.some(tool => tool?.name)) workerTools = true
       // Codex can append a late child notification to an idle v1 parent.
       if (complete && metadata?.client_authored === false && item.type === 'message' && item.role === 'user' &&
           equal(item.internal_chat_message_metadata_passthrough?.content_item_kinds,
             ['multi_agent.subagent_notification'])) continue
       complete = undefined
-      if (agentPath) {
-        // Only the task envelope is visible. Never read the sealed payload.
-        if (item.type === 'agent_message' && item.recipient === agentPath &&
-            item.content?.some(part => part.type === 'input_text' && /^Message Type: NEW_TASK(?:\s|$)/.test(part.text))) {
-          asked = true
-          delegated = true
-        }
-      } else if (item.type === 'message' && item.role === 'user') asked ||= hasQuestion(item.content)
+      if (item.type === 'message' && item.role === 'user') {
+        const input = userInput(item.content)
+        pendingRules ||= input.rules
+        if (!agentPath) asked ||= input.task
+      } else if (agentPath && item.type === 'agent_message' && item.recipient === agentPath &&
+          item.content?.some(part => part.type === 'input_text' && /^Message Type: NEW_TASK(?:\s|$)/.test(part.text))) {
+        // v2 tasks must be addressed to this child. Never read the sealed payload.
+        asked = true
+        delegated = true
+      }
       if (item.call_id && ['function_call', 'custom_tool_call'].includes(item.type)) pending.add(item.call_id)
       if (item.call_id && ['function_call_output', 'custom_tool_call_output'].includes(item.type)) returned.add(item.call_id)
     } else if (type === 'token_usage_record') {
@@ -183,6 +224,14 @@ export async function summarize(records, id, index, observation = {}, home) {
       const own = meta && started && item.thread_id === id && [session, id].includes(item.session_id) && item.turn_id === started
       if (own && !rid) missing++
       const fresh = own && rid && !replies.has(rid)
+      // Only the worker's first confirmed response can attest to its initial
+      // input. A retry, later follow-up or sibling must never supply it.
+      const initial = observation.worker && fresh && !replies.size && started === firstTurn &&
+        observation.firstRequest?.responseId === rid ? observation.firstRequest : undefined
+      if (initial) {
+        pendingRules &&= initial.rules
+        asked &&= initial.tasks > 0
+      }
       if (fresh) {
         replies.add(rid)
         if (asked && !parent) questions++
@@ -193,9 +242,21 @@ export async function summarize(records, id, index, observation = {}, home) {
         if (fresh) {
           const values = counts.get(row.provider) || {questions: 0, replies: 0, tools: false, pair: false}
           values.replies++
+          if (observation.worker) {
+            if (started === firstTurn) values.firstTurnReplies = (values.firstTurnReplies || 0) + 1
+            if (initial) values.initialQuestions = Number(initial.rules) + initial.tasks
+          }
+          if (pendingRules) rulesProvider ??= row.provider
+          // A quota refusal or interruption can follow successful worker replies.
+          // Count the preamble when its first matched response arrives, once.
+          if (observation.worker && pendingRules && !countedRules.has(row.provider)) {
+            countedRules.add(row.provider)
+            questions++
+            values.questions++
+          }
           if (parent && asked) questionProvider ??= row.provider
           if (!parent && asked) values.questions++
-          values.tools ||= row.tools
+          values.tools ||= row.tools || workerTools || Boolean(initial?.tools)
           for (const call of returned) if (calls.get(call) === row.provider) values.pair = true
           for (const call of pending) calls.set(call, row.provider)
           counts.set(row.provider, values)
@@ -203,6 +264,7 @@ export async function summarize(records, id, index, observation = {}, home) {
       }
       pending.clear()
       returned.clear()
+      pendingRules = false
       asked = false
     }
   }
@@ -217,7 +279,8 @@ export async function summarize(records, id, index, observation = {}, home) {
     localReplies: replies.size, provider: latest?.provider ?? null, byProvider: Object.fromEntries(counts)})
   if (missing) observation.missingResponseIds = missing
   if (unmatched) observation.unmatchedReplies = unmatched
-  if (!trusted || !turn || !latest || !Number.isFinite(complete) || !threadId.test(started) ||
+  // A tool-owned worker may supply statistics, never an idle-review target.
+  if (observation.worker || !trusted || !turn || !latest || !Number.isFinite(complete) || !threadId.test(started) ||
       turn.turn_id !== started || latest.model !== turn.model || !isModelRoute(turn.model) || (parent && unmatched)) return
   const cwd = turn.cwd || meta.cwd
   let permissions = restoreSettings(turn, applied)
@@ -227,16 +290,17 @@ export async function summarize(records, id, index, observation = {}, home) {
     else if (workspace?.cwd === cwd && workspace.permission_profile) permissions = restoreSettings(workspace, restored)
   }
   Object.assign(observation, {turn: started, finished: complete})
-  // A plugin-created session can belong to either the terminal or the desktop.
-  // Without its original window record, never take its writer in the background.
+  // Unknown successors still need an owner. Only a confirmed desktop thread
+  // can borrow an unused writer under the Windows activity guard.
   const surface = !parent && (home ? await threadSurface(home, meta, id) : sessionSurface(meta, id))
-  const requiresOwner = !parent && !['cli', 'shared', 'exec'].includes(surface)
+  const requiresOwner = !parent && !['cli', 'shared', 'exec', 'desktop'].includes(surface)
   return {thread: id, session, parent, turn: started, model: latest.model, provider: latest.provider, cwd, permissions,
     replyLimit: latest.replyLimit, agentPath,
-    requiresOwner, finished: complete, direct: !(parent && meta.multi_agent_version === 'v2'), ...counts.get(latest.provider)}
+    requiresOwner, desktop: surface === 'desktop', finished: complete,
+    direct: !(parent && meta.multi_agent_version === 'v2'), ...counts.get(latest.provider)}
 }
 
-function reviewStatus(target, record, settings, now) {
+export function reviewStatus(target, record, settings, now) {
   if (record.archived) return 'archived'
   if (!target) return record.state === 'completed' ? 'unverified' : record.state
   if (target.finished < settings.reviewSince) return 'before-enabled'
@@ -304,10 +368,76 @@ async function finishReview(server, target, turn, file) {
   report(target.thread, 'review-settings-changed')
 }
 
+// Read only the time of the last input and the foreground executable. Never
+// inspect window titles, keystrokes or the contents of the user's desktop.
+let activity
+export async function desktopAvailability() {
+  if (process.platform !== 'win32' || !globalThis.Bun) return () => false
+  if (activity) return activity
+  const {dlopen, ptr} = await import('bun:ffi')
+  const ui = dlopen('user32.dll', {
+    GetLastInputInfo: {args: ['ptr'], returns: 'i32'},
+    GetForegroundWindow: {args: [], returns: 'ptr'},
+    GetWindowThreadProcessId: {args: ['ptr', 'ptr'], returns: 'u32'}
+  }).symbols
+  const os = dlopen('kernel32.dll', {
+    GetTickCount: {args: [], returns: 'u32'},
+    OpenProcess: {args: ['u32', 'i32', 'u32'], returns: 'ptr'},
+    QueryFullProcessImageNameW: {args: ['ptr', 'u32', 'ptr', 'ptr'], returns: 'i32'},
+    CloseHandle: {args: ['ptr'], returns: 'i32'}
+  }).symbols
+  const last = new Uint32Array([8, 0]), pid = new Uint32Array(1)
+  const name = new Uint16Array(1024), size = new Uint32Array(1)
+  activity = () => {
+    if (!ui.GetLastInputInfo(ptr(last))) return false
+    if (((os.GetTickCount() - last[1]) >>> 0) >= 60_000) return true
+    const hwnd = ui.GetForegroundWindow()
+    if (!hwnd || !ui.GetWindowThreadProcessId(hwnd, ptr(pid))) return false
+    const process = os.OpenProcess(0x1000, 0, pid[0]) // PROCESS_QUERY_LIMITED_INFORMATION
+    if (!process) return false
+    try {
+      size[0] = name.length
+      if (!os.QueryFullProcessImageNameW(process, 0, ptr(name), ptr(size))) return false
+      return !/^(codex|chatgpt)\.exe$/i.test(path.win32.basename(String.fromCharCode(...name.subarray(0, size[0]))))
+    } finally { os.CloseHandle(process) }
+  }
+  return activity
+}
+
+// This timer belongs only to a private review process. Watch from before
+// resume, including a stalled RPC. Never interrupt a proxy or a user's turn.
+function watchDesktop(server, threadId, available) {
+  let turnId, yielding = false, deadline
+  const until = Date.now() + 30 * 60_000
+  function interrupt() {
+    if (turnId) void server.call('turn/interrupt', {threadId, turnId}).catch(() => {})
+  }
+  function ready() {
+    if (yielding) return false
+    try { if (Date.now() < until && available()) return true } catch {}
+    yielding = true
+    clearInterval(timer)
+    report(threadId, 'desktop-yield')
+    interrupt()
+    // Allow the normal completion handler to restore the previous settings.
+    deadline = setTimeout(() => { void server.close(500) }, 2500)
+    return false
+  }
+  const timer = setInterval(ready, 250)
+  return {ready, started(id) { turnId = id; if (yielding) interrupt() },
+    stop() { clearInterval(timer); clearTimeout(deadline) }}
+}
+
+async function queued(server, threadId) {
+  const page = await server.call('thread/queue/list', {threadId})
+  return page.data?.length !== 0 || Boolean(page.nextCursor)
+}
+
 // Only a checked, idle thread may receive the review. Keep the server
 // until its completion notification, then restore exactly that turn.
-export async function directReview(server, shared, target, file, prompt, claim) {
+export async function directReview(server, shared, target, file, prompt, claim, guard) {
   if (target.requiresOwner && !shared) return 'owner-required'
+  if (target.desktop && !shared && !guard) return 'desktop-busy'
   if (!target.permissions) return 'settings-unavailable'
   const threadId = target.thread
   if (target.permissions.sandboxPolicy) {
@@ -317,11 +447,8 @@ export async function directReview(server, shared, target, file, prompt, claim) 
       return 'settings-unavailable'
     }
   }
-  const pending = async () => {
-    const page = await server.call('thread/queue/list', {threadId})
-    return page.data?.length !== 0 || Boolean(page.nextCursor)
-  }
-  if (await pending()) return 'queued-pending'
+  if (await queued(server, threadId)) return 'queued-pending'
+  if (guard && !await guard.beforeResume()) return 'desktop-busy'
   const {thread} = shared ? await server.call('thread/read', {threadId})
     : await server.call('thread/resume', {threadId, excludeTurns: true})
   if (shared && (target.parent || target.relay) && thread?.id === threadId && thread.status?.type === 'notLoaded') {
@@ -330,19 +457,25 @@ export async function directReview(server, shared, target, file, prompt, claim) 
   if (!sameThread(thread, target) || thread.canAcceptDirectInput !== true) return 'not-writable'
   const latest = await lastTurn(server, threadId)
   if (latest?.id !== target.turn || latest.status !== 'completed' || latest.error) return 'changed'
-  if ((target.parent || target.relay) && await pending()) return 'queued-pending'
-  if (!await claim()) return 'changed'
+  if ((target.desktop || target.parent || target.relay) && await queued(server, threadId)) return 'queued-pending'
+  if (guard && !guard.ready()) return 'desktop-busy'
+  if (!await claim(guard?.ready)) return guard && !guard.ready() ? 'desktop-busy' : 'changed'
   server.holdForTurn(threadId)
   const {turn} = await server.call('turn/start', {threadId, input: [{type: 'text', text: prompt, text_elements: []}],
     approvalPolicy: 'never', sandboxPolicy: {type: 'readOnly', networkAccess: false}})
+  guard?.started(turn.id)
   // Let an already submitted review finish restoring its settings when
   // the switch is turned off. Bound the wait if the server stops responding.
   let timeout
   const limit = new Promise(resolve => { timeout = setTimeout(resolve, 30 * 60_000) })
   const finished = Promise.race([server.finished, limit]).then(() => finishReview(server, target, turn.id, file))
     .catch(() => report(threadId, 'review-restore-failed'))
-    .finally(() => {
+    .finally(async () => {
       clearTimeout(timeout)
+      if (guard) {
+        guard.stop()
+        await server.close(500)
+      }
       reviews.delete(finished)
     })
   reviews.add(finished)
@@ -364,15 +497,32 @@ async function queueRelay(server, target, prompt, claim) {
   return 'relay-queued'
 }
 
-async function deliver(home, commands, target, file, prompt, claim, claimed) {
-  // The owner can disappear after the scan. Use only the proxy in this case,
-  // never a standalone app-server that would resume and lock the conversation.
+export async function deliver(home, commands, target, file, prompt, claim, claimed, current,
+    {open = withServer, availability = desktopAvailability} = {}) {
+  // Pin an existing owner to the proxy for this pass, even if it disappears.
   const shared = target.requiresOwner || await writerHeld(home, target.thread)
+  const available = target.desktop && !shared ? await availability() : undefined
+  if (available && !available()) return 'desktop-busy'
   const env = {...process.env, CODEX_HOME: home}
   delete env.CODEX_INTERNAL_ORIGINATOR_OVERRIDE
   for (const command of commands) {
     try {
-      const result = await withServer(command, env, server => directReview(server, shared, target, file, prompt, claim), shared)
+      const result = await open(command, env, async server => {
+        if (!available) return directReview(server, shared, target, file, prompt, claim)
+        const guard = watchDesktop(server, target.thread, available)
+        guard.beforeResume = async () => await current() && !await writerHeld(home, target.thread) && guard.ready()
+        let submitted = false
+        try {
+          const status = await directReview(server, false, target, file, prompt, claim, guard)
+          submitted = status === 'submitted'
+          return status
+        } finally {
+          if (!submitted) {
+            guard.stop()
+            await server.close(500)
+          }
+        }
+      }, shared)
       if (result !== 'owner-busy') return result
     } catch {
       // A lost turn/start acknowledgement is never retried.
@@ -381,7 +531,7 @@ async function deliver(home, commands, target, file, prompt, claim, claimed) {
   }
   if (target.relay && shared && await writerHeld(home, target.thread)) {
     for (const command of commands) {
-      try { return await withServer(command, env, server => queueRelay(server, target, prompt, claim)) }
+      try { return await open(command, env, server => queueRelay(server, target, prompt, claim)) }
       catch { if (claimed()) return 'unconfirmed' }
     }
   }
@@ -414,7 +564,7 @@ export async function assignReview(target, repo, ledger, current, send) {
   if (!sha) return 'no-commit'
   const mark = path.join(ledger, sha + '.commit')
   let claimed = false
-  async function claim() {
+  async function claim(ready = () => true) {
     if (claimed || !await current()) return false
     let ownTurn = false, ownCommit = false
     try {
@@ -422,7 +572,7 @@ export async function assignReview(target, repo, ledger, current, send) {
       ownTurn = true
       await writeFile(mark, key, {flag: 'wx', mode: 0o600})
       ownCommit = true
-      claimed = await current()
+      claimed = await current() && ready()
       return claimed
     } catch (error) {
       if (error.code === 'EEXIST') return false
@@ -511,6 +661,7 @@ export function reviewScanner(home, usage, {lookup = indexedThreads, send = deli
         target = await summarize(events(file), id, index, record, home)
         if (!equal(version, await stamp(file))) continue
         status = reviewStatus(target, record, settings, time)
+        if (status === 'due' && cache.exhausted.has(target.session + ':' + target.provider)) status = 'session-limit'
         if (child) update(id, {...record, review: status})
         if (status !== 'due') {
           const next = status === 'waiting' ? target.finished + (child ? childIdle : idle) : Infinity
@@ -551,6 +702,7 @@ export function reviewScanner(home, usage, {lookup = indexedThreads, send = deli
         const owner = await summarize(events(rootFile), root.id, index, {}, home)
         if (!owner || owner.parent || owner.finished < since || !settings.providers.includes(owner.provider) ||
             time - Math.max(rootVersion.mtime, owner.finished) < childIdle) return 'parent-waiting'
+        if (cache.exhausted.has(owner.session + ':' + owner.provider)) return 'parent-limit'
         owner.relay = 'pirten-review-' + id + '-' + target.turn
         relay = {target: owner, file: rootFile, version: rootVersion}
         if (!await current()) return 'changed'
@@ -565,7 +717,8 @@ export function reviewScanner(home, usage, {lookup = indexedThreads, send = deli
       } catch { status = 'unavailable' }
       const dispatched = ['submitted', 'relayed', 'relay-queued', 'unconfirmed'].includes(status)
       if (dispatched) sent++
-      const next = dispatched || status === 'already-sent' ? Infinity : time + (child ? childIdle : retry)
+      const next = dispatched || status === 'already-sent' ? Infinity : time +
+        (child || target.desktop && ['desktop-busy', 'owner-busy', 'not-writable'].includes(status) ? childIdle : retry)
       known.set(id, {file, version, updatedAt, next})
       if (child) update(id, {...record, review: status})
       report(id, status)

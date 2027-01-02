@@ -146,7 +146,7 @@ async function fixture(t,meta={}){
   const response=async()=>{
     const body=await readFile(saved,'utf8')
     await writeFile(dest,header(reader,'pirten_guard')+user('<environment_context>')+turn('branch')+user(branchPrompt)+turn('next')+
-      user(promptFor(id,saved))+line('response_item',{type:'function_call_output',output:body})+line('token_usage_record',{thread_id:reader,turn_id:'next'}))
+      user(promptFor(id,saved,false,undefined,'接续原会话'))+line('response_item',{type:'function_call_output',output:body})+line('token_usage_record',{thread_id:reader,turn_id:'next'}))
   }
   return {home,dir,file,log,dest,saved,response}
 }
@@ -246,7 +246,7 @@ test('Mac 桌面端核实来源、交接回执和接手轮次，等待写入锁�
   const invoke=()=>transfer(home,{...request,askBranch:true,macDesktop:desktop,onHandoff:t=>{ticket=t}},()=>assert.fail('不应调用 CodexHost'))
   assert.equal(await invoke(),'desktop');assert.deepEqual(opened,[reader]);assert.equal(ticket.reader,reader)
   assert.equal(await invoke(),'duplicate')
-  assert.equal(await cleanupReadBrief(home,reader,'desktop',r=>{proof=r}),'removed')
+  assert.equal(await cleanupReadBrief(home,reader,'desktop',r=>{proof=r}),'retained')
   assert.equal(proof.readerTurn,'next');assert.equal(proof.desktopDigest,ticket.desktop.briefDigest)
   const config=path.join(home,'config');await writeFile(config,'{}');const queue=archiveQueue(home,config)
   const locks=path.join(home,'thread-writer-locks'),lock=path.join(locks,id+'.lock')

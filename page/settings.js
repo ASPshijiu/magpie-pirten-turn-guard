@@ -22,6 +22,8 @@ const manualResume = document.querySelector('#manual-resume')
 const manualInfo = document.querySelector('#manual-info')
 const protectSubagents = document.querySelector('#protect-subagents')
 const protectMagpie = document.querySelector('#protect-magpie')
+const workerRoot = document.querySelector('#workerRoot')
+const workerWrite = document.querySelector('#workerWrite')
 const idleReview = document.querySelector('#idleReview')
 const reviewRepo = document.querySelector('#reviewRepo')
 const providers = document.querySelector('#providers')
@@ -215,6 +217,39 @@ function renderManual(current, paused) {
       '只显示过去 24 小时仍停在失败轮次的普通对话。接续会使用供应商额度。'
 }
 
+const workerStates = {starting:'准备中', running:'运行中', cancelling:'停止中', continuing:'接续中',
+  'review-wait':'等待补审', 'needs-input':'等待主代理答复',
+  completed:'已完成', failed:'失败', cancelled:'已取消', interrupted:'需核实'}
+let workerSnapshot
+function renderWorkers(current) {
+  if (!workerRoot || !workerWrite) return
+  const rows = current && Array.isArray(runtime.workers) ? runtime.workers : []
+  const snapshot = JSON.stringify([rows, options.workerRoot])
+  if (snapshot === workerSnapshot) return
+  workerSnapshot = snapshot
+  const active = rows.filter(row => ['starting','running','cancelling','continuing','review-wait'].includes(row.state)).length
+  const questions = rows.filter(row => row.state === 'needs-input').length
+  const summary = [active && active + ' 项进行中', questions && questions + ' 项待答复'].filter(Boolean)
+  document.querySelector('#worker-summary').textContent = summary.join(' · ') || (options.workerRoot ? '已开启' : '未开启')
+  document.querySelector('#worker-list').replaceChildren(...rows.map(row => {
+    const line = document.createElement('div')
+    const state = document.createElement('span')
+    state.textContent = row.short + ' · ' + (workerStates[row.state] || '未知') + (row.continued ? ' · 已接续' : '')
+    const counts = document.createElement('small')
+    if (Number.isInteger(row.replies)) {
+      const details = [row.questions + ' 次提问', row.replies + ' 次回复']
+      if (Number.isInteger(row.firstTurnReplies) && row.firstTurnReplies !== row.replies) {
+        details.push('首段 ' + row.firstTurnReplies + ' 次')
+      }
+      if (row.confirmed === false) details.push('记录待核实')
+      else if (row.met != null) details.push(row.met ? '已达 2/15' : '未达标')
+      counts.textContent = details.join(' · ')
+    }
+    line.replaceChildren(state, counts)
+    return line
+  }))
+}
+
 function renderStatus() {
   const active = options.enabled !== false
   const ids = selected()
@@ -223,6 +258,7 @@ function renderStatus() {
   const paused = active && options.stopOnRejection !== false &&
     runtime?.stop?.at > (Number(options.resumeAfterStop) || 0)
   pause.hidden = !paused
+  renderWorkers(current)
   renderManual(current, paused)
   resumeStopped.disabled = !paused || fields.disabled
   reason.textContent = paused ? reasons[runtime.stop.category] || reasons.rejected : ''
@@ -344,6 +380,11 @@ function render() {
   stopOnRejection.checked = options.stopOnRejection !== false
   if (protectSubagents) protectSubagents.checked = options.protectSubagents ?? tools
   if (protectMagpie) protectMagpie.checked = options.protectMagpie === true
+  if (workerRoot && workerWrite) {
+    workerRoot.value = options.workerRoot || ''
+    workerWrite.checked = Boolean(options.workerRoot) && options.workerWrite === true
+    workerWrite.disabled = !options.workerRoot
+  }
   if (idleReview) idleReview.checked = options.idleReview === true
   document.querySelector('#review-options').hidden = !idleReview.checked
   if (reviewRepo) reviewRepo.value = options.reviewRepo || ''
@@ -482,6 +523,10 @@ fields.addEventListener('change', event => {
   if (rewriteReplies) next.rewriteReplies = rewriteReplies.checked
   if (protectSubagents) next.protectSubagents = protectSubagents.checked
   if (protectMagpie) next.protectMagpie = protectMagpie.checked
+  if (workerRoot && workerWrite && (event?.target === workerRoot || event?.target === workerWrite)) {
+    next.workerRoot = workerRoot.value.trim().replace(/^(["'])(.+)\1$/, '$2')
+    next.workerWrite = Boolean(next.workerRoot) && next.workerRoot === options.workerRoot && workerWrite.checked
+  }
   if (!onMac && idleReview && reviewRepo) {
     next.idleReview = idleReview.checked
     next.reviewRepo = reviewRepo.value.trim().replace(/^(["'])(.+)\1$/, '$2')

@@ -5,7 +5,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { cleanupReadBrief, digest, selectedProviders, sessionId } from './handoff.mjs'
 import { macBinaries, recoverMacWaiting, recoverPending, transfer, watchRuns, withdrawPending } from './launch.mjs'
-import { continuation, inScope } from './config.mjs'
+import { continuation, handoffRetentionHours, inScope } from './config.mjs'
 import { finishHandoff } from './codexhost.mjs'
 import { finishBelayDeletion } from './belay.mjs'
 import { createBelaySync } from './belay-sync.mjs'
@@ -91,7 +91,7 @@ export function archiveQueue(home, config = path.join(os.homedir(), '.config', '
   }
   async function belayProof(ticket,digest) {
     const {ws,sourceId,readerId,entryId,entryTurn,sourceFile,kind,briefDigest,endpoint,settings}=ticket.belay
-    const {receiptReader,receiptDigest}=ticket.belay
+    const {receiptReader,receiptDigest,promptDigest}=ticket.belay
     if (receiptReader!==undefined || receiptDigest!==undefined) {
       if (!sessionId.test(receiptReader) || [ticket.source,ticket.reader].includes(receiptReader) ||
           await proof(ticket.reader,receiptReader)!==receiptDigest) throw new Error('belay-successor-receipt')
@@ -99,7 +99,7 @@ export function archiveQueue(home, config = path.join(os.homedir(), '.config', '
     if (!ws || !sourceId || !readerId || !entryId || !Number.isSafeInteger(entryTurn) || !path.isAbsolute(sourceFile) ||
         !settings?.model || settings.approvals!=='full' || briefDigest!==digest) throw new Error('belay-receipt')
     const {model,effort,approvals,extended_context,speed}=settings
-    return {ws,sourceId,readerId,entryId,entryTurn,sourceFile,kind,briefDigest,endpoint,receiptReader,receiptDigest,
+    return {ws,sourceId,readerId,entryId,entryTurn,sourceFile,kind,briefDigest,endpoint,receiptReader,receiptDigest,promptDigest,
       settings:{model,effort,approvals,extended_context,speed}}
   }
   const beforeFile=source=>path.join(root,source+'.reader-wait.json')
@@ -370,7 +370,7 @@ export function createGuard({ home, usage, platform, launch, finish = finishHand
         }
         const result = await cleanupReadBrief(home, reader, client, receipt => {
           void received(receipt).catch(logError)
-        })
+        }, settings?.handoffRetentionHours ?? handoffRetentionHours())
         if (result !== 'waiting') {
           if (checked.size >= 256) checked.delete(checked.values().next().value)
           checked.add(reader)
@@ -389,14 +389,14 @@ export function createGuard({ home, usage, platform, launch, finish = finishHand
     if (children.has(key)) return
     const controller=new AbortController()
     children.set(key,controller)
-    const allowed=async()=>!controller.signal.aborted && settings.enabled && settings.children &&
-      settings.providers.has(request.provider) && (!settings.stopOnRejection || !await isStopped(home,settings.resumeAfterStop))
+    const allowed=async(provider=request.provider)=>!controller.signal.aborted && settings.enabled && settings.children &&
+      settings.providers.has(provider) && (!settings.stopOnRejection || !await isStopped(home,settings.resumeAfterStop))
     const run=async()=>{
       let retry=false
       try {
         if (!await allowed()) return
         const codex=macCodex()
-        const status=await childLaunch(home,{...request,preferences:settings.preferences},{
+        const status=await childLaunch(home,{...request,preferences:settings.preferences},{usage,
           codex:surface => surface==='cli' ? [findMacCli,macCodex] : [macCodex,findMacCli],
           wake:(dir,input) => resumeThread(findMacCli() || codex,dir,input,false),allowed,signal:controller.signal,
           desktop:thread=>openMacThread(thread,codex),mac:settings,belayConnect,connect})
@@ -572,6 +572,7 @@ export function createGuard({ home, usage, platform, launch, finish = finishHand
       belay,children:ctx.options?.continueSubagents===true,
       stopOnRejection: ctx.options?.stopOnRejection !== false,
       resumeAfterStop: ctx.options?.resumeAfterStop,
+      handoffRetentionHours: handoffRetentionHours(ctx.options),
       manualHandoff: ctx.options?.manualHandoff,
       askBranch: ctx.options?.askBranch === true,
       deleteBelayOriginal: belay && ctx.options?.deleteBelayOriginal === true,

@@ -100,8 +100,13 @@ fieldset { background: light-dark(#fff, #1c2224); margin: 0; padding: 0 18px; bo
 .privacy-help dd { margin: 3px 0 0; color: var(--muted) }
 .idle-settings > label:first-child { padding-bottom: 6px }
 .idle-settings > small { display: block }
-#reviewRepo { width: 100%; font: inherit; font-size: 14px; color: inherit; background: transparent; padding: 8px 10px; border: 1px solid var(--line); border-radius: 6px }
-#reviewRepo:focus { outline: 2px solid var(--accent); outline-offset: 1px }
+#workers { margin: 16px 0 }
+#workers summary { cursor: pointer }
+#worker-summary { margin-left: 6px }
+#worker-list > div { display: flex; justify-content: space-between; gap: 8px; flex-wrap: wrap; padding: 9px 0; border-top: 1px solid var(--line); font-size: 14px }
+#worker-list:not(:empty) { margin-top: 12px }
+#workerRoot, #reviewRepo { width: 100%; font: inherit; font-size: 14px; color: inherit; background: transparent; padding: 8px 10px; border: 1px solid var(--line); border-radius: 6px }
+#workerRoot:focus, #reviewRepo:focus { outline: 2px solid var(--accent); outline-offset: 1px }
 .provider-list { display: flex; flex-wrap: wrap; gap: 8px }
 .provider-list button, #retry-providers { color: inherit; background: transparent; border: 1px solid var(--line); border-radius: 7px; padding: 4px 10px; font: inherit; font-size: 14px; overflow-wrap: anywhere; cursor: pointer }
 .provider-list button:hover, .provider-list button[aria-pressed="true"], #retry-providers:hover { border-color: var(--accent); color: var(--accent) }

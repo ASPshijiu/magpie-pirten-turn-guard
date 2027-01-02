@@ -34,8 +34,8 @@ test('desktop archive is opt-in on both platforms', async () => {
 
 test('the desktop sidebar can still load either cached entry after a plugin upgrade', async () => {
   const pkg = JSON.parse(await read('package.json'))
-  // v1.17.2 used providers.html. Change the entry URL to replace its cached frame.
-  assert.equal(pkg.magpie.page.file, 'page/index.html')
+  // v1.17.4 used index.html. Change the entry URL to replace its cached frame.
+  assert.equal(pkg.magpie.page.file, 'page/providers.html')
   const html = await read(pkg.magpie.page.file)
   assert.equal(pkg.magpie.options.queueHandoff, undefined)
   assert.equal(pkg.magpie.options.askBranch, false)
@@ -44,14 +44,15 @@ test('the desktop sidebar can still load either cached entry after a plugin upgr
   assert.equal(pkg.magpie.options.stopOnRejection, true)
   assert.match(html, /自动接续主会话和子代理/)
   for (const text of [html, pkg.magpie.summary.zh, await read('README.md')]) {
-    assert.match(text, /GPT.*130 轮.*140 次调用.*400K/)
+    assert.match(text, /GPT.*100 轮.*100 次调用.*250K/)
     assert.doesNotMatch(text, /Gemini|140 轮/i)
     assert.doesNotMatch(text, /预警|加分|凑轮|340K|111 轮|119 次调用/)
   }
-  assert.match(html, /GPT.*120 次.*其他.*90 次/)
-  assert.match(pkg.magpie.summary.en, /GPT.*130 replies.*140 calls.*400K/)
+  assert.match(html, /主会话和只缺工具记录的子代理.*超过 90 次.*停止补审/)
+  assert.match(html, /累计调用.*上限.*停止.*补审/)
+  assert.match(pkg.magpie.summary.en, /GPT.*100 replies.*100 calls.*250K/)
   assert.doesNotMatch(pkg.magpie.summary.en, /Gemini|140 replies/i)
-  assert.doesNotMatch(html, /70 轮|100 轮|250K/)
+  assert.doesNotMatch(html, /130 轮|400K|120 次|实验上限/)
   assert.doesNotMatch(html, /preemptEnabled|preemptRounds|preemptCalls/)
   assert.ok(!pkg.files.includes('preempt.mjs'))
   assert.equal(pkg.magpie.options.preemptEnabled, undefined)
@@ -91,7 +92,7 @@ test('the desktop sidebar can still load either cached entry after a plugin upgr
   }
   assert.match(html, /<details id="provider-choices"[^>]* hidden>/)
   assert.match(html, /所有子代理都记录，只有勾选的供应商才会自动补审/)
-  assert.match(html, /桌面主会话只通过现有连接补审/)
+  assert.match(html, /桌面会话空闲时可在后台补审。你回到 Codex 操作时，插件会停止后台补审，让出会话/)
   assert.match(html, /2 次有效提问和 15 次助手回复/)
   assert.doesNotMatch(html, /tabMode|新标签页/)
   // Magpie retains the parsed sidebar URL while resolving files from the live package.
@@ -216,6 +217,41 @@ async function statusFiles(t) {
     }
   }
 }
+
+test('worker status shows questions separately from active work without displaying message bodies', async () => {
+  const rows = [{short:'aaaa1111',state:'needs-input',question:'不应展示',firstTurnReplies:12,
+    questions:3,replies:17,confirmed:true,met:true},
+    {short:'bbbb2222',state:'running',questions:2,replies:15,confirmed:false,met:false}]
+  const css = ':root{--pirten-runtime:'+Buffer.from(JSON.stringify({at:Date.now(),watching:true,workers:rows})).toString('base64')+'}'
+  const page = await settingsPage({providers:['pirten'],workerRoot:'D:/work'},[{id:'pirten'}],css)
+  assert.equal(page.element('#worker-summary').textContent,'1 项进行中 · 1 项待答复')
+  const label = page.element('#worker-list').children[0].children[0].textContent
+  assert.equal(label,'aaaa1111 · 等待主代理答复')
+  assert.equal(page.element('#worker-list').children[0].children[1].textContent,'3 次提问 · 17 次回复 · 首段 12 次 · 已达 2/15')
+  assert.equal(page.element('#worker-list').children[1].children[1].textContent,'2 次提问 · 15 次回复 · 记录待核实')
+})
+
+test('worker dispatch requires a directory and changing the project resets write access', async () => {
+  const page = await settingsPage({providers:['pirten'],workerRoot:'',workerWrite:false}, [{id:'pirten'}])
+  const root = page.element('#workerRoot'), write = page.element('#workerWrite')
+  const change = async target => {
+    page.element('fieldset').handlers.change({target})
+    await new Promise(resolve => setImmediate(resolve))
+    return page.saved.at(-1)
+  }
+  assert.equal(write.disabled,true)
+  root.value = '"D:\\work"'
+  assert.equal((await change(root)).workerRoot,'D:\\work')
+  assert.equal(write.disabled,false)
+  write.checked = true
+  assert.equal((await change(write)).workerWrite,true)
+  root.value = 'D:\\other'
+  assert.equal((await change(root)).workerWrite,false)
+  root.value = ''
+  await change(root)
+  assert.equal(write.disabled,true)
+  assert.deepEqual(page.saved.at(-1).providers,['pirten'])
+})
 
 test('fresh installs monitor pirten, and mode changes survive reload and failed saves', async () => {
   const {magpie} = JSON.parse(await read('package.json'))
@@ -536,4 +572,47 @@ test('the last observed client determines the method and stale data loses its li
   page.update(await css({watching:true, client:'cli', at:Date.now()-90000}))
   assert.equal(page.element('#client').hidden, true)
   assert.equal(page.element('#runtime-state').textContent, '状态未知')
+})
+
+test('continuation editor saves zero for immediate deletion and restores the 24 hour default', async () => {
+  const html = await read('page/index.html')
+  const editor = runInNewContext(await read('page/customize.js') + '\ncreateContinuationEditor')
+  const events = {}
+  const controls = {}
+  const field = id => controls[id] ??= {id, addEventListener(event, fn) { this[event] = fn }}
+  const switches = ['imagesAsPaths','retainHandoff','includeTools'].map(id => {
+    const input = html.match(new RegExp('<input id="' + id + '"[^>]*>'))[0]
+    return Object.assign(field(id), {defaultChecked:input.includes(' checked')})
+  })
+  const hours = field('handoffRetentionHours')
+  const attrs = html.match(/id="handoffRetentionHours" type="number" min="(\d+)" max="(\d+)" value="(\d+)"/)
+  ;[, hours.min, hours.max, hours.defaultValue] = attrs
+  const prompts = ['handoffPrompt', 'subagentPrompt'].map(id => Object.assign(field(id), {defaultValue:'{brief}'}))
+  let saved
+  const panel = {querySelector: key => field(key.slice(1)), addEventListener(type, fn) { events[type] = fn },
+    querySelectorAll: key => ({'input[role="switch"]':switches, 'input[type="number"]':[hours], textarea:prompts})[key] || []}
+  const view = editor(panel, patch => { saved = patch; view.render(patch) })
+  view.render({})
+  assert.equal(field('imagesAsPaths').checked, false)
+  assert.equal(hours.value, '24')
+  assert.match(field('main-preview').textContent, /^接续订单管理\n【Pirten 自动接续 /)
+  field('retainHandoff').checked = false
+  events.change({target:field('retainHandoff')})
+  assert.equal(saved.handoffRetentionHours, 0)
+  assert.equal(hours.disabled, true)
+  assert.equal(field('retainHandoff').checked, false)
+  field('imagesAsPaths').checked = true
+  events.change({target:field('imagesAsPaths')})
+  assert.equal(saved.imagesAsPaths, true)
+  assert.equal(saved.handoffRetentionHours, 0)
+  field('retainHandoff').checked = true
+  events.change({target:field('retainHandoff')})
+  assert.equal(saved.handoffRetentionHours, 24)
+  assert.equal(hours.disabled, false)
+  hours.value = '48'
+  events.change({target:hours})
+  assert.equal(saved.handoffRetentionHours, 48)
+  field('reset-scope').click()
+  assert.equal(saved.imagesAsPaths, false)
+  assert.equal(saved.handoffRetentionHours, 24)
 })
