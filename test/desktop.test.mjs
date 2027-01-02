@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import {mkdir,mkdtemp,readFile,writeFile,rm,realpath,appendFile} from 'node:fs/promises'
 import path from 'node:path'
 import os from 'node:os'
+import {execFileSync} from 'node:child_process'
 import {candidate,readHandoff,cleanupReadBrief,branchPrompt,promptFor,surfaceFile,desktopWriter} from '../handoff.mjs'
 import {launchDesktop,transfer,watchMacRuns} from '../launch.mjs'
 import {archiveQueue,createGuard,followUsage} from '../pirten.hooks.mjs'
@@ -258,6 +259,46 @@ test('Orca 创建的会话只有同一桌面进程持有写锁且正在写入该
   const status=await transfer(home,{...route,desktopWriter:async()=>++checks===1?'first':'changed',
     macDesktop:{start:()=>assert.fail('已换写入方，不能启动')}})
   assert.equal(status,'continued')
+})
+
+test('Orca 工作树转到桌面主目录只认可同仓库和失败轮次确认的新目录',{skip:process.platform==='win32'},async t=>{
+  const {home,file,log}=await fixture(t,{originator:'orca_desktop'})
+  const work=path.join(home,'linked'),other=path.join(home,'other')
+  const git=(...args)=>execFileSync('git',['-C',home,...args],{stdio:'pipe'})
+  git('init','-q');git('-c','user.name=Test','-c','user.email=test@example.invalid','-c','commit.gpgsign=false','-c','core.hooksPath=/dev/null','commit','--allow-empty','-m','fixture')
+  git('-c','core.hooksPath=/dev/null','worktree','add','--detach',work)
+  git('init','-q',other)
+  const route={...request,orca:true,desktopWriter:async()=>'verified'}
+  const write=async (cwd,settings=cwd)=>{
+    const events=log.trim().split('\n').map(raw=>JSON.parse(raw))
+    events[0].payload.cwd=work
+    events[2].payload.cwd=cwd
+    if(settings) events.splice(3,0,{type:'event_msg',payload:{type:'thread_settings_applied',thread_id:id,thread_settings:{model,cwd:settings}},timestamp:date})
+    await writeFile(file,events.map(e=>JSON.stringify(e)+'\n').join(''))
+  }
+  await write(home)
+  const hit=await readHandoff(home,file,route)
+  assert.equal(hit?.surface,'desktop');assert.equal(hit.brief.cwd,home)
+  assert.equal(await readHandoff(home,file,{...route,desktopWriter:async()=>undefined}),undefined)
+  for(const args of [[other],[home,work],[home,null],[path.join(home,'sessions')]]){
+    await write(...args);assert.equal(await readHandoff(home,file,route),undefined)
+  }
+})
+
+test('Orca 单个问题仅接受同轮原样引用并选择了明确选项的用户答复',async t=>{
+  const {home,file,log}=await fixture(t,{originator:'orca_desktop'})
+  const route={...request,orca:true,desktopWriter:async()=>'verified'}
+  const ask=(id,n=1)=>line('response_item',{type:'function_call',name:'request_user_input_async',call_id:id,
+    arguments:JSON.stringify({questions:Array(n).fill({title:'是否测试？',options:['仅做离线检查','开始测试']})})})
+  const reply=user('> 是否测试？\n\n仅做离线检查')
+  const check=async inserted=>{
+    await writeFile(file,log.replace(user('继续当前任务'),user('继续当前任务')+inserted))
+    return readHandoff(home,file,route)
+  }
+  const ok=await check(ask('a')+reply)
+  assert.ok(ok);assert.match(ok.brief.user.at(-1).text,/仅做离线检查/)
+  for(const input of [ask('a'),ask('a',2)+reply,ask('a')+ask('b')+reply,ask('a')+user('> 别的问题\n\n仅做离线检查'),
+    ask('a')+user('> 是否测试？\n\n不确定'),ask('a')+reply+ask('b')])assert.equal(await check(input),undefined)
 })
 
 for(const migrated of [false,true])

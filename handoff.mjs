@@ -110,6 +110,22 @@ export async function desktopWriter(home,id,file,ended,run=runLocal) {
   }
 }
 
+// Orca 的独立工作树可在桌面端切回同一仓库的另一个工作树。两边必须都是根目录。
+async function sameWorktreeRepository(from,to) {
+  if (typeof from!=='string' || !path.isAbsolute(from) || /[\r\n\0]/.test(from)) return false
+  async function common(cwd) {
+    const {stdout}=await runLocal('/usr/bin/git',['--no-optional-locks','-C',cwd,'rev-parse',
+      '--path-format=absolute','--git-common-dir','--show-toplevel'],{
+      env:{PATH:'/usr/bin:/bin',GIT_TERMINAL_PROMPT:'0'},timeout:2500,maxBuffer:16384,shell:false})
+    const [dir,top,...rest]=stdout.trimEnd().split('\n')
+    if (top===cwd && !rest.length && path.isAbsolute(dir)) return dir
+  }
+  try {
+    const [a,b]=await Promise.all([common(from),common(to)])
+    return !!a && a===b
+  } catch {return false}
+}
+
 export async function threadSurface(home, meta, id, mac = false) {
   const surface = sessionSurface(meta, id, mac)
   if (surface !== 'successor') return surface
@@ -884,6 +900,7 @@ export async function readHandoff(home, file, request) {
   const archive = !mac && request.archiveOriginal === true
   const hash = mac || archive ? createHash('sha256') : undefined
   const pendingQuestions = new Set()
+  let orcaQuestion
   const goal = { triggered: false, updated: false }
   // A Host may still list unanswered async questions from earlier turns.
   // Keep only their call IDs in memory, never the tool arguments or answers.
@@ -1145,6 +1162,12 @@ export async function readHandoff(home, file, request) {
           }
         }
         if (text) idleReview = idleReviewPrompt.test(text)
+        // Orca 将单选答复存为引用原问题的用户消息。匹配后仍把原文保留在交接摘要中。
+        if (own && orcaQuestion && orcaQuestion.turn===started && pendingQuestions.size===1 &&
+            pendingQuestions.has(orcaQuestion.id) && orcaQuestion.answers.includes(text.trim())) {
+          pendingQuestions.delete(orcaQuestion.id)
+          orcaQuestion=undefined
+        }
         if (own && (mac || archive) && (surface === 'desktop' || surface === 'cli' || surface === 'orca') && text.startsWith('<send_user_message_question_reply>')) {
           try {
             const replies=JSON.parse(text.slice(text.indexOf('>')+1,text.lastIndexOf('</')))
@@ -1195,6 +1218,17 @@ export async function readHandoff(home, file, request) {
       if (['custom_tool_call', 'function_call'].includes(p.type)) {
         if (own && (request.target === 'codexhost' || archive && surface === 'desktop') && p.name === 'request_user_input_async') {
           if (surface === 'desktop' || surface === 'cli' || surface === 'orca') pendingQuestions.add(p.call_id)
+          if (mac && meta.originator==='orca_desktop' && started && p.call_id) {
+            orcaQuestion=undefined
+            try {
+              const {questions}=JSON.parse(p.arguments)
+              const q=questions?.[0]
+              if (Array.isArray(questions) && questions.length===1 && typeof q?.title==='string' && q.title.trim() &&
+                  Array.isArray(q.options) && q.options.every(x=>typeof x==='string' && x.trim())) {
+                orcaQuestion={id:p.call_id,turn:started,answers:q.options.map(x=>'> '+q.title+'\n\n'+x)}
+              }
+            } catch { /* 缺少可核对的题目，继续阻止接续。 */ }
+          }
           if (typeof p.call_id === 'string' && p.call_id) questionCalls.push(p.call_id)
           if (mac) continue
         }
@@ -1239,7 +1273,9 @@ export async function readHandoff(home, file, request) {
     // CodexHost 和 Belay 只接续完全访问的普通会话。
     if ((macCli && !isModelRoute(turn.model)) ||
         (!useLatest && (turn.sandbox_policy?.type !== 'danger-full-access' || turn.approval_policy !== 'never')) ||
-        !path.isAbsolute(cwd) || cwd !== meta.cwd || /[\r\n\0]/.test(cwd)) return
+        !path.isAbsolute(cwd) || /[\r\n\0]/.test(cwd)) return
+    if (cwd!==meta.cwd && !(desktopOwner && surface==='desktop' && turn.cwd===cwd &&
+        applied?.cwd===cwd && applied.model===turn.model && await sameWorktreeRepository(meta.cwd,cwd))) return
     // A rejected initial branch query or an unread handoff must never spawn a chain.
     if ((!parent && user.length === 1 && user[0].text === branchPrompt) ||
         (parent && !recorded.size && !user.length)) return
