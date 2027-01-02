@@ -226,14 +226,14 @@ class IdleReview(unittest.TestCase):
 
     def test_desktop_without_cli_still_records_children_and_never_dispatches(self):
         self.add(CHILD)
-        folder = self.home / ".config" / "magpie"
+        folder = self.home / "custom config" / "magpie"
         folder.mkdir(parents=True)
         (self.home / "usage.jsonl").rename(folder / "usage.jsonl")
         spec = str(Path(review.__file__).resolve().parent)
         opts = dict(idleReview=True, providers=["pirten"], reviewSince=TIME-1)
         plugins = dict(plugins=[dict(spec=spec, options=opts)])
         (folder / "plugins.json").write_text(json.dumps(plugins), encoding="utf8")
-        with patch.dict(os.environ, {"CODEX_HOME": str(self.home)}), \
+        with patch.dict(os.environ, {"CODEX_HOME": str(self.home), "XDG_CONFIG_HOME": str(folder.parent)}), \
                 patch.object(Path, "home", return_value=self.home), \
                 patch.object(sys, "argv", ["idle_review.py"]), \
                 patch.object(sys, "stdin", io.StringIO(str(TIME-1) + "\n")), \
@@ -590,6 +590,24 @@ class IdleReview(unittest.TestCase):
             self.assertFalse(target.needs_review)
             usage[-1]['agent'] = 'unknown-client'
             self.assertIsNone(analyze(thread, events, usage))
+
+    def test_openai_desktop_and_child_match_only_forwarded_responses(self):
+        for tid in (ROOT, CHILD):
+            events, usage = history(tid)
+            meta = events[0]["payload"]
+            meta.update(originator="Codex Desktop", model_provider="openai")
+            if tid == ROOT:
+                meta["source"] = "vscode"
+            for row in usage:
+                row["ep"] = "/backend-api/codex/responses → /v1/responses"
+            self.assertIsNone(analyze(tid, events, usage[:-1]))
+            target = analyze(tid, events, usage)
+            self.assertIsNotNone(target)
+            self.assertEqual(target.model_provider, "openai")
+            self.assertEqual(target.provider, "pirten")
+            self.assertEqual(target.requires_owner, tid == ROOT)
+            meta["originator"] = "codex-tui"
+            self.assertIsNone(analyze(tid, events, usage))
 
     def test_desktop_without_owner_requires_activity_guard_and_unknown_successor_still_waits(self):
         links = self.home / "pirten-handoff" / "successors"

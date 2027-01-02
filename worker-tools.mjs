@@ -2,12 +2,12 @@ import { readFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { installedPlugin } from './config.mjs'
+import { installedPlugin, magpieConfigDir } from './config.mjs'
 import { Workers, WorkerError } from './workers.mjs'
 import { reportWorker } from './runtime.mjs'
 
 const folder = fileURLToPath(new URL('.', import.meta.url))
-const config = path.join(os.homedir(), '.config', 'magpie')
+const config = magpieConfigDir()
 async function settings() {
   const data = JSON.parse((await readFile(path.join(config, 'plugins.json'), 'utf8')).replace(/^\uFEFF/, ''))
   const plugin = installedPlugin(data.plugins, folder)

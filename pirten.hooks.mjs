@@ -25,14 +25,15 @@ import { observeChild } from './threads.mjs'
 import { workerRequest, workerResponse } from './worker-gateway.mjs'
 import { prepareImagePaths } from './images.mjs'
 import { pollDesktopArchives } from './windows-archive.mjs'
-import { continuation, handoffRetentionHours, inScope, installedPlugin } from './config.mjs'
+import { continuation, handoffRetentionHours, inScope, installedPlugin, magpieConfigDir } from './config.mjs'
 import { historyPanel } from './history.mjs'
 export { installedPlugin } from './config.mjs'
 import { isStopped, recordStop, supplierStop } from './stop.mjs'
 
 const home = process.env.CODEX_HOME || path.join(os.homedir(), '.codex')
-const usage = path.join(os.homedir(), '.config', 'magpie', 'usage.jsonl')
-const config = path.join(path.dirname(usage), 'plugins.json')
+const configDir = magpieConfigDir()
+const usage = path.join(configDir, 'usage.jsonl')
+const config = path.join(configDir, 'plugins.json')
 const folder = fileURLToPath(new URL('.', import.meta.url))
 const idleHelper = fileURLToPath(new URL('./idle_review.py', import.meta.url))
 
@@ -95,7 +96,7 @@ export async function observedClient(home, id) {
       if (!line.trim()) continue
       const record = JSON.parse(line)
       const meta = record.payload
-      if (record.type !== 'session_meta' || meta?.id !== id || meta.model_provider !== 'magpie' ||
+      if (record.type !== 'session_meta' || meta?.id !== id ||
           (meta.thread_source && meta.thread_source !== 'user')) return
       return threadSurface(home, meta, id)
     }

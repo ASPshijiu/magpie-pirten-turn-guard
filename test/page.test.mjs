@@ -34,8 +34,10 @@ test('desktop archive is opt-in on both platforms', async () => {
 
 test('the desktop sidebar can still load either cached entry after a plugin upgrade', async () => {
   const pkg = JSON.parse(await read('package.json'))
-  // v1.17.4 used index.html. Change the entry URL to replace its cached frame.
-  assert.equal(pkg.magpie.page.file, 'page/providers.html')
+  // v1.18.0 used providers.html. Change the entry URL to replace its cached frame.
+  assert.equal(pkg.magpie.page.file, 'page/index.html')
+  assert.equal(pkg.name, 'magpie-pirten-turn-guard')
+  assert.equal(pkg.magpie.name, 'Pirten百轮守护')
   const html = await read(pkg.magpie.page.file)
   assert.equal(pkg.magpie.options.queueHandoff, undefined)
   assert.equal(pkg.magpie.options.askBranch, false)
@@ -125,7 +127,7 @@ test('privacy help starts collapsed and explains each switch in display order', 
   assert.match(entries[4][2], /占位符.*还原/)
 })
 
-async function settingsPage(initial, list, runtimeCSS = '', platform='Win32') {
+async function settingsPage(initial, list, runtimeCSS = '', platform='Win32', missing=[]) {
   let focused, failSave = false
   const saved = []
   class Element {
@@ -164,6 +166,7 @@ async function settingsPage(initial, list, runtimeCSS = '', platform='Win32') {
   }
   const elements = new Map()
   const element = selector => {
+    if (missing.includes(selector)) return null
     if (!elements.has(selector)) elements.set(selector, new Element())
     return elements.get(selector)
   }
@@ -353,11 +356,11 @@ test('runtime updates need neither environment scans nor interaction history', a
 test('Mac 手动接续选择明确失败轮次，避免自动选中、重复提交或覆盖其他选项',async t=>{
   const {css}=await statusFiles(t)
   const initial={enabled:true,providers:['pirten'],archiveOriginal:true,belay:true,belayIdleMinutes:5}
-  const item={key:'a'.repeat(64),provider:'pirten',ended:Date.now()-80000,project:'19X',suffix:'abcd01',client:'codexhost'}
+  const item={key:'a'.repeat(64),provider:'pirten',ended:Date.now()-80000,project:'19X',suffix:'abcd01',client:'codexhost',reuse:true}
   const page=await settingsPage(initial,[{id:'pirten'}],await css({watching:true,manual:{choices:[item]}}),'MacIntel')
   const select=page.element('#manual-source'),button=page.element('#manual-resume')
   assert.equal(button.disabled,true);assert.equal(select.childElementCount,2)
-  assert.match(select.children[1].textContent,/19X.*abcd01/)
+  assert.match(select.children[1].textContent,/19X.*abcd01.*复用分支查询对话/)
   select.value=item.key;select.handlers.change({stopPropagation(){}});assert.equal(button.disabled,false)
   await button.handlers.click();await button.handlers.click()
   assert.equal(page.saved.length,1);const {manualHandoff,...rest}=page.saved[0]
@@ -385,6 +388,10 @@ test('Mac 桌面端单独开启，保留原有 Belay 空闲时间、供应商和
   const initial={providers:['pirten','2'],enabled:true,delaySeconds:5,askBranch:true,continueGoal:false,
     archiveOriginal:true,belay:true,deleteBelayOriginal:true,archiveClosedBelay:true,belayIdleMinutes:5}
   const page=await settingsPage(initial,[],'','MacIntel')
+  assert.equal(page.element('#followCodexHost').checked,false)
+  page.element('#followCodexHost').checked=true
+  assert.equal(page.element('#groupHandoff').checked,false)
+  page.element('#groupHandoff').checked=true
   assert.equal(page.element('#desktop').checked,false)
   assert.equal(page.element('#continueSubagents').checked,false)
   page.element('#continueSubagents').checked=true
@@ -392,9 +399,13 @@ test('Mac 桌面端单独开启，保留原有 Belay 空闲时间、供应商和
   page.element('fieldset').handlers.change()
   const saved=page.saved.at(-1)
   assert.equal(saved.desktop,true)
+  assert.equal(saved.followCodexHost,true)
+  assert.equal(saved.groupHandoff,true)
   for (const [key,value] of Object.entries(initial)) assert.deepEqual(saved[key],value,key)
   const loaded=await settingsPage(saved,[],'','MacIntel')
   assert.equal(loaded.element('#desktop').checked,true)
+  assert.equal(loaded.element('#followCodexHost').checked,true)
+  assert.equal(loaded.element('#groupHandoff').checked,true)
   assert.equal(loaded.element('#continueSubagents').checked,true)
   assert.equal(loaded.element('#belayIdleMinutes').value,'5')
 })
@@ -615,4 +626,77 @@ test('continuation editor saves zero for immediate deletion and restores the 24 
   field('reset-scope').click()
   assert.equal(saved.imagesAsPaths, false)
   assert.equal(saved.handoffRetentionHours, 24)
+})
+
+test('Mac 逐条区分接续、等待删除与同步归档，隐藏通知不修改接续设置',async t=>{
+  const {css}=await statusFiles(t)
+  const initial={providers:['pirten'],desktop:true,belay:true,enabled:true}
+  const notices=['resumed-background','belay-delete-waiting','belay-codex-archived'].map((status,index)=>({
+    status,thread:'example-'+index,surface:index?'belay':'desktop',at:Date.now()-index
+  }))
+  const page=await settingsPage(initial,[{id:'pirten'}],await css({watching:true,notices}),'MacIntel')
+  const list=page.element('#notices')
+  assert.equal(list.children.length,3)
+  assert.match(list.children[0].children[0].textContent,/后台运行/)
+  assert.match(list.children[1].children[0].textContent,/空闲/)
+  assert.match(list.children[2].children[0].textContent,/确认归档/)
+  list.children[0].children[2].handlers.click()
+  assert.equal(list.children.length,2);assert.equal(page.saved.length,0)
+})
+
+test('升级时缓存的旧 Mac 设置页能保存已有选项', async () => {
+  const initial = {enabled:true, providers:['pirten'], groupHandoff:true, orca:true, usageMonitor:false}
+  const missing = ['#orca', '#followCodexHost', '#groupHandoff', '#usageMonitor', '#meter-panel']
+  const page = await settingsPage(initial, [{id:'pirten'}], '', 'MacIntel', missing)
+  page.element('#desktop').checked = true
+  page.element('fieldset').handlers.change()
+  const saved = page.saved.at(-1)
+  assert.equal(saved.desktop, true)
+  assert.equal(saved.orca, true)
+  assert.equal(saved.groupHandoff, true)
+  assert.equal(saved.usageMonitor, false)
+})
+
+test('Mac 面板分别显示轮数和调用限额、上下文峰值和静默分钟数，关闭后保留群聊接续',async t=>{
+  const {css}=await statusFiles(t)
+  const readings=[{surface:'codexhost',provider:'pirten',member:'reviewer',suffix:'abc123',rounds:78,calls:85,peak:186200,
+    level:'warning',quiet:5,closed:false,text:'不应写入状态页'},
+    {surface:'codexhost',provider:'other',suffix:'aabbcc',rounds:2,peak:150,level:'normal',quiet:0}]
+  const value=await css({watching:true,meters:readings})
+  const data=JSON.parse(Buffer.from(value.match(/--pirten-runtime:([^}]+)/)[1],'base64'))
+  assert.equal(data.meters[0].text,undefined)
+  const page=await settingsPage({enabled:true,providers:['pirten'],groupHandoff:true},[{id:'pirten'}],value,'MacIntel')
+  assert.equal(page.element('#meter-panel').hidden,false)
+  assert.equal(page.element('#meter-rows').children.length,1)
+  const cells=page.element('#meter-rows').children[0].children
+  assert.match(cells[0].textContent,/@reviewer.*abc123/)
+  assert.match(cells[1].textContent,/78.*100.*85.*100.*186\.2K/)
+  assert.match(cells[2].textContent,/5 分钟/)
+  assert.match(cells[1].textContent,/250K/)
+  page.update(await css({watching:true,meters:[{...readings[0],roundLimit:100,callLimit:100,contextLimit:250000}]}))
+  assert.match(page.element('#meter-rows').children[0].children[1].textContent,/78.*100 轮.*85.*100 次调用.*250K/)
+  page.update(await css({watching:true,meters:[{...readings[0],roundLimit:140,contextLimit:1000000}]}))
+  assert.match(page.element('#meter-rows').children[0].children[1].textContent,/78.*140.*85.*140.*186\.2K.*1M/)
+  page.update(await css({watching:true,meters:[{...readings[0],contextLimit:1000000}]}))
+  assert.match(page.element('#meter-rows').children[0].children[1].textContent,/1M/)
+  assert.equal(page.element('#usageMonitor').checked,true)
+  page.element('#usageMonitor').checked=false;page.element('fieldset').handlers.change()
+  assert.equal(page.saved.at(-1).usageMonitor,false)
+  assert.equal(page.saved.at(-1).groupHandoff,true)
+  const off=await settingsPage(page.saved.at(-1),[{id:'pirten'}],value,'MacIntel')
+  assert.equal(off.element('#meter-panel').hidden,true)
+  page.update(await css({watching:true,meters:readings,at:Date.now()-90000}))
+  assert.equal(page.element('#meter-panel').hidden,true)
+})
+
+
+test('Mac 设置可以单独启用 Orca，显示接手与归档并保留其他客户端选择',async t=>{
+  const {css}=await statusFiles(t)
+  const live=await css({watching:true,client:'orca',delivery:'orca-started'})
+  const page=await settingsPage({enabled:true,providers:['pirten'],desktop:false,archiveOriginal:true,belay:true},[{id:'pirten'}],live,'MacIntel')
+  assert.equal(page.element('#orca').checked,false)
+  assert.match(page.element('#client-name').textContent,/Orca/)
+  page.element('#orca').checked=true;page.element('fieldset').handlers.change()
+  const saved=page.saved.at(-1)
+  assert.equal(saved.orca,true);assert.equal(saved.desktop,false);assert.equal(saved.belay,true);assert.equal(saved.archiveOriginal,true)
 })
