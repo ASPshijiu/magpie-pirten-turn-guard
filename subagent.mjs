@@ -294,6 +294,10 @@ let writes = 0
 async function replace(file, text) {
   const tmp = file + '.' + process.pid + '.' + (++writes) + '.tmp'
   await writeFile(tmp, text, {mode: 0o600})
+  return commitReplacement(tmp, file)
+}
+
+export async function commitReplacement(tmp, file) {
   for (let attempt = 0; ; attempt++) {
     try { return await rename(tmp, file) } catch (error) {
       // Windows refuses while a scanner still has the old file open.

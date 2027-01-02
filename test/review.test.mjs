@@ -89,6 +89,44 @@ test('live review index matches full replay across appends, conflicts, partial w
   assert.deepEqual([...(await responseIndex(file, cache)).keys()], ['reply-8'])
 })
 
+test('a failed child waits for late usage, then skips unchanged history until the next turn', async t => {
+  const home = await mkdtemp(path.join(os.tmpdir(), 'review-failed-'))
+  t.after(() => rm(home, {recursive:true, force:true}))
+  const folder = path.join(home,'sessions')
+  await mkdir(folder)
+  const file = path.join(folder, 'rollout-test-' + id + '.jsonl'), log = path.join(home,'usage.jsonl')
+  const tracking = path.join(home,'pirten-handoff','subagents.json')
+  const lookup = async () => [{id, rollout_path:file, updated_at_ms:time, thread_source:'subagent', source:JSON.stringify(source)}]
+  const cache = {}
+  const scan = reviewScanner(home,log,{lookup,cache})
+  const check = async () => {
+    await scan({reviewSince:1,providers:['pirten']},[],()=>true)
+    return JSON.parse(await readFile(tracking,'utf8')).threads[id]
+  }
+  await writeFile(path.join(home,'state_5.sqlite'),'')
+  // A newly opened child can have metadata before its first task.
+  await writeFile(file,lines([events[0]]))
+  assert.equal((await check()).review,'waiting')
+  const failed = structuredClone(events)
+  failed.at(-1).payload.error = {message:'HTTP 400'}
+  await writeFile(file,lines(failed))
+  await writeFile(log,lines([usage(1)]))
+  assert.equal((await check()).unmatchedReplies,1)
+  await appendFile(log,lines([usage(2)]))
+  const complete = await check()
+  assert.equal(complete.review,'error')
+  assert.equal(complete.byProvider.pirten.replies,2)
+  const cursor = cache.cursor
+  await appendFile(log,lines([usage(3)]))
+  assert.deepEqual(await check(),complete)
+  assert.equal(cache.cursor,cursor)
+  // The file can grow before the thread index gets a new timestamp.
+  await appendFile(file,lines([...events.slice(1,4),token(3),events.at(-1)]).replaceAll(turn,uuid(11)))
+  const next = await check()
+  assert.equal(next.review,'due')
+  assert.equal(next.byProvider.pirten.replies,3)
+})
+
 test('Windows review counts a desktop openai child only with matched Magpie responses', async () => {
   const history = structuredClone(events)
   const meta = history[0].payload

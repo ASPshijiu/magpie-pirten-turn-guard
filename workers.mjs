@@ -1,4 +1,4 @@
-import { mkdir, readFile, readdir, realpath, rename, rm, stat, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, readdir, realpath, rm, stat, writeFile } from 'node:fs/promises'
 import { createHash, randomUUID } from 'node:crypto'
 import path from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
@@ -7,6 +7,7 @@ import { isModelRoute, samePath, selectedProviders } from './handoff.mjs'
 import { protect } from './privacy.middleware.mjs'
 import { assignReview, childIdle, reviewStatus } from './review.mjs'
 import { isStopped } from './stop.mjs'
+import { commitReplacement } from './subagent.mjs'
 import { connect, logPosition, measure, permission, Sessions } from './worker-session.mjs'
 import { watchWorker } from './worker-gateway.mjs'
 
@@ -90,9 +91,7 @@ export class Workers {
     }
     await mkdir(this.folder, {recursive:true, mode:0o700})
     await writeFile(tmp, JSON.stringify(job), {mode:0o600, flag:'wx'})
-    if (!claim) {
-      try { await rename(tmp, file) } finally { await rm(tmp, {force:true}) }
-    }
+    if (!claim) await commitReplacement(tmp, file)
     if (active(job.state)) this.live.add(job.id)
     else this.live.delete(job.id)
     if (job.state !== 'review-wait') this.clearReview(job.id)
@@ -186,8 +185,9 @@ export class Workers {
       // A gateway failure can be followed by an internal Codex retry. Read
       // only the bound server, and deliver only a verified terminal turn.
       const saved = await this.read(id)
-      if (saved?.thread !== thread || !saved.turn || saved.pending ||
-          !['running','cancelling'].includes(saved.state) || this.bound.get(thread) !== route) return
+      if (saved?.thread !== thread || this.bound.get(thread) !== route) return
+      if (saved.state === 'starting' || (saved.state === 'running' && saved.pending)) return true
+      if (!saved.turn || !['running','cancelling'].includes(saved.state)) return
       const {thread:current} = await pool.server.call('thread/read', {threadId:thread, includeTurns:true})
       const turn = current?.turns?.at(-1)
       if (current?.id !== thread || current.sessionId !== thread || current.attachedToThreadId !== saved.parent ||
@@ -240,7 +240,7 @@ export class Workers {
     await this.allowed(job)
     if (signal?.aborted) refuse('已取消派遣')
     this.reserve(job.id)
-    Object.assign(job, {started:Date.now(), state:'starting', pending:randomUUID(), turn:null,
+    Object.assign(job, {started:Date.now(), state:'starting', pending:randomUUID(), turn:null, measured:undefined,
       progress:undefined, issue:undefined, reviewAt:undefined, reviewResult:undefined, question:undefined})
     if (!job.reviewTask) job.result = undefined
     try { await this.save(job) } catch (error) { this.live.delete(job.id); throw error }
@@ -293,8 +293,8 @@ export class Workers {
     job.state = turn.status === 'completed' ? 'completed' :
       turn.status === 'interrupted' ? 'cancelled' : 'failed'
     job.issue = job.state === 'failed' ? 'Codex 本轮失败' : undefined
-    job.measured = undefined
     let info = await this.count(job)
+    job.measured = info?.review && info.counts?.confirmed ? Date.now() : undefined
     const route = this.bound.get(job.thread)
     route?.close()
     if (route) route.metrics = undefined
@@ -381,6 +381,12 @@ export class Workers {
     const settings = await this.reviewSettings(job)
     const info = await this.count(job)
     let status = settings && info?.review ? reviewStatus(info.review, job, settings, Date.now()) : 'unavailable'
+    if (status === 'waiting') {
+      // The Codex completion timestamp can be later than the notification.
+      job.reviewAt = info.review.finished + childIdle
+      this.scheduleReview(job)
+      return this.save(job, {refresh:true})
+    }
     if (status === 'due') {
       const ledger = path.join(this.home, 'pirten-handoff', 'reviews')
       const current = async () => {
@@ -477,8 +483,14 @@ export class Workers {
         job.counts.firstTurnReplies == null || active(job.state)) &&
         Date.now() - (job.measured || 0) > 5000) {
       job.measured = Date.now()
-      await this.count(job)
+      const info = await this.count(job)
       await this.save(job, {refresh:true})
+      // Either event channel can be lost during a host restart. A matched
+      // terminal record warrants a local read, never a new model request.
+      const route = this.bound.get(job.thread)
+      if (active(job.state) && info && job.turn && route?.metrics?.terminalTurn === job.turn) {
+        route.recheck()
+      }
     }
     return view(job)
   }

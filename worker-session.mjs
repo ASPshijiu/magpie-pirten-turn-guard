@@ -2,7 +2,8 @@ import { stat } from 'node:fs/promises'
 import { appServer, threadId } from './successor.mjs'
 import { codexBinaries, macBinaries } from './launch.mjs'
 import { candidate, findRollout, handoffError, historyChain, linesOf, samePath, unsafeFailure } from './handoff.mjs'
-import { indexResponse, summarize, userInput } from './review.mjs'
+import { indexResponse, mergeResponse, summarize, userInput } from './review.mjs'
+import { scanLog, usageArchives } from './logs.mjs'
 import { readMeterRows } from './usage.mjs'
 
 export async function connect(home, binaries = process.platform === 'darwin' ? macBinaries : codexBinaries) {
@@ -109,26 +110,56 @@ export async function logPosition(file) {
   }
 }
 
-async function workerUsage(file, job, previous) {
-  let index = new Map(previous?.index), last = previous?.last
-  const reset = () => {
-    index.clear()
-    last = undefined
+function recordUsage(log, job, record) {
+  if (record.session !== job.thread || record.agent !== 'pirten_guard') return
+  const row = record.kind === 'pirten_worker' ? {...record, kind:undefined} : record
+  if (row.kind && row.kind !== 'compact') return
+  if (row.provider !== 'pirten' || row.stop === 'completed') indexResponse(log.index, row)
+  if (Date.parse(row.t) >= job.started) log.last = row
+}
+
+async function archivedUsage(file, job, previous) {
+  const names = await usageArchives(file)
+  if (previous && names.length === previous.versions.size && names.every(name => previous.versions.has(name)) &&
+      await unchanged(previous.versions)) return previous
+  const archive = {index:new Map(), versions:new Map()}
+  for (const name of names) {
+    // A damaged gzip can yield valid-looking rows before its checksum fails.
+    // Apply the file only after the entire scan succeeds.
+    const part = {index:new Map()}
+    try {
+      archive.versions.set(name, await stat(name))
+      await scanLog(name, row => recordUsage(part, job, row))
+    } catch (error) {
+      if (!['ENOENT','Z_DATA_ERROR','Z_BUF_ERROR'].includes(error.code)) throw error
+      continue
+    }
+    for (const [id, entry] of part.index) mergeResponse(archive.index, id, entry)
+    if (part.last) archive.last = part.last
   }
-  function visit(record) {
-    if (record.session !== job.thread || record.agent !== 'pirten_guard') return
-    const row = record.kind === 'pirten_worker' ? {...record, kind:undefined} : record
-    if (row.kind && row.kind !== 'compact') return
-    if (row.provider !== 'pirten' || row.stop === 'completed') indexResponse(index, row)
-    if (Date.parse(row.t) >= job.started) last = row
+  return archive
+}
+
+async function workerUsage(file, job, previous) {
+  const log = {index:new Map(previous?.index), last:previous?.last}
+  const reset = () => {
+    log.index.clear()
+    log.last = undefined
   }
   try {
-    const cursor = await readMeterRows(file, previous?.cursor, reset, visit, {from:job.cursor, maxBytes:Infinity})
-    return {cursor, index, last}
+    log.cursor = await readMeterRows(file, previous?.cursor, reset, row => recordUsage(log, job, row),
+      {from:job.cursor, maxBytes:Infinity})
   } catch (error) {
     if (error.code !== 'ENOENT') throw error
     return {index:new Map()}
   }
+  // The original job cursor survives a restart. Consult earlier logs only
+  // when rotation actually separates this worker from its first replies.
+  const start = job.cursor?.ino == null ? previous?.cursor : job.cursor
+  if (previous?.archive || (start && (start.ino !== log.cursor.ino || start.size > log.cursor.size))) {
+    log.archive = await archivedUsage(file, job, previous?.archive)
+  }
+  return log
 }
 
 // Keep the evidence needed to rejoin late gateway rows, never message bodies,
@@ -203,10 +234,15 @@ export async function measure(home, usage, job, cache) {
     workerUsage(usage, job, sameTurn ? cache.log : undefined),
     workerHistory(home, file, sameTurn ? cache.history : undefined)
   ])
-  const {index, last} = log
+  // Archived replies can prove counts. A refusal needs current evidence.
+  const index = log.archive ? new Map(log.index) : log.index
+  if (log.archive) {
+    for (const [id, entry] of log.archive.index) mergeResponse(index, id, entry)
+  }
+  const last = log.last ?? (log.archive?.last?.status === 200 ? log.archive.last : undefined)
   const observation = {worker:true, firstRequest:job.firstRequest}
   const provider = job.model.split('/')[0]
-  let own = false, failed = false, finished
+  let own = false, failed = false, finished, terminalTurn
   async function* events() {
     // Codex stores a fork's initial AGENTS.md in its blank manager. Follow only
     // the referenced prefix, never the manager's subsequent messages or usage.
@@ -231,6 +267,7 @@ export async function measure(home, usage, job, cache) {
       }
       if (!own) continue
       if (event.type === 'event_msg' && item.type === 'task_complete') {
+        terminalTurn = item.turn_id
         finished = item.turn_id === job.turn && !item.error ? Date.parse(event.timestamp) : undefined
         const description = typeof item.error === 'string' ? item.error : item.error?.message
         failed = item.turn_id === job.turn && Boolean(item.error) && !unsafeFailure(description) &&
@@ -259,8 +296,11 @@ export async function measure(home, usage, job, cache) {
     versions.set(file, history.cursor)
     for (const [name, version] of history.bases) versions.set(name, version)
     if (log.cursor) versions.set(usage, log.cursor)
-    Object.assign(cache, {key, log, history, versions, result:undefined})
-    if (history.file && log.cursor && !failed && last?.status === 200) cache.result = structuredClone(result)
+    // Completion is a hint to check the local Codex server even if the
+    // gateway failed before issuing a response ID. It never grants a retry.
+    if (!['completed','error'].includes(observation.state)) terminalTurn = undefined
+    Object.assign(cache, {key, log, history, versions, terminalTurn, result:undefined})
+    if (history.file && log.cursor && !log.archive && !failed && last?.status === 200) cache.result = structuredClone(result)
   }
   return result
 }

@@ -32,11 +32,15 @@ const stamp = async file => {
   return {size: info.size, mtime: info.mtimeMs, ino: info.ino, dev: info.dev}
 }
 
-async function* events(file) {
+async function* events(file, size) {
   const parse = line => JSON.parse(line)
-  if (file.endsWith('.zst')) {
+  const compressed = file.endsWith('.zst')
+  // Most child histories fit in a single bounded read. Keep streaming large
+  // histories so a long-running root does not fill the review worker heap.
+  if (compressed || size <= 8 * 1024 * 1024) {
     const decompress = zlib.zstdDecompressSync || globalThis.Bun?.zstdDecompressSync
-    const bytes = Buffer.from(decompress(await readFile(file)))
+    const data = await readFile(file)
+    const bytes = compressed ? Buffer.from(decompress(data)) : data
     if (bytes.at(-1) !== 10) throw new Error('incomplete-record')
     for (const line of bytes.toString('utf8').split('\n')) if (line.trim()) yield parse(line)
     return
@@ -72,7 +76,7 @@ export function indexResponse(index, row, exhausted) {
   mergeResponse(index, row.response_id, entry)
 }
 
-function mergeResponse(index, id, entry) {
+export function mergeResponse(index, id, entry) {
   index.set(id, index.has(id) && !equal(index.get(id), entry) ? null : entry)
 }
 
@@ -164,7 +168,7 @@ export function userInput(content) {
 
 // Counts are per response ID, per provider and per child, even for siblings
 // that share a gateway session. Never retain prompts or tool output.
-export async function summarize(records, id, index, observation = {}, home) {
+export async function summarize(records, id, index, observation = {}, home, dependencies) {
   let meta, session, parent, turn, started, complete, latest, applied, restored, workspace
   let agentPath, delegated = false, questionProvider
   // Codex can send AGENTS.md and a task before the same response.
@@ -315,7 +319,12 @@ export async function summarize(records, id, index, observation = {}, home) {
   Object.assign(observation, {state: trusted ? state : 'unverified', localQuestions: questions,
     localReplies: replies.size, provider: latest?.provider ?? null, byProvider: Object.fromEntries(counts)})
   if (missing) observation.missingResponseIds = missing
-  if (unmatched) observation.unmatchedReplies = unmatched
+  if (unmatched) {
+    observation.unmatchedReplies = unmatched
+    // Keep response references only in the scanner's memory. A late response
+    // or a conflict can change this tally even when the rollout is unchanged.
+    if (dependencies) for (const rid of replies) dependencies.set(rid, index.get(rid))
+  }
   // A tool-owned worker may supply statistics, never an idle-review target.
   if (observation.worker || !trusted || !turn || !latest || !Number.isFinite(complete) || !threadId.test(started) ||
       turn.turn_id !== started || latest.model !== turn.model || !isModelRoute(turn.model) || (parent && unmatched)) return
@@ -378,7 +387,7 @@ async function lastTurn(server, threadId) {
 async function restoreReview(server, target, turn, file) {
   const before = await stamp(file)
   let context, applied
-  for await (const {type, payload} of events(file)) {
+  for await (const {type, payload} of events(file, before.size)) {
     if (type === 'turn_context') {
       context = payload
       applied = undefined
@@ -662,6 +671,28 @@ export function reviewScanner(home, usage, {lookup = indexedThreads, send = deli
       dirty = true
       known.clear()
     }
+    // Recheck file metadata concurrently on quiet ticks. A cached match can
+    // only skip work. Any dispatch still resolves and reads the live path.
+    const unchanged = new Set(), incomplete = new Map()
+    const checks = []
+    for (const row of rows) {
+      const prior = known.get(row.id)
+      if (!prior || row.archived || row.updated_at_ms < since || time >= prior.next ||
+          prior.updatedAt !== row.updated_at_ms || prior.path !== row.rollout_path ||
+          prior.parent !== parentOf(row) || prior.kind !== row.thread_source) continue
+      checks.push(stamp(prior.path).then(version => {
+        if (!equal(version, prior.version)) return
+        if (prior.dependencies.size) incomplete.set(row.id, prior.dependencies)
+        else unchanged.add(row.id)
+      }, () => {}))
+    }
+    await Promise.all(checks)
+    if (incomplete.size) {
+      index = await responseIndex(usage, cache).catch(() => undefined)
+      for (const [id, dependencies] of incomplete) {
+        if (index && [...dependencies].every(([rid, entry]) => index.get(rid) === entry)) unchanged.add(id)
+      }
+    }
     const update = (id, record) => {
       if (!equal(children[id], record)) {
         children[id] = record
@@ -670,7 +701,8 @@ export function reviewScanner(home, usage, {lookup = indexedThreads, send = deli
     }
     for (const row of rows) {
       const id = row.id
-      if (!threadId.test(id)) continue
+      if (!threadId.test(id) || unchanged.has(id)) continue
+      known.delete(id)
       const parent = parentOf(row)
       const child = row.thread_source === 'subagent' || Boolean(parent)
       const archived = Boolean(row.archived), updatedAt = row.updated_at_ms
@@ -681,9 +713,13 @@ export function reviewScanner(home, usage, {lookup = indexedThreads, send = deli
         if (!archived && old.finished && old.review !== 'before-enabled') update(id, {...old, review: 'before-enabled'})
         continue
       }
-      if (!child && (historical || !settings.providers.length || !commands.length || sent >= 3)) continue
+      if (!child && (historical || !settings.providers.length || !commands.length || sent >= 3 ||
+          row.thread_source === 'pirten_worker' || row.thread_source === 'pirten_manager')) continue
       const record = {archived, updatedAt, state: 'unverified', ...(parent && {parent})}
       let file, version, target, status
+      const dependencies = new Map()
+      const remember = next => known.set(id, {path:row.rollout_path, parent, kind:row.thread_source,
+        version, updatedAt, next, dependencies})
       try {
         file = await rollout(home, row)
         if (!file) {
@@ -691,19 +727,21 @@ export function reviewScanner(home, usage, {lookup = indexedThreads, send = deli
           continue
         }
         version = await stamp(file)
-        if (!child && time - version.mtime < idle) continue
-        const prior = known.get(id)
-        if (prior && prior.file === file && equal(version, prior.version) && prior.updatedAt === updatedAt &&
-            !prior.unmatched && time < prior.next) continue
+        if (!child && time - version.mtime < idle) {
+          remember(version.mtime + idle)
+          continue
+        }
         index ||= await responseIndex(usage, cache)
-        target = await summarize(events(file), id, index, record, home)
+        target = await summarize(events(file, version.size), id, index, record, home, dependencies)
         if (!equal(version, await stamp(file))) continue
         status = reviewStatus(target, record, settings, time)
         if (status === 'due' && cache.exhausted.has(target.session + ':' + target.provider)) status = 'session-limit'
         if (child) update(id, {...record, review: status})
         if (status !== 'due') {
-          const next = status === 'waiting' ? target.finished + (child ? childIdle : idle) : Infinity
-          known.set(id, {file, version, updatedAt, next, unmatched: record.unmatchedReplies || !target})
+          const next = status === 'waiting' && target ? target.finished + (child ? childIdle : idle) : Infinity
+          if (!historical && (target || dependencies.size || ['error','aborted','running','waiting'].includes(record.state))) {
+            remember(next)
+          }
           continue
         }
       } catch {
@@ -737,7 +775,7 @@ export function reviewScanner(home, usage, {lookup = indexedThreads, send = deli
         const rootFile = await rollout(home, root)
         if (!rootFile) return 'parent-waiting'
         const rootVersion = await stamp(rootFile)
-        const owner = await summarize(events(rootFile), root.id, index, {}, home)
+        const owner = await summarize(events(rootFile, rootVersion.size), root.id, index, {}, home)
         if (!owner || owner.parent || owner.finished < since || !settings.providers.includes(owner.provider) ||
             time - Math.max(rootVersion.mtime, owner.finished) < childIdle) return 'parent-waiting'
         if (cache.exhausted.has(owner.session + ':' + owner.provider)) return 'parent-limit'
@@ -757,7 +795,7 @@ export function reviewScanner(home, usage, {lookup = indexedThreads, send = deli
       if (dispatched) sent++
       const next = dispatched || status === 'already-sent' ? Infinity : time +
         (child || target.desktop && ['desktop-busy', 'owner-busy', 'not-writable'].includes(status) ? childIdle : retry)
-      known.set(id, {file, version, updatedAt, next})
+      remember(next)
       if (child) update(id, {...record, review: status})
       report(id, status)
     }

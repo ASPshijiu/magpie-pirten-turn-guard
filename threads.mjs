@@ -16,6 +16,9 @@ export async function indexedThreads(home, since, childrenOnly = false) {
     if (childrenOnly) {
       return db.query("SELECT id, source FROM threads WHERE archived=0 AND thread_source='subagent' AND " + supported).all()
     }
+    // This per-connection read window avoids copying the same index pages on
+    // every pass. SQLite falls back to ordinary reads outside the window.
+    db.exec('PRAGMA mmap_size=67108864')
     return db.query("SELECT id, rollout_path, archived, updated_at_ms, source, thread_source, originator FROM threads " +
       "WHERE " + supported + " AND (thread_source='subagent' OR source LIKE '%\"thread_spawn\"%' OR " +
       "(archived=0 AND updated_at_ms>=? AND source IN ('cli','vscode'))) ORDER BY updated_at_ms").all(since)
