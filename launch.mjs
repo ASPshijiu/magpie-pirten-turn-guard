@@ -1813,6 +1813,7 @@ async function transferMac(home, request, launch, adapter, desktop, pause, tools
           latest.brief.stoppedAt !== brief.stoppedAt || await readFile(lock, 'utf8') !== owner) return false
       version = latest.version
       result.sourceDigest = sourceDigest = latest.sourceDigest
+      result.hostSettingsDigest = latest.hostSettingsDigest
       runningCommands = latest.runningCommands
       commandTurns = latest.commandTurns
       brief.lastCommand = latest.brief.lastCommand
@@ -1894,6 +1895,7 @@ async function transferMac(home, request, launch, adapter, desktop, pause, tools
         ...(belay ? {belay:{...proof,sourceFile:file,briefDigest,kind:request.kind},commandTurns,belayAgents:result.belayAgents} : {}),
         ...(macDesktop || orca ? {desktop:{...proof,briefDigest},commandTurns} : {}),
         ...(!macDesktop && !orca && !belay && commandTurns ? {commandTurns} : {}),
+        ...(!goal && result.hostSettingsDigest && {hostSettingsDigest:result.hostSettingsDigest}),
         reader, readerTurn, ...(goal ? { goal } : {}) })
     }
     launch ??= belay ? launchBelay : launchCodexHost

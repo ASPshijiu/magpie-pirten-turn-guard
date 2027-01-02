@@ -85,6 +85,7 @@ export function archiveQueue(home, config = path.join(os.homedir(), '.config', '
       [r.sourceTurn,awaiting && (r.desktop || r.belay) ? 'pending' : r.readerTurn,r.provider].every(value=>typeof value === 'string' && value.length) &&
       typeof r.cwd === 'string' && path.isAbsolute(r.cwd) && Number.isSafeInteger(r.sourceBytes) &&
       r.sourceBytes > 0 && Number.isFinite(r.sourceMtime) && /^[0-9a-f]{64}$/.test(r.sourceDigest) &&
+      (r.hostSettingsDigest===undefined || (!r.desktop && !r.belay && /^[0-9a-f]{64}$/.test(r.hostSettingsDigest))) &&
       Array.isArray(r.runningCommands) && (awaiting || r.runningCommands.length > 0 || !!r.desktop) &&
       (!r.desktop || (!r.belay && /^[0-9a-f]{64}$/.test(r.desktop.briefDigest) &&
         typeof r.desktop.sourceFile==='string' && path.isAbsolute(r.desktop.sourceFile))) &&
@@ -132,6 +133,7 @@ export function archiveQueue(home, config = path.join(os.homedir(), '.config', '
     }
     if (ticket.idleMinutes) record.idleMinutes=ticket.idleMinutes
     if (ticket.commandTurns) record.commandTurns = ticket.commandTurns
+    if (ticket.hostSettingsDigest) record.hostSettingsDigest = ticket.hostSettingsDigest
     if (ticket.belayAgents) record.belayAgents = ticket.belayAgents
     if (awaiting) record.expires=ticket.expires
     await writeFile(awaiting?beforeFile(source):file(source,ticket.belay),JSON.stringify(record),{flag:'wx',mode:0o600})

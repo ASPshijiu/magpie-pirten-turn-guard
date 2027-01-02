@@ -689,10 +689,29 @@ function belayLimitNotice(record,agents) {
   } catch { return false }
 }
 
+// Host 在切换思考强度时会重写整份设置。只忽略两个一致且已知的强度值，
+// 模型、权限、工作目录和其他设置都必须与失败时相同。等待记录只保存摘要。
+function hostSettingsKey(settings) {
+  const mode=settings?.collaboration_mode
+  const effort=settings?.reasoning_effort
+  if (mode?.mode!=='default' || !settings.model || mode.settings?.model!==settings.model ||
+      !['minimal','low','medium','high','xhigh','max','persistent'].includes(effort) ||
+      mode.settings.reasoning_effort!==effort) return
+  return digest(JSON.stringify({...settings,reasoning_effort:null,collaboration_mode:{...mode,
+    settings:{...mode.settings,reasoning_effort:null}}}))
+}
+
+function hostEffortOnly(record,source,key) {
+  const p=record.payload
+  return !!key && record.type==='event_msg' && p?.type==='thread_settings_applied' &&
+    p.thread_id===source && hostSettingsKey(p.thread_settings)===key
+}
+
 // 仅在文件变化时检查新增记录。所有命令结束后再核对交接时的原始字节。
-export async function commandExitState(file, {sourceBytes, sourceMtime, sourceDigest, sourceTurn, runningCommands, commandTurns, belayAgents}, info, includePending=false) {
+export async function commandExitState(file, ticket, info, includePending=false) {
+  const {sourceBytes, sourceMtime, sourceDigest, runningCommands, belayAgents, hostSettingsDigest}=ticket
   const {size} = info
-  if (!Array.isArray(runningCommands) || (!runningCommands.length && !belayAgents?.length) ||
+  if (!Array.isArray(runningCommands) || (!runningCommands.length && !belayAgents?.length && !hostSettingsDigest) ||
       !runningCommands.every(id => /^\d+$/.test(id)) || !sourceDigest ||
       !Number.isSafeInteger(sourceBytes) || sourceBytes < 1 || size < sourceBytes) return 'changed'
   const remaining = new Set(runningCommands)
@@ -700,7 +719,7 @@ export async function commandExitState(file, {sourceBytes, sourceMtime, sourceDi
     if (info.mtimeMs !== sourceMtime) return 'changed'
     if (!includePending) return 'waiting'
   } else {
-    const tail = await readExits(file,sourceBytes,size,remaining,sourceTurn,commandTurns,belayAgents)
+    const tail = await readExits(file,ticket,size,remaining)
     if (tail!=='complete') return tail
   }
   if (remaining.size && !includePending) return 'waiting'
@@ -714,7 +733,7 @@ export async function commandExitState(file, {sourceBytes, sourceMtime, sourceDi
   return remaining.size ? remaining : 'finished'
 }
 
-async function readExits(file,sourceBytes,size,remaining,sourceTurn,commandTurns,belayAgents) {
+async function readExits(file,{source,sourceBytes,sourceTurn,commandTurns,belayAgents,hostSettingsDigest},size,remaining) {
   const input = createReadStream(file, {start:sourceBytes, end:size-1})
   const lines = createInterface({input, crlfDelay:Infinity})
   let complete = false
@@ -722,7 +741,7 @@ async function readExits(file,sourceBytes,size,remaining,sourceTurn,commandTurns
   for await (const raw of lines) {
     let event
     try { event = JSON.parse(raw) } catch { return complete ? 'changed' : 'waiting' }
-    if (belayLimitNotice(event,belayAgents)) continue
+    if (belayLimitNotice(event,belayAgents) || hostEffortOnly(event,source,hostSettingsDigest)) continue
     const {type,payload:p} = event
     const owner = commandTurns?.[p?.item?.process_id] ?? sourceTurn
     if (type !== 'event_msg' || p?.type !== 'item_completed' || p.turn_id !== owner ||
@@ -739,7 +758,7 @@ export async function sourceSnapshot(home, ticket, active, archiving = false, id
   if (!file || (proof && file !== proof.sourceFile)) return false
   let info = await lstat(file)
   if (!info.isFile()) return false
-  const lateNotice=ticket.belay && ticket.belayAgents?.length && info.size>sourceBytes
+  const lateNotice=info.size>sourceBytes && (ticket.belay && ticket.belayAgents?.length || !proof && ticket.hostSettingsDigest)
   if (archiving && (ticket.runningCommands?.length || lateNotice)) {
     if (ticket.goal) return false
     let state = await commandExitState(file,ticket,info)
@@ -792,7 +811,7 @@ export async function readHandoff(home, file, request) {
   let notices = [], carried = [], answered = false, textOnly = false, newImage = false
   const pictures = new Map()
   let recordMeta, reader
-  let changedFiles, applied, compactContext, advanced = false
+  let changedFiles, applied, compactContext, hostSettingsDigest, advanced = false
   let lastTool, lastCommand, idleReview = false
   // Settings are recorded apart from turn_context. Record order tells which is newer.
   let contextLine, contextAt, contextSettings, appliedLine, appliedAtEnd, failedMode, completedLine
@@ -898,8 +917,12 @@ export async function readHandoff(home, file, request) {
         }
         turn = p
       }
+      if (own && end?.payload.error && !groupSeen && !goal.triggered && !goal.updated &&
+          hostEffortOnly(record,request.id,hostSettingsDigest)) continue
       if (record.type === 'event_msg' && p.type === 'thread_settings_applied' && p.thread_id === request.id) {
         applied = p.thread_settings
+        hostSettingsDigest = own && mac && surface==='codexhost' && applied.model===request.model && applied.cwd===meta.cwd
+          ? hostSettingsKey(applied) : undefined
         appliedLine = line
         appliedByMode.set(applied.collaboration_mode?.mode ?? 'default', {line, settings: applied})
         // Codex writes a turn's own settings right after its turn_context.
@@ -1206,6 +1229,7 @@ export async function readHandoff(home, file, request) {
   }
   if (request.kind==='other400' && (goal.triggered || goal.updated || earlyLimit && !compactRefusal.test(error))) return
   return { brief, turn, version, surface, trigger, goal, runningCommands: [...runningCommands], sourceDigest: hash?.digest('hex'),
+    ...(hostSettingsDigest && !groupSeen && !goal.triggered && !goal.updated && {hostSettingsDigest}),
     ...(groupSeen && {group:!privateGroup && matchesMacLimit(error) && group || {blocked:true}}),
     ...(['desktop','orca'].includes(surface) ? {modelProvider:meta.model_provider,originator:meta.originator} : {}),
     ...(earlier.length ? {commandTurns:Object.fromEntries(earlier)} : {}),

@@ -523,6 +523,76 @@ const commandSessions = text => event('response_item',{type:'message',role:'deve
 const commandDone = (turn='t1',fields={}) => event('event_msg',{type:'item_completed',turn_id:turn,
   item:{type:'CommandExecution',process_id:'17',status:'completed',exit_code:0,aggregated_output:'private data',...fields}})
 
+function hostSettings(cwd, effort, patch={}, owner=id) {
+  return event('event_msg',{type:'thread_settings_applied',thread_id:owner,thread_settings:{
+    model,cwd,approval_policy:'never',permission_profile:{id:'full'},reasoning_effort:effort,
+    collaboration_mode:{mode:'default',settings:{model,reasoning_effort:effort,developer_instructions:null}},...patch}})
+}
+
+test('CodexHost 分支完成前只调整思考强度仍派发一次，接手回执进入归档',async t=>{
+  const data=await hostFixture(t,{duringWait:({file,cwd})=>appendFile(file,hostSettings(cwd,'max'))})
+  const {home,file,log,cwd,calls,saved,dir,meta}=data
+  await writeFile(file,log+hostSettings(cwd,'persistent')+commandSessions('running 17')+stop(limit))
+  let ticket
+  assert.equal(await data.invoke(true,x=>{ticket=x}),'codexhost-started')
+  assert.equal(calls.filter(a=>a[1]==='send').length,1)
+  assert.equal(ticket.sourceBytes,(await stat(file)).size)
+  assert.equal(ticket.readerTurn,'t3')
+  const receiver=path.join(dir,'rollout-demo-'+child+'.jsonl')
+  await writeFile(receiver,event('session_meta',{...meta,id:child})+msg(branchPrompt)+hostSettings(cwd,'max',{},child))
+  assert.equal(await cleanupReadBrief(home,child,'codexhost'),'waiting')
+  await appendFile(receiver,event('turn_context',{turn_id:'t3'})+msg(flag(calls.at(-1),'--message'))+
+    event('response_item',{type:'custom_tool_call_output',output:await readFile(saved,'utf8')})+
+    event('token_usage_record',{thread_id:child,turn_id:'t3'}))
+  const receipts=[]
+  assert.equal(await cleanupReadBrief(home,child,'codexhost',r=>receipts.push(r)),'removed')
+  assert.equal(receipts[0].sourceBytes,ticket.sourceBytes)
+  const {archiveQueue}=await import('../mac-guard.mjs')
+  const config=path.join(home,'plugins.json')
+  await writeFile(config,'{}')
+  const queue=archiveQueue(home,config)
+  await queue.save({...ticket,archive:true})
+  const [resumed]=await queue.pending()
+  assert.match(resumed.hostSettingsDigest,/^[a-f0-9]{64}$/)
+  await appendFile(file,hostSettings(cwd,'persistent')+commandDone())
+  const {archiveOriginal}=await import('../codexhost.mjs')
+  const run=async args=>({threadId:args[2],harnessId:'codex',cwd,status:args[2]===id?'failed':'running',pendingQuestions:[],
+    turn:args[2]===id?{turnId:'t1',status:'failed'}:{turnId:'t3',status:'running'}})
+  const archived=[]
+  const channel=async()=>({getGoal:async()=>null,queueEmpty:async()=>true,archive:async tid=>archived.push(tid),confirmed:async()=>true})
+  assert.equal(await archiveOriginal(home,resumed,()=>true,run,channel),'codexhost-archived')
+  assert.deepEqual(archived,[id])
+})
+
+test('CodexHost 不放行其他会话、权限、模型、模式、未知强度和真实用户活动',async t=>{
+  for (const change of [cwd=>hostSettings(cwd,'max',{},child),cwd=>hostSettings(cwd,'max',{model:'pirten/other'}),
+    cwd=>hostSettings(cwd,'max',{permission_profile:{id:'read-only'}}),cwd=>hostSettings(cwd,'max',{approval_policy:'on-request'}),
+    cwd=>hostSettings(cwd,'max',{collaboration_mode:{mode:'plan'}}),cwd=>hostSettings(cwd,'unknown'),
+    cwd=>hostSettings(cwd,'max',{reasoning_effort:'high'}),cwd=>hostSettings(cwd,'max')+msg('停止')]) {
+    const data=await hostFixture(t,{duringWait:({file,cwd})=>appendFile(file,change(cwd))})
+    await writeFile(data.file,data.log+hostSettings(data.cwd,'persistent')+stop(limit))
+    assert.equal(await data.invoke(true),'codexhost-branch-stopped')
+    assert.ok(!data.calls.some(a=>a[1]==='send'))
+  }
+})
+
+test('CodexHost 没有后台命令时也核对交接后设置变化和原记录指纹',async t=>{
+  const {sourceSnapshot}=await import('../handoff.mjs')
+  const {home,file,cwd,log,invoke}=await hostFixture(t)
+  const initial=log+hostSettings(cwd,'persistent')+stop(limit)
+  await writeFile(file,initial)
+  let ticket
+  assert.equal(await invoke(false,x=>{ticket=x}),'codexhost-started')
+  const valid=hostSettings(cwd,'max')
+  for(const [suffix,allowed] of [[valid,true],[valid+msg('继续'),false],[hostSettings(cwd,'max',{cwd:'/tmp'}),false],
+    [hostSettings(cwd,'max',{model:'pirten/other'}),false],[valid+commandDone(),false],[valid+goalRecord(id),false]]){
+    await writeFile(file,initial+suffix)
+    assert.equal(!!await sourceSnapshot(home,ticket,()=>true,true),allowed)
+  }
+  await writeFile(file,initial.replace('保留已有','移除已有')+valid)
+  assert.equal(await sourceSnapshot(home,ticket,()=>true,true),false)
+})
+
 test('a handoff may start with running commands, but archival must leave them alone',async t=>{
   const {archiveOriginal}=await import('../codexhost.mjs')
   for(const [marker,extra,suffix,expected] of [
@@ -1089,21 +1159,45 @@ test('an external response without parentThreadId is accepted, an ambiguous runt
   assert.equal(calls.filter(a=>a[1]==='send').length,1)
 })
 
-// 与真实工具记录同形。只允许这个已核对的临时目录占位命令，额外的工作不能靠超时结束。
+// 与真实工具记录同形。额外的工作不能靠超时结束。
 function holding(id='17', extra='', inUse=false) {
   const script='python3 -u -c \'\nimport tempfile\nwith tempfile.TemporaryDirectory(prefix="check.",dir="/private/tmp") as d:\n    print("output="+d)\n    '+extra+'input()\n\''
+  return holderLog(id,script,'output=/private/tmp/check.abcdefgh',inUse)
+}
+
+function holderLog(id,script,output,inUse) {
   const call=event('response_item',{type:'custom_tool_call',name:'exec',call_id:'hold',
     input:'const r=await tools.exec_command({cmd:'+String.fromCharCode(96)+script+String.fromCharCode(96)+',tty:true,yield_time_ms:350})'})
   const result=event('response_item',{type:'custom_tool_call_output',call_id:'hold',output:[{type:'input_text',
-    text:JSON.stringify({session_id:Number(id),output:'output=/private/tmp/check.abcdefgh\r\n'})}]})
+    text:JSON.stringify({session_id:Number(id),output:output+'\r\n'})}]})
   return call+result+event('world_state',{full:false,state:{command_sessions:{sessions:{
     [id]:{session_id:Number(id),status:'Running',in_use:inUse}}}}})
 }
 
+function finishHolder(extra='',inUse=false) {
+  const script=["exec 2>&1","python3 -u -B -c '",'import sys,signal,tempfile','def end(*_):raise SystemExit(130)',
+    'for s in (signal.SIGINT,signal.SIGTERM,signal.SIGHUP):signal.signal(s,end)',
+    'with tempfile.TemporaryDirectory(prefix="check.",dir="/private/tmp") as temp:',
+    '    print(temp)','    for line in sys.stdin:', '        '+extra+'if line.strip()=="finish":break',
+    'print("已清理本轮临时目录")',"'"].join('\n')
+  return holderLog('17',script,'/private/tmp/check.abcdefgh',inUse)
+}
+
+test('CodexHost 核实等待 finish 的临时目录命令及其返回路径',async t=>{
+  const {onlyIdleHolders}=await import('../codexhost.mjs')
+  const {home,file}=await fixture(t)
+  for(const [log,allowed] of [[finishHolder(),true],[finishHolder('',true),false],[finishHolder('build(); '),false],
+    [finishHolder().replace('check.abcdefgh','other.abcdefgh'),false],[finishHolder().replace('finish','deploy'),false],
+    [finishHolder().replace('print(temp)','print(temp); work()'),false]]){
+    await writeFile(file,log)
+    assert.equal(await onlyIdleHolders(home,file,new Set(['17'])),allowed)
+  }
+})
+
 test('CodexHost 仅在最终接手方连续空闲五分钟且旧线程只剩临时目录占位时归档',async t=>{
   const {archiveOriginal}=await import('../codexhost.mjs')
-  for(const mode of ['ok','chain','busy','pending','goal','stop','changed','in-use','build','unknown','interrupted','recheck','reader-job']){
-    const job=await accepted(t,true,holding('17',mode==='build'?'build(); ':'',mode==='in-use')+
+  for(const mode of ['ok','finish','chain','busy','pending','goal','stop','changed','in-use','build','unknown','interrupted','recheck','reader-job']){
+    const job=await accepted(t,true,(mode==='finish'?finishHolder():holding('17',mode==='build'?'build(); ':'',mode==='in-use'))+
       commandSessions(mode==='unknown'?'running 17 18':'running 17'))
     const {home,ticket,cwd,receiver,prefix,read,usage,readerTurn,file}=job
     await writeFile(receiver,prefix+read+usage+event('event_msg',{type:'task_complete',turn_id:readerTurn}))
@@ -1137,7 +1231,7 @@ test('CodexHost 仅在最终接手方连续空闲五分钟且旧线程只剩临�
         if(checks>=5)active=false
       }})
     const status=await archiveOriginal(home,ticket,()=>active,run,channel,()=>clock)
-    if(['ok','chain'].includes(mode)) {
+    if(['ok','finish','chain'].includes(mode)) {
       assert.equal(status,'codexhost-archived',mode);assert.deepEqual(calls,[id]);assert.equal(checks,3)
     } else assert.deepEqual(calls,[],mode)
   }

@@ -342,7 +342,7 @@ async function sourceUnchanged(snapshot, ticket, active, run, client) {
   if (!snapshot || !active()) return false
   const {source,cwd,sourceTurn} = ticket
   const {file,info} = snapshot
-  if (!ticket.goal && ticket.runningCommands?.length && await client.getGoal(source) !== null) return false
+  if (!ticket.goal && (ticket.runningCommands?.length || ticket.hostSettingsDigest) && await client.getGoal(source) !== null) return false
   const original = await run(['thread', 'read', source])
   if (!sameTurn(original, source, cwd, sourceTurn, 'failed') || !await client.queueEmpty(source)) return false
   if (ticket.goal) {
@@ -402,14 +402,23 @@ export async function finishHandoff(home, ticket, active, run = runHost, connect
 // 不以时长、进程名、CPU 或 in_use 单独判断构建、模拟器等后台任务可以结束。
 function temporaryHolder(input) {
   if (typeof input!=='string' || (input.match(/tools\.exec_command\(/g)||[]).length!==1) return false
-  const script=input.match(/tools\.exec_command\(\{\s*cmd:\s*\x60python3 -u -c '\n([^\x60]+)\n'\x60,\s*tty:\s*true\s*[,}]/)?.[1]
+  const script=input.match(/tools\.exec_command\(\{\s*cmd:\s*\x60(?:exec 2>&1\n)?python3 -u (?:-B )?-c '\n([^\x60]+)\n'\x60,\s*tty:\s*true\s*[,}]/)?.[1]
   if (!script) return false
   const lines=script.trim().split('\n').map(line=>line.trim()).filter(Boolean)
-  if (!/^import tempfile(?:,\s*signal)?$/.test(lines.shift())) return false
-  if (lines[0]==='def end(sig,frame): raise SystemExit(sig)' &&
+  const imports=lines.shift()
+  if (imports==='import sys,signal,tempfile') {
+    if (lines.shift()!=='def end(*_):raise SystemExit(130)' ||
+        lines.shift()!=='for s in (signal.SIGINT,signal.SIGTERM,signal.SIGHUP):signal.signal(s,end)') return false
+  } else if (!/^import tempfile(?:,\s*signal)?$/.test(imports)) return false
+  else if (lines[0]==='def end(sig,frame): raise SystemExit(sig)' &&
       lines[1]==='for sig in (signal.SIGINT,signal.SIGHUP,signal.SIGTERM): signal.signal(sig,end)') lines.splice(0,2)
   const match=lines[0]?.match(/^with tempfile\.TemporaryDirectory\(prefix="([\w.-]{1,64})",\s*dir="\/private\/tmp"\) as (\w+):$/)
-  return match && lines.length===3 && lines[1]==='print("output="+'+match[2]+')' && lines[2]==='input()' && match[1]
+  if (!match) return false
+  if (lines.length===3 && lines[1]==='print("output="+'+match[2]+')' && lines[2]==='input()') return 'output=/private/tmp/'+match[1]
+  // 另一种占位脚本直接输出目录并等待 finish。只认完整脚本，不执行其中的代码。
+  return imports==='import sys,signal,tempfile' && lines.length===5 && lines[1]==='print('+match[2]+')' &&
+    lines[2]==='for line in sys.stdin:' && lines[3]==='if line.strip()=="finish":break' &&
+    lines[4]==='print("已清理本轮临时目录")' && '/private/tmp/'+match[1]
 }
 
 export async function onlyIdleHolders(home,file,pending) {
@@ -426,7 +435,7 @@ export async function onlyIdleHolders(home,file,pending) {
       for (const part of p.output) {
         if (part.type!=='input_text' || !part.text?.startsWith('{')) continue
         const value=JSON.parse(part.text)
-        const base='output=/private/tmp/'+calls.get(p.call_id)
+        const base=calls.get(p.call_id)
         if (Number.isSafeInteger(value.session_id) && value.output?.startsWith(base) &&
             /^[a-z0-9_]{8}$/.test(value.output.trim().slice(base.length))) {
           holders.add(String(value.session_id))
