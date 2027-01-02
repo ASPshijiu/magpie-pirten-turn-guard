@@ -7,6 +7,9 @@ const routes = new Map()
 export function watchWorker({id, thread, model}, check) {
   const route = {
     id, model, check,
+    recheck() {
+      checkTurn({route, session:thread, key:route.request}, 0)
+    },
     close() {
       clearTimeout(route.timer)
       if (routes.get(thread) === route) routes.delete(thread)
@@ -47,11 +50,13 @@ function checkTurn(request, delay) {
   const current = () => routes.get(session) === route && route.request === request.key
   if (!current() || route.timer) return
   route.timer = setTimeout(async () => {
-    route.timer = undefined
     if (!current()) return
     // A reply may be visible before Codex commits the turn. Stop checking
     // as soon as another request, a normal notification or a close arrives.
-    const running = await route.check().catch(() => false)
+    // A transient local read failure must not lose the final notification.
+    const running = await route.check().catch(() => true)
+    if (!current()) return
+    route.timer = undefined
     if (running) checkTurn(request, 2000)
   }, delay)
   route.timer.unref?.()

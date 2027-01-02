@@ -2,10 +2,11 @@ import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { existsSync } from 'node:fs'
-import { appendFile, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises'
+import { appendFile, mkdir, mkdtemp, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
+import { gzipSync } from 'node:zlib'
 import { Workers } from '../workers.mjs'
 import { logPosition, measure } from '../worker-session.mjs'
 import { workerRequest, workerResponse } from '../worker-gateway.mjs'
@@ -241,6 +242,128 @@ test('gateway recovers a missed Codex question and result only on the bound work
   assert.equal(calls('turn/start').length, 3)
   assert.equal(calls('thread/queue/add').length, 0)
   assert.equal(request().state.worker, undefined)
+})
+
+test('a missed completion still wakes the parent when the first local thread read fails', async t => {
+  const {workers, task, threads, server, calls} = await setup(t)
+  const job = await workers.spawn(task())
+  const ctx = {state:{},protocol:'responses',agent:'pirten_guard',model,success:true}
+  workerRequest({model},ctx,job.thread)
+  let reads = 0
+  const call = server.call.bind(server)
+  server.call = async (method, args) => {
+    if (method === 'thread/read' && ++reads === 1) throw new Error('busy')
+    return call(method, args)
+  }
+  const {thread} = threads.get(job.thread)
+  const turn = thread.turns.at(-1)
+  turn.items.push(answer('【请主代理确认】订单口径？'))
+  turn.status = 'completed'
+  thread.status.type = 'idle'
+  workerResponse({id:'reply',status:'completed',output:[{type:'message'}]},ctx)
+  const result = await workers.wait([job.id],5000)
+  assert.equal(result.timedOut,false)
+  assert.equal(result.jobs[0].question,'订单口径？')
+  assert.equal(reads,2)
+  assert.equal(calls('turn/start').length,1)
+  assert.equal(calls('thread/queue/add').length,0)
+})
+
+test('a verified local completion wakes a waiting tool even without a gateway callback', async t => {
+  const {workers, task, threads, calls} = await setup(t)
+  const job = await workers.spawn(task())
+  const {thread} = threads.get(job.thread)
+  const turn = thread.turns.at(-1)
+  turn.items.push(answer('核对完成'))
+  turn.status = 'completed'
+  thread.status.type = 'idle'
+  workers.metrics = async (_home,_file,current,cache) => {
+    if (cache) cache.terminalTurn = current.turn
+    return {review:{turn:current.turn,thread:current.thread},counts:{confirmed:true,firstTurnReplies:15,met:true}}
+  }
+  const result = await workers.run([{id:job.id}],2000)
+  assert.equal(result.timedOut,false)
+  assert.equal(result.jobs[0].result,'核对完成')
+  assert.equal(calls('turn/start').length,1)
+  assert.equal(calls('thread/read').length,1)
+  assert.equal(calls('thread/queue/add').length,0)
+})
+
+test('a failed turn with no gateway receipt reaches the waiting caller without a replay', async t => {
+  const {home,workers,task,threads,calls} = await setup(t)
+  workers.metrics = measure
+  const job = await workers.spawn(task())
+  const {thread} = threads.get(job.thread)
+  const turn = thread.turns.at(-1)
+  const folder = path.join(home,'sessions','2027','01','02')
+  await mkdir(folder,{recursive:true})
+  const file = path.join(folder,'rollout-2027-01-02T12-00-00-'+job.thread+'.jsonl')
+  const records = [
+    {type:'session_meta',payload:{id:job.thread,session_id:job.thread,thread_source:'pirten_worker',
+      originator:'pirten_guard',model_provider:'magpie'}},
+    {type:'event_msg',payload:{type:'task_started',turn_id:turn.id}},
+    {type:'event_msg',payload:{type:'task_complete',turn_id:turn.id,error:{message:'HTTP 502'}}}
+  ]
+  await writeFile(file,lines(records))
+  turn.status = 'failed'
+  thread.status.type = 'idle'
+  const result = await workers.wait([job.id],2500)
+  assert.equal(result.timedOut,false)
+  assert.equal(result.jobs[0].state,'failed')
+  assert.equal(calls('thread/read').length,1)
+  assert.equal(calls('turn/start').length,1)
+  assert.equal(calls('thread/queue/add').length,0)
+})
+
+test('a missing notification recovers the recorded 140-call refusal exactly once on a fresh thread', async t => {
+  const {home,usage,workers,task,threads,calls,finish} = await setup(t)
+  workers.metrics = measure
+  const job = await workers.spawn(task())
+  const {thread} = threads.get(job.thread)
+  const turn = thread.turns.at(-1)
+  const folder = path.join(home,'sessions','2027','01','02')
+  await mkdir(folder,{recursive:true})
+  const file = path.join(folder,'rollout-2027-01-02T12-00-00-'+job.thread+'.jsonl')
+  const err = 'pirten: GPT 本会话累计调用已达 140 次上限，跨日不清零，重发也可能计次。请新开会话继续，已有合格记录不受影响。'
+  const row = {t:new Date().toISOString(),ms:20,provider:'pirten',req:model,session:job.thread,
+    native_session:job.thread,agent:'pirten_guard',kind:'pirten_worker',ep:'/v1/responses'}
+  const records = [
+    {type:'session_meta',payload:{id:job.thread,session_id:job.thread,thread_source:'pirten_worker',
+      originator:'pirten_guard',model_provider:'magpie'}},
+    {type:'event_msg',payload:{type:'task_started',turn_id:turn.id}},
+    {type:'response_item',payload:{type:'message',role:'user',content:'# AGENTS.md instructions'}},
+    {type:'response_item',payload:{type:'message',role:'user',content:'审查订单流程'}},
+    {type:'response_item',payload:{type:'function_call',call_id:'cmd'}}
+  ]
+  const log = []
+  for (let i = 0; i < 15; i++) {
+    if (i === 1) records.push({type:'response_item',payload:{type:'function_call_output',call_id:'cmd'}})
+    const response_id = 'success-'+i
+    records.push({type:'token_usage_record',payload:{thread_id:job.thread,session_id:job.thread,
+      turn_id:turn.id,model,response_id}})
+    log.push({...row,response_id,out:30,up_parts:{tools:1},status:200,upstream_status:200,stop:'completed'})
+  }
+  log.push({...row,status:400,upstream_status:400,err_type:'invalid_request_error',out:0,err})
+  records.push({type:'event_msg',payload:{type:'task_complete',turn_id:turn.id,error:{message:err}}})
+  await writeFile(file,lines(records))
+  await writeFile(usage,lines(log))
+  turn.status = 'failed'
+  thread.status.type = 'idle'
+  const waiting = workers.wait([job.id],3000,undefined,{mode:'update',revisions:[job.revision]})
+  const update = await waiting
+  assert.equal(update.timedOut,false)
+  const next = await workers.act(job.id,'status')
+  assert.equal(next.previous.thread,job.thread)
+  assert.equal(next.previous.counts.met,true)
+  assert.equal(next.thread,threads.get(next.thread).thread.sessionId)
+  assert.notEqual(next.thread,job.thread)
+  assert.equal(calls('turn/start').length,2)
+  assert.equal(calls('thread/queue/add').length,0)
+  finish(job.thread,'failed')
+  finish(next.thread,'completed',[answer('订单已核实')])
+  const result = await workers.wait([job.id],1000)
+  assert.equal(result.jobs[0].result,'订单已核实')
+  assert.equal(calls('turn/start').length,2)
 })
 
 test('joint dispatch validates before writes and preserves successful siblings on a rejected assignment', async t => {
@@ -588,6 +711,30 @@ test('a short worker reviews a real commit on its own thread after restart, with
   assert.equal(fresh.reviewTimers.size,0)
 })
 
+test('an early timer rechecks the actual idle deadline without dropping the pending review', async t => {
+  const {workers,task,finish,calls} = await reviewProject(t)
+  const original = workers.metrics
+  const job = await workers.spawn(task())
+  finish(job.thread,'completed',[answer('任务结果')])
+  assert.equal((await workers.act(job.id,'status')).state,'review-wait')
+  const finished = Date.now()-20000
+  workers.metrics = async (...args) => {
+    const info = await original(...args)
+    info.review.finished = finished
+    return info
+  }
+  await workers.review(job.id,job.turn)
+  const waiting = await workers.read(job.id)
+  assert.equal(waiting.state,'review-wait')
+  assert.equal(waiting.reviewAt,finished+30000)
+  assert.ok(workers.reviewTimers.has(job.id))
+  assert.equal(calls('turn/start').length,1)
+  workers.metrics = original
+  await workers.review(job.id,job.turn)
+  assert.equal(calls('turn/start').length,2)
+  assert.equal(calls('turn/start')[1].threadId,job.thread)
+})
+
 test('closing, cancelling, new instructions or deselecting a provider prevents a delayed review', async t => {
   const {workers,config,cwd,task,finish,calls} = await setup(t)
   Object.assign(config,{idleReview:true,reviewSince:1,reviewRepo:cwd})
@@ -660,6 +807,53 @@ test('live worker polls rejoin late replies, reject a partial turn and follow a 
   assert.equal((await check()).review,undefined)
   await writeFile(usage,'')
   assert.equal((await check()).counts,undefined)
+})
+
+test('an independent worker keeps its 15 verified replies across live log rotation and reload', async t => {
+  const {home,usage} = await setup(t)
+  const thread = uuid(2), turn = uuid(3), started = Date.now()-2000
+  const folder = path.join(home,'sessions','2027','01','02')
+  const archived = path.join(home,'usage-archive')
+  await mkdir(folder,{recursive:true})
+  await mkdir(archived)
+  const file = path.join(folder,'rollout-2027-01-02T12-00-00-'+thread+'.jsonl')
+  const event = (type,payload) => ({type,payload,timestamp:new Date().toISOString()})
+  const input = content => event('response_item',{type:'message',role:'user',content})
+  const events = [event('session_meta',{id:thread,session_id:thread,originator:'pirten_guard',
+    thread_source:'pirten_worker',source:'vscode',model_provider:'magpie'}),
+    event('event_msg',{type:'task_started',turn_id:turn}),input('# AGENTS.md instructions'),input('复核订单金额'),
+    event('response_item',{type:'function_call',call_id:'a'})]
+  const rows = Array.from({length:15},(_,i)=>({session:thread,provider:'pirten',agent:'pirten_guard',
+    kind:'pirten_worker',req:model,ep:'/v1/responses',status:200,upstream_status:200,stop:'completed',
+    out:30,up_parts:{tools:1},response_id:'reply-'+i,t:new Date().toISOString(),ms:10}))
+  for (const row of rows) {
+    if (row === rows[1]) events.push(event('response_item',{type:'function_call_output',call_id:'a'}))
+    events.push(event('token_usage_record',{thread_id:thread,session_id:thread,turn_id:turn,model,response_id:row.response_id}))
+  }
+  await writeFile(file,lines([...events,event('event_msg',{type:'task_complete',turn_id:turn})]))
+  await writeFile(usage,lines([{...rows[0],session:uuid(9)}]))
+  const job = {thread,turn,started,model,cursor:await logPosition(usage)}, cache = {}
+  await appendFile(usage,lines(rows.slice(0,14)))
+  assert.equal((await measure(home,usage,job,cache)).counts.replies,14)
+  const old = path.join(archived,'usage-000001.jsonl')
+  await rename(usage,old)
+  await writeFile(usage,lines(rows.slice(14)))
+  const rotated = await measure(home,usage,job,cache)
+  assert.equal(rotated.counts.met,true)
+  assert.equal(rotated.review.replies,15)
+  assert.deepEqual(await measure(home,usage,job),rotated)
+  const compressed = gzipSync(await readFile(old))
+  await rm(old)
+  const short = await measure(home,usage,job,cache)
+  assert.equal(short.counts.replies,1)
+  assert.equal(short.counts.confirmed,false)
+  assert.equal(short.review,undefined)
+  await writeFile(old+'.gz',compressed)
+  assert.deepEqual(await measure(home,usage,job,cache),rotated)
+  await writeFile(path.join(archived,'usage-000000.jsonl.gz'),'damaged historical file')
+  assert.deepEqual(await measure(home,usage,job,cache),rotated)
+  await writeFile(path.join(archived,'usage-000002.jsonl'),lines([{...rows[0],req:'pirten/other'}]))
+  assert.equal((await measure(home,usage,job,cache)).counts.confirmed,false)
 })
 
 test('own response IDs count task, AGENTS once, 15 replies and complete tool exchange; a 404 or another turn never continues',async t => {
