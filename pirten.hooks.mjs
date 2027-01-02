@@ -23,14 +23,15 @@ import { clearNotice, notify, startStatus } from './runtime.mjs'
 import { continueSubagents, recoverSubagents, withdrawSubagents } from './subagent.mjs'
 import { observeChild } from './threads.mjs'
 import { pollDesktopArchives } from './windows-archive.mjs'
-import { continuation, inScope, installedPlugin } from './config.mjs'
+import { continuation, inScope, installedPlugin, magpieConfigDir } from './config.mjs'
 import { historyPanel } from './history.mjs'
 export { installedPlugin } from './config.mjs'
 import { isStopped, recordStop, supplierStop } from './stop.mjs'
 
 const home = process.env.CODEX_HOME || path.join(os.homedir(), '.codex')
-const usage = path.join(os.homedir(), '.config', 'magpie', 'usage.jsonl')
-const config = path.join(path.dirname(usage), 'plugins.json')
+const configDir = magpieConfigDir()
+const usage = path.join(configDir, 'usage.jsonl')
+const config = path.join(configDir, 'plugins.json')
 const folder = fileURLToPath(new URL('.', import.meta.url))
 const idleHelper = fileURLToPath(new URL('./idle_review.py', import.meta.url))
 
