@@ -16,7 +16,8 @@ import {pauseUsage} from '../usage.mjs'
 const bin=macCodex()
 assert.ok(bin,'请先安装 Mac 版 Codex 桌面端')
 let root,home,cwd,env
-const orca=process.argv.includes('--orca')
+const native=process.argv.includes('--orca-plugin')
+const orca=native || process.argv.includes('--orca')
 const manual=process.argv.includes('--manual')
 const onlyBackground=process.argv.includes('--background-only')
 const background=onlyBackground || process.argv.includes('--background')
@@ -128,33 +129,49 @@ try {
     assert.equal(resumed.sandbox.type,'dangerFullAccess')
     assert.equal(resumed.approvalPolicy,'never')
   }})
-  const log=path.join(root,'usage.jsonl'),config=path.join(root,'plugins.json')
-  const options={desktop:!orca,orca,enabled:true,providers:['pirten'],delaySeconds:1,askBranch:true,archiveOriginal:true}
-  if (onlyBackground) Object.assign(options,{deliveryMode:'background',handoffPrompt:'按最新要求继续 {provider}，读 {brief}'})
-  await writeFile(config,JSON.stringify(options));await writeFile(log,'')
-  const queue=archiveQueue(home,config)
-  let published
-  const statusPublisher=(_home,_watching,state)=>()=>{published=state.manual}
-  const boot=()=>createGuard({home,usage:log,platform:'darwin',queue,macDesktop,orcaClient,durable:true,statusPublisher})
-  guard=boot()
-  if (manual) {
-    // 模拟守护停用期间漏掉的 80 轮错误。列表展示不应自行发出请求。
-    await pauseUsage(home)
-    await appendFile(log,JSON.stringify(usage)+'\n')
+  let queue,boot,options
+  if(native){
+    // 可直接对要交给 Orca 的独立目录运行，不使用 Magpie 的请求或接续记录。
+    const {createRelay}=await import(process.env.PIRTEN_ORCA_ENTRY || '../orca-plugin/src/relay.mjs')
+    const mem=new Map(),storage={get:async k=>structuredClone(mem.get(k)),set:async(k,v)=>{mem.set(k,structuredClone(v))}}
+    let clock=Date.parse(finished.timestamp)-1000
+    boot=()=>createRelay({home,storage,desktop:macDesktop,client:orcaClient,now:()=>clock,list:async()=>[{chat,thread:source,model}]})
+    guard=boot();await guard.init()
+    if(!manual)await guard.configure({auto:true})
+    clock+=7000
+    const snapshot=await guard.poll()
+    if(manual){assert.ok(snapshot.rows[0]?.key);await guard.resume(snapshot.rows[0].key)}
+    assert.equal(opens,1,JSON.stringify(guard.view()))
+    assert.equal(guard.view().pending.length,1)
+  }else{
+    const log=path.join(root,'usage.jsonl'),config=path.join(root,'plugins.json')
+    options={desktop:!orca,orca,enabled:true,providers:['pirten'],delaySeconds:1,askBranch:true,archiveOriginal:true}
+    if (onlyBackground) Object.assign(options,{deliveryMode:'background',handoffPrompt:'按最新要求继续 {provider}，读 {brief}'})
+    await writeFile(config,JSON.stringify(options));await writeFile(log,'')
+    queue=archiveQueue(home,config)
+    let published
+    const statusPublisher=(_home,_watching,state)=>()=>{published=state.manual}
+    boot=()=>createGuard({home,usage:log,platform:'darwin',queue,macDesktop,orcaClient,durable:true,statusPublisher})
+    guard=boot()
+    if (manual) {
+      // 模拟守护停用期间漏掉的 80 轮错误。列表展示不应自行发出请求。
+      await pauseUsage(home)
+      await appendFile(log,JSON.stringify(usage)+'\n')
+      await guard.start(options)
+      assert.equal(requests.length,1)
+      assert.equal(published.choices.length,1)
+      assert.equal(published.choices[0].suffix,source.slice(-6))
+      options.manualHandoff={key:published.choices[0].key,at:Date.now()}
+      await writeFile(config,JSON.stringify(options))
+    } else {
+      await guard.start(options)
+      await appendFile(log,JSON.stringify(usage)+'\n');await guard.poll()
+      assert.equal((JSON.parse(await readFile(path.join(home,'pirten-handoff','usage-cursor.json')))).pending.length,1)
+    }
+    guard.dispose()
+    guard=boot()
     await guard.start(options)
-    assert.equal(requests.length,1)
-    assert.equal(published.choices.length,1)
-    assert.equal(published.choices[0].suffix,source.slice(-6))
-    options.manualHandoff={key:published.choices[0].key,at:Date.now()}
-    await writeFile(config,JSON.stringify(options))
-  } else {
-    await guard.start(options)
-    await appendFile(log,JSON.stringify(usage)+'\n');await guard.poll()
-    assert.equal((JSON.parse(await readFile(path.join(home,'pirten-handoff','usage-cursor.json')))).pending.length,1)
   }
-  guard.dispose()
-  guard=boot()
-  await guard.start(options)
   if (onlyBackground) reader=await until(async()=> (await queue.awaiting())[0]?.reader)
   await until(async()=> reader && (await records(reader)).filter(r=>r.payload.type==='task_complete').length>=(orca?1:2))
   if (orca) assert.match(requests[1],/Git 分支/)
@@ -168,22 +185,34 @@ try {
   }
   assert.ok(requests[orca?1:2]?.startsWith('【Pirten 自动接续 '+source+'】'))
   assert.equal(requests.length,orca?3:4)
-  await until(async()=> (await queue.awaiting()).length===1)
-  guard.dispose()
-  guard=boot()
-  await guard.start(options)
-  const pending=await until(async()=> (await queue.pending())[0])
-  assert.equal(pending.reader,reader)
-  assert.equal(pending.source,source)
-  assert.equal(pending.desktop.briefDigest,pending.digest)
+  if(native){
+    guard.dispose();guard=boot();await guard.init()
+    await until(async()=>guard.view().pending.some(t=>t.stage.includes('写入锁')))
+  }else{
+    await until(async()=> (await queue.awaiting()).length===1)
+    guard.dispose()
+    guard=boot()
+    await guard.start(options)
+    const pending=await until(async()=> (await queue.pending())[0])
+    assert.equal(pending.reader,reader)
+    assert.equal(pending.source,source)
+    assert.equal(pending.desktop.briefDigest,pending.digest)
+  }
   assert.equal((await lookupThread(home,source)).archived,0)
   await original.close();original=undefined
   await until(async()=> (await lookupThread(home,source)).archived===1)
-  assert.deepEqual(await queue.pending(),[])
-  assert.deepEqual(await queue.awaiting(),[])
+  if(native){
+    await guard.settled()
+    assert.equal(guard.view().pending.length,0)
+    assert.equal(guard.view().history[0]?.text,'原 Codex 记录已归档')
+    assert.equal(opens,1)
+  }else{
+    assert.deepEqual(await queue.pending(),[])
+    assert.deepEqual(await queue.awaiting(),[])
+  }
   assert.equal((await lookupThread(home,reader)).archived,0)
   assert.equal(requests.length,orca?3:4)
-  console.info('Mac 本机 Codex 验证通过，'+(orca?'Orca 隔离接续':onlyBackground?'仅后台接续和自定义文案':background?'链接未打开时后台接续':manual?'手动补接 80 轮错误':'自动接续 130 轮错误')+'，重载后交接仅执行一次，释放写入锁后原对话已归档。')
+  console.info('Mac 本机 Codex 验证通过，'+(native?'Orca 独立插件':orca?'Orca 隔离接续':onlyBackground?'仅后台接续和自定义文案':background?'链接未打开时后台接续':manual?'手动补接 80 轮错误':'自动接续 130 轮错误')+'，重载后交接仅执行一次，释放写入锁后原对话已归档。')
 } finally {
   guard?.dispose()
   await Promise.allSettled([original?.close(),successor?.close()])
