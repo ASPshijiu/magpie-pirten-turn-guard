@@ -81,6 +81,7 @@ async function ensureDirectory(file) {
 }
 
 const addedModules = new Set([
+  'desktop-review.mjs',
   'worker-tools.mjs', 'workers.mjs', 'worker-session.mjs', 'worker-gateway.mjs', 'images.mjs',
   'belay.mjs', 'belay-sync.mjs', 'successor.mjs', 'stop.mjs',
   'idle_review.py', 'desktop.mjs', 'runtime.mjs', 'usage.mjs',

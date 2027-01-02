@@ -16,6 +16,7 @@ import { archiveChannel, launchCodexHost, sourceGoal, stoppedHostBranch } from '
 import { launchBelay } from './belay.mjs'
 import { findCodex as findMacCli, openMacResume, openMacTerminal, switchMacTab } from './mac-terminal.mjs'
 import { createMacDesktop, macCodex } from './desktop.mjs'
+import { desktopArchiveNote } from './desktop-review.mjs'
 import { queueDesktopArchive } from './windows-archive.mjs'
 
 import { branchPrompt, briefPrompt, digest, childNotice, findRollout, handoffFolder, handoffTag, isModelRoute, readHandoff, removeBrief,
@@ -1815,6 +1816,10 @@ async function transferMac(home, request, launch, adapter, desktop, pause, tools
     let briefDigest
     async function saveBrief() {
       brief.sourceBytes = version.size
+      if (macDesktop && request.archiveOriginal===true && !brief.pendingQuestions?.length && !brief.goalHandoff &&
+          runningCommands.every(id=>/^\d+$/.test(id))) {
+        brief.desktopArchive=await desktopArchiveNote(home,file,brief.source,runningCommands)
+      } else delete brief.desktopArchive
       if ((belay ? request.deleteBelayOriginal : !macDesktop) && runningCommands.length && runningCommands.every(id=>/^\d+$/.test(id))) {
         brief.backgroundNote = '原会话交接时仍有 ' + runningCommands.length + ' 项后台命令。完成任务后请在原授权范围内核实并正常释放本任务独占且已用完的临时资源。保留仍在使用、归属不明或其他会话依赖的进程。'
       } else delete brief.backgroundNote

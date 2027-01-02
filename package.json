@@ -68,7 +68,8 @@
     "workers.mjs",
     "worker-session.mjs",
     "worker-gateway.mjs",
-    "images.mjs"
+    "images.mjs",
+    "desktop-review.mjs"
   ],
   "magpie": {
     "name": "Pirten百轮守护",

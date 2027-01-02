@@ -8,7 +8,8 @@ import path from 'node:path'
 import {promisify} from 'node:util'
 import {createOrca} from './orca.mjs'
 import {lookupThread} from './belay-sync.mjs'
-import {branchPrompt,desktopOrigins,findRollout,handoffError,handoffFolder,sessionId,sourceSnapshot,surfaceFile} from './handoff.mjs'
+import {onlyIdleHolders} from './codexhost.mjs'
+import {commandExitState,commandExited,commandSessions,threadLines,branchPrompt,desktopOrigins,findRollout,handoffError,handoffFolder,sessionId,sourceSnapshot,surfaceFile} from './handoff.mjs'
 import {handoffStarted,resumeThread,successorFor,withServer,withdrawHandoff} from './successor.mjs'
 
 const run=promisify(execFile)
@@ -64,12 +65,154 @@ async function stillRunning(home,reader,turn) {
   return responded
 }
 
+
+// 只有接手轮已经成功结束且没有活动时，才允许从本地稳定记录开始计时。
+// command_sessions 可能先于最后一条工具调用，必须同时核对 world_state。
+async function idleReader(home,{reader,readerTurn,cwd}) {
+  const file=await findRollout(home,reader,'desktop')
+  if (!file) return
+  const before=await lstat(file)
+  let own=false,done=false,commands=new Set()
+  const sessions=new Set(),questions=new Set()
+  for await (const line of threadLines(home,file)) {
+    if (!line.trim()) continue
+    const {type,payload:p}=JSON.parse(line)
+    if (type==='session_meta') {
+      own=p.id===reader && p.originator==='pirten_guard' && p.cwd===cwd
+      done=false;commands.clear();sessions.clear();questions.clear()
+    }
+    if (!own) continue
+    if (type==='world_state') {
+      if (p.full) sessions.clear()
+      for (const [id,item] of Object.entries(p.state?.command_sessions?.sessions || {})) {
+        if (item===null || item.status==='Exited') {sessions.delete(id);commands.delete(id)}
+        else sessions.add(id)
+      }
+    }
+    if (type==='response_item') {
+      if (p.type==='function_call' && p.name==='request_user_input_async') questions.add(p.call_id)
+      if (p.type==='function_call_output') questions.delete(p.call_id)
+      if (p.role==='user') done=false
+      if (p.role==='developer') for (const part of p.content || []) {
+        if (part.text?.startsWith('<command_sessions>')) commands=commandSessions(part.text)
+      }
+    }
+    if (type==='event_msg' && p.type==='item_completed' && p.item?.type==='CommandExecution' && commandExited(p.item)) {
+      commands.delete(String(p.item.process_id));sessions.delete(String(p.item.process_id))
+    }
+    if (type==='event_msg' && ['task_started','task_complete','turn_aborted'].includes(p.type)) {
+      done=p.type==='task_complete' && p.turn_id===readerTurn && !p.error
+    }
+  }
+  if (!done || sessions.size || commands.size || questions.size) return
+  const after=await lstat(file)
+  if (before.isFile() && after.ino===before.ino && after.mtimeMs===before.mtimeMs && after.size===before.size) {
+    return [file,after.dev,after.ino,after.mtimeMs,after.size].join('/')
+  }
+}
+
+function sameSessions(ids,pending) {
+  return Array.isArray(ids) && ids.length===pending.size && new Set(ids).size===ids.length && ids.every(id=>pending.has(id))
+}
+
+// 最后一个工具有时晚于 command_sessions。未列出的命令、在用的终端和不完整的状态都不许随归档中断。
+async function matchesRecordedJobs(home,file,source,pending) {
+  const live=new Map()
+  let own=false
+  for await (const line of threadLines(home,file)) {
+    if (!line.trim()) continue
+    const {type,payload:p}=JSON.parse(line)
+    if (type==='session_meta') {own=p.id===source;live.clear()}
+    if (!own) continue
+    if (type==='world_state') {
+      if (p.full) live.clear()
+      for (const [id,value] of Object.entries(p.state?.command_sessions?.sessions || {})) {
+        if (value===null || value.status==='Exited') live.delete(id)
+        else live.set(id,value.status==='Running' && value.in_use===false && String(value.session_id)===id)
+      }
+    }
+    if (type==='event_msg' && p.type==='item_completed' && p.item?.type==='CommandExecution' && commandExited(p.item)) {
+      live.delete(String(p.item.process_id))
+    }
+  }
+  return own && sameSessions([...live.keys()],pending) && [...live.values()].every(Boolean)
+}
+
+async function readerQuiet(rpc,reader,turn) {
+  const p={threadId:reader}
+  const last=(await rpc.call('thread/turns/list',{...p,limit:1,sortDirection:'desc',itemsView:'notLoaded'})).data?.[0]
+  if (last?.id!==turn || last.status!=='completed') return false
+  const queue=await rpc.call('thread/queue/list',{...p,limit:1})
+  return queue.data?.length===0 && !queue.nextCursor && (await rpc.call('thread/goal/get',p)).goal===null
+}
+
+// 只能通过持有该线程的原生服务释放已核实的占位任务。私有桌面窗口不一定
+// 提供共享服务，无法确认时留给接手者处理，绝不删锁、猜测 PID 或停止编译。
+async function ownsTerminals(rpc,source,pending) {
+  const loaded=await rpc.call('thread/loaded/list',{limit:100})
+  if (!loaded.data?.includes(source)) return false
+  const terms=await rpc.call('thread/backgroundTerminals/list',{threadId:source})
+  return !terms.nextCursor && sameSessions(terms.data?.map(t=>t.processId),pending)
+}
+
+function desktopIdle(home,ticket,locked,use,shared,now) {
+  let key,since,checkAt=0,reported,previous,eligible
+  const {source,reader,readerTurn}=ticket
+  async function report(status) {
+    if (reported!==status) {reported=status;await ticket.onArchiveWait?.(status)}
+  }
+  async function stamp(file,info) {
+    if (!ticket.allowIdleClose()) return
+    const held=await locked(source)
+    const revision=[info.ino,info.size,info.mtimeMs,held].join('/')
+    if (revision!==previous) {
+      eligible=!held || !ticket.runningCommands.length && info.size===ticket.sourceBytes
+      if (!eligible) {
+        const left=await commandExitState(file,ticket,info,true)
+        eligible=left==='finished' || left instanceof Set && await onlyIdleHolders(home,file,left)
+      }
+      previous=revision
+    }
+    if (!eligible) return
+    const readerKey=await idleReader(home,ticket)
+    if (!readerKey || !await use(rpc=>readerQuiet(rpc,reader,readerTurn))) return
+    return revision+'/'+readerKey
+  }
+  return {
+    async ready(file,info) {
+      const at=now()
+      if (at<checkAt) return false
+      checkAt=at+30000
+      let current
+      try {current=await stamp(file,info)} catch { /* 不明确就重置计时 */ }
+      if (!current || current!==key) {
+        key=current;since=now()
+        if (eligible) await report(current?'archive-idle-countdown':'desktop-waiting-reader')
+        return false
+      }
+      if (at-since<300000) return false
+      if (!await locked(source)) return true
+      const left=ticket.runningCommands.length?await commandExitState(file,ticket,info,true):'finished'
+      if (left!=='finished' && !(left instanceof Set)) return false
+      try {
+        if (await shared(rpc=>ownsTerminals(rpc,source,left==='finished'?new Set():left))) return true
+      } catch { /* 独占客户端可能没有控制套接字 */ }
+      await report('desktop-waiting-writer')
+      return false
+    },
+    async confirm(file,info) {
+      return !!key && now()-since>=300000 && key===await stamp(file,info)
+    }
+  }
+}
+
 export {createDesktop as createMacDesktop}
-export function createDesktop(home,{codex=macCodex(),server=withServer,open=openMacThread,lookup=lookupThread,pause,orcaClient=createOrca(home),
+export function createDesktop(home,{codex=macCodex(),server=withServer,open=openMacThread,lookup=lookupThread,pause,now=Date.now,orcaClient=createOrca(home),
     locked=id=>existsSync(path.join(home,'thread-writer-locks',id+'.lock'))}={}) {
   const env={...process.env,CODEX_HOME:home}
   for (const key of ['CODEX_INTERNAL_ORIGINATOR_OVERRIDE','CODEX_THREAD_ID','CODEX_SESSION_ID']) delete env[key]
   const use=work=>server(codex,env,work)
+  const shared=work=>server(codex,env,work,true)
   async function inspect(rpc,id,cwd,proof,turn) {
     const {thread}=await rpc.call('thread/read',{threadId:id,includeTurns:false})
     if (!await identity(thread,id,cwd,proof) || !await sameLocation(thread.path,proof.sourceFile) || thread.status?.type==='active') return
@@ -206,7 +349,7 @@ export function createDesktop(home,{codex=macCodex(),server=withServer,open=open
       clientId:action.clientId,onTurn:action.onTurn},false,(_cmd,_env,work)=>use(work))
   }
 
-  async function archive(ticket,active) {
+  async function archive(ticket,active,review) {
     const {source,reader,readerTurn,cwd,sourceTurn,desktop}=ticket
     const skip='desktop-archive-skipped'
     const orca=desktop?.originator==='orca_desktop' && !desktop.adopted
@@ -226,7 +369,10 @@ export function createDesktop(home,{codex=macCodex(),server=withServer,open=open
         if (ticket.key && (meta.key!==ticket.key || receipt.readerTurn!==readerTurn ||
             receipt.promptDigest!==ticket.promptDigest)) return skip
       }
-      const snapshot=await sourceSnapshot(home,ticket,active,true)
+      if (review && (orca || ticket.key)) return skip
+      const idle=!review && !orca && !ticket.key && ticket.allowIdleClose && ticket.claimArchive && ticket.waitForCommands
+        ? desktopIdle(home,ticket,locked,use,shared,now) : null
+      const snapshot=await sourceSnapshot(home,ticket,active,true,idle?.ready,!!review)
       if (!snapshot) return skip
       const {file,info}=snapshot
       async function unchanged() {
@@ -235,12 +381,17 @@ export function createDesktop(home,{codex=macCodex(),server=withServer,open=open
         return now.isFile() && now.ino===info.ino && now.dev===info.dev && now.size===info.size && now.mtimeMs===info.mtimeMs
       }
       // 不解除其他客户端的写入锁。锁释放后还要重新核实轮次、队列和目标。
-      while (await locked(source)) {
+      let timed=!!snapshot.pending && !review
+      while (!review && !timed && await locked(source)) {
         if (!ticket.waitForCommands || !await unchanged()) return skip
         await ticket.waitForCommands('desktop')
+        if (await locked(source) && await idle?.ready(file,info)) timed=true
       }
-      if (!await unchanged()) return skip
-      return await use(async rpc=>{
+      if (!await unchanged() || timed && !await idle?.confirm(file,info)) return skip
+      const held=await locked(source)
+      const pending=snapshot.pending || new Set()
+      const execute=held && timed ? shared : use
+      return await execute(async rpc=>{
         const next=(await rpc.call('thread/read',{threadId:reader})).thread
         if (!await identity(next,reader,cwd,orca?desktop:{...desktop,originator:'pirten_guard'})) return skip
         // Windows delivers the prompt as the first turn. The user can continue
@@ -254,10 +405,18 @@ export function createDesktop(home,{codex=macCodex(),server=withServer,open=open
         const row=await lookup(home,source)
         if (row?.id!==source || !await sameLocation(row.cwd,cwd) || !await sameLocation(row.rollout_path,file) || row.originator!==desktop.originator ||
             row.source!=='vscode' || (row.thread_source && row.thread_source!=='user') || row.archived!==0 ||
-            row.is_pinned!==0 || row.thread_section_id || !await unchanged() || await locked(source)) return skip
+            row.is_pinned!==0 || row.thread_section_id || !await unchanged() || await locked(source)!==held) return skip
+        if (review) {
+          if (!held || !active()) return skip
+          if (!sameSessions(review.unneeded,pending)) return {status:'wait',remaining:[...pending]}
+          if (!await matchesRecordedJobs(home,file,source,pending) || !await unchanged() || !await locked(source)) return skip
+          return {status:'native-ready',threadId:source,remaining:[...pending]}
+        }
+        if (held && (!timed || !await ownsTerminals(rpc,source,pending))) return skip
+        if (timed && (!await readerQuiet(rpc,reader,readerTurn) || !await idle.confirm(file,info))) return skip
         if (orca && !await orcaClient.confirm(ticket)) return skip
         if (ticket.claimArchive && !await ticket.claimArchive()) return skip
-        if (!await unchanged() || await locked(source) || !active()) return skip
+        if (!await unchanged() || await locked(source)!==held || !active()) return skip
         sent=true
         await rpc.call('thread/archive',{threadId:source})
         return (await lookup(home,source))?.archived===1?(orca?'orca-archived':'desktop-archived'):'desktop-archive-unconfirmed'
@@ -290,5 +449,9 @@ export function createDesktop(home,{codex=macCodex(),server=withServer,open=open
       }
     }
   }
-  return {start,archive,withdraw,reuse}
+  async function review(ticket,active,unneeded=[]) {
+    const result=await archive(ticket,active,{unneeded})
+    return typeof result==='object'?result:{status:'hold'}
+  }
+  return {start,archive,withdraw,reuse,review}
 }

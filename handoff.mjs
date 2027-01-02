@@ -1056,7 +1056,7 @@ async function readExits(file,{source,sourceBytes,sourceTurn,commandTurns,belayA
   return complete ? 'complete' : 'waiting'
 }
 
-export async function sourceSnapshot(home, ticket, active, archiving = false, idleCheck) {
+export async function sourceSnapshot(home, ticket, active, archiving = false, idleCheck, inspectPending = false) {
   const {source,sourceBytes,sourceMtime} = ticket
   const file = await findRollout(home, source, ticket.belay ? 'belay' : ticket.desktop ? 'desktop' : 'codexhost')
   const proof = ticket.belay || ticket.desktop
@@ -1066,7 +1066,8 @@ export async function sourceSnapshot(home, ticket, active, archiving = false, id
   const lateNotice=info.size>sourceBytes && (ticket.belay && ticket.belayAgents?.length || !proof && ticket.hostSettingsDigest)
   if (archiving && (ticket.runningCommands?.length || lateNotice)) {
     if (ticket.goal) return false
-    let state = await commandExitState(file,ticket,info)
+    let state = await commandExitState(file,ticket,info,inspectPending)
+    if (inspectPending && state instanceof Set && active()) return {file,info,pending:state}
     while (state === 'waiting' && ticket.runningCommands?.length && active() && ticket.waitForCommands) {
       await ticket.waitForCommands()
       if (!active()) return false
@@ -1632,10 +1633,12 @@ export function briefPrompt(brief, file) {
     '等待下一轮原生群聊消息后再继续。先看所有新消息，优先遵守最新的暂停、取消、变更及权限要求。' +
     '只处理分配给自己的未完成工作，按群消息序号去重。先核对工作区、Git 提交与远端状态，已完成的步骤不要重复。' +
     '无法确认发送、提交、推送或部署结果时暂停并请用户确认。不要向群里披露私有内容。')
-  if (brief.customPrompt && !brief.goalHandoff && !brief.pendingQuestions?.length) {
-    return configuredPrompt(brief.source, file, brief.customPrompt, {
+  const prompt = brief.customPrompt && !brief.goalHandoff && !brief.pendingQuestions?.length
+    ? configuredPrompt(brief.source, file, brief.customPrompt, {
       cwd: brief.cwd, branch: brief.gitBranch, handoffTitle: brief.handoffTitle, ...brief.variables
     })
-  }
-  return promptFor(brief.source, file, brief.goalHandoff, brief.pendingQuestions, brief.handoffTitle)
+    : promptFor(brief.source, file, brief.goalHandoff, brief.pendingQuestions, brief.handoffTitle)
+  return brief.desktopArchive?.source===brief.source && !brief.goalHandoff && !brief.pendingQuestions?.length
+    ? prompt+'\n请先在一次工具结果里完整输出上述 UTF-8 摘要原文，确保没有截断、筛选字段或重新排版，否则无法确认接手。'+
+      '再按 desktopArchive 核对旧任务，保留仍需的工作，处理完再复核并归档指定的旧对话。' : prompt
 }
