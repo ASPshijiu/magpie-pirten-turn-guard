@@ -1,3 +1,4 @@
+import {createOrca} from './orca.mjs'
 // The settings page can select a failure, never supply a prompt, path or thread ID.
 import {existsSync} from 'node:fs'
 import {mkdir,readFile,writeFile} from 'node:fs/promises'
@@ -17,13 +18,14 @@ export async function manualCandidates(home,usage,settings,now=Date.now()) {
     const folder=path.join(home,'pirten-handoff',id)
     if (['launch.lock','successor.json','brief.json'].some(name=>existsSync(path.join(folder,name)))) continue
     try {
-      const file=await findRollout(home,id,target==='codexhost' && settings.desktop?'desktop':target)
+      const file=await findRollout(home,id,target==='codexhost' && (settings.desktop || settings.orca)?'desktop':target)
       if (!file) continue
-      const result=await readHandoff(home,file,{...request,desktop:settings.desktop})
+      const result=await readHandoff(home,file,{...request,desktop:settings.desktop,orca:settings.orca})
       if (!result || result.status || !inScope(settings.preferences, {...result, compact:request.compact}) ||
           result.group && (!settings.groupHandoff || result.group.blocked) ||
           result.goal.triggered || result.goal.updated || result.goal.status && result.goal.status!=='complete') continue
       const {turn,brief,surface:client}=result
+      if (client==='orca' && !await (settings.orcaClient || createOrca(home)).sourceFor(result,file)) continue
       const key=digest(JSON.stringify([id,turn.turn_id,ended,provider,client,turn.model,brief.cwd]))
       const project=encodeURIComponent(Array.from(path.basename(brief.cwd)).slice(0,48).join(''))
       const choice={key,client,provider,project,ended,suffix:id.slice(-6)}
@@ -51,7 +53,7 @@ export async function claimManual(home,usage,settings,action,now=Date.now()) {
   }
   async function finish(result) {
     const status=['group-preparing','group-check-needed'].includes(result) ? result :
-      ['codexhost-started','codexhost-started-with-questions','belay-started','desktop','resumed-background','forwarded'].includes(result) ? 'started' :
+      ['orca-started','codexhost-started','codexhost-started-with-questions','belay-started','desktop','resumed-background','forwarded'].includes(result) ? 'started' :
       /unconfirmed|desktop-not-opened|needs-open/.test(result) ? 'unconfirmed' : result==='duplicate' ? 'duplicate' : 'changed'
     await writeFile(receipt,JSON.stringify({status}),{mode:0o600})
     return status

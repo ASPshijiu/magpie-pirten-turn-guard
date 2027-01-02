@@ -1,6 +1,6 @@
 # Pirten百轮守护 · Codex 终端、桌面端、CodexHost 和 Belay 本地版
 
-本版基于 [上游 1.16.1](https://github.com/jliushi/magpie-pirten-turn-guard/tree/52fb85fb4f1dfdf92fe20e812a433e15aaa94ea3)，支持 macOS 上的 Codex CLI、Codex 桌面端、CodexHost 和 Belay。保留本地安装器、归档保护和桌面端后台恢复，也保留上游 Windows 支持。在 Mac 上更新本地版时使用下方的安装脚本。
+本版基于 [上游 1.16.1](https://github.com/jliushi/magpie-pirten-turn-guard/tree/52fb85fb4f1dfdf92fe20e812a433e15aaa94ea3)，支持 macOS 上的 Codex CLI、Codex 桌面端、CodexHost、Orca 和 Belay。保留本地安装器、归档保护和桌面端后台恢复，也保留上游 Windows 支持。在 Mac 上更新本地版时使用下方的安装脚本。
 
 单会话上限为 **100 轮或 100 次调用**。70 轮或 70 次调用是上游预警。成功请求仍留在原会话，自动报错接续要求上游返回 HTTP 400 且 Codex 同一轮失败。
 
@@ -15,6 +15,16 @@
 5. 使用 Codex 桌面端或 CodexHost 时按需开启「接续成功后自动归档原对话」。全新安装默认关闭。开启后只处理之后成功交接的原对话，不补归档历史记录。归档本身不调用模型。
 6. 在 CodexHost 使用 `/goal` 时可单独开启「自动接续目标模式（/goal）」。此项默认关闭。开启后，新对话会按原目标继续使用供应商额度，插件不计算或迁移 Token 预算。
 7. 如需补派失败的子任务，可打开「子代理中断后通知主会话补派」。Mac 版默认关闭。插件会核对主会话与子任务的关联、实际失败轮次和最新状态，等主会话空闲后发一条可见的汇总消息。由主会话判断是否还需要补派。继续工作会消耗供应商额度。
+
+### 在 Orca 里继续 Codex 聊天
+
+在 Magpie 里选择实际使用的供应商，打开「接续本机 Orca 的 Codex 聊天」，在「接续范围」保留「Orca 聊天」。全新安装默认关闭。支持本机 Orca 1.4.329 的 Codex 聊天标签。保持原聊天打开，命中所选的上游 400 且同一轮失败后，会在原工作区新建一个聊天。手动接续按钮也能补接符合这些条件的失败轮次。正常接续会消耗该模型的额度。
+
+- 守护只读核对 Orca 当前绑定、失败轮次、队列及本机工作区地址。只处理原本就允许完全访问、无需审批且模型路由明确的普通聊天。终端面板、远程主机、子线程、目标、未答问题和已关闭的旧聊天不走这个入口。有人接管或另有排队消息时保留原会话。
+- 通过 Orca 的官方 CLI 在原工作区启动 Codex，沿用实际模型和思考强度，不强制切换焦点。开启分支查询时，把查询要求合并到交接消息里。若启动回执丢失，先在原工作区检查标签，插件会保留摘要并避免重复启动。
+- 开启自动归档后，确认新线程读完摘要且同一轮收到模型响应，再等旧线程的后台命令结束、写入锁释放。插件用 Mac 版 Codex 自带的客户端申请归档，并只读核实索引。Orca 1.4.329 的 CLI 没有关闭单个聊天标签的命令，旧标签会保留。不要为了清理一个标签移除整个工作区。
+
+可运行 `node --test test/orca.test.mjs` 验证入口、回执和去重。`node test/macos-desktop.local.mjs --orca` 和附加 `--manual` 的测试使用临时目录及本机模拟模型服务，模拟 Orca 的启动回执，用本机 Codex 创建临时线程并验证原记录归档。
 
 ### CodexHost 群聊成员自动接续
 
@@ -221,7 +231,7 @@ Mac 上打开「Belay 关闭会话后，在 Codex 中同步归档」。这项设
 
 ### 安装与切换版本
 
-本版在 macOS 上适配 Magpie、Codex CLI、Codex 桌面端、CodexHost 和 Belay。Codex CLI 可以安装在 PATH 中，Magpie 和所用图形客户端应位于 `/Applications`。在本地源码目录用 Node.js 运行以下命令。
+本版在 macOS 上适配 Magpie、Codex CLI、Codex 桌面端、CodexHost、Orca 和 Belay。Codex CLI 可以安装在 PATH 中，Magpie 和所用图形客户端应位于 `/Applications`。在本地源码目录用 Node.js 运行以下命令。
 
 ```sh
 node install-macos.mjs

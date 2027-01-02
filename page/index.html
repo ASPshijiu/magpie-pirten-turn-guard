@@ -101,6 +101,11 @@
       </label>
       <p class="mac" id="desktop-note">在原项目排队接续。多次打开失败时，仅在无需审批、队列完整且无人接手时尝试后台运行。接续会使用所选供应商的额度。</p>
       <label class="mac">
+        <span>接续本机 Orca 的 Codex 聊天</span>
+        <input id="orca" type="checkbox" role="switch" aria-describedby="orca-note">
+      </label>
+      <p class="mac" id="orca-note">在原工作区新建聊天，保留模型和思考强度。查询分支时合并到交接消息。启用自动归档后，等写入锁释放再归档 Codex 记录，Orca 标签保留。</p>
+      <label class="mac">
         <span>同时支持本机 Belay 的 Codex 会话</span>
         <input id="belay" type="checkbox" role="switch">
       </label>
@@ -173,6 +178,7 @@
               <label><input type="checkbox" name="targets" value="subagent" checked>子代理</label>
               <label class="windows"><input type="checkbox" name="targets" value="exec" checked>codex exec</label>
               <label class="mac"><input type="checkbox" name="targets" value="codexhost" checked>CodexHost</label>
+              <label class="mac"><input type="checkbox" name="targets" value="orca" checked>Orca 聊天</label>
               <label class="mac"><input type="checkbox" name="targets" value="belay" checked>Belay</label>
             </div>
             <small>子代理单独生效，可只守护子代理。补派消息发往它所属的主会话。</small>

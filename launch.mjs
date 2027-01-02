@@ -9,6 +9,7 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { isStopped } from './stop.mjs'
 import { defaultPrompt, inScope } from './config.mjs'
+import { createOrca } from './orca.mjs'
 import { rememberGroup } from './group.mjs'
 import { archiveChannel, launchCodexHost, sourceGoal } from './codexhost.mjs'
 import { launchBelay } from './belay.mjs'
@@ -1694,7 +1695,7 @@ async function transferMac(home, request, launch, adapter, desktop, pause, tools
   const connect = adapter ?? archiveChannel
   const belay = request.target === 'belay'
   const desktopEnabled = request.target==='codexhost' && request.desktop===true
-  const file = await findRollout(home, request.id, desktopEnabled || request.cli ? undefined : request.target)
+  const file = await findRollout(home, request.id, desktopEnabled || request.orca || request.cli ? undefined : request.target)
   if (!file) return 'missing'
   let result = await readHandoff(home, file, request)
   // 网关比客户端先写入失败记录。仅在确认本地文件增长时重读，最多等到本次请求结束后 10 秒。
@@ -1715,12 +1716,13 @@ async function transferMac(home, request, launch, adapter, desktop, pause, tools
   if (!active()) return 'continued'
   const { turn, brief, surface } = result
   if (!inScope(request.preferences, {surface, trigger:result.trigger, compact:request.compact})) return 'out-of-scope'
+  const orca = surface==='orca'
   const macDesktop = desktopEnabled && surface === 'desktop'
   const cli = surface === 'cli'
   if (request.manualTurn && (turn.turn_id!==request.manualTurn || result.goal.triggered || result.goal.updated ||
       result.goal.status && result.goal.status!=='complete')) return 'session-changed'
   request.onSurface?.(surface)
-  if ((belay || macDesktop || cli) && (result.goal.triggered || result.goal.updated || result.goal.status && result.goal.status !== 'complete')) {
+  if ((belay || macDesktop || orca || cli) && (result.goal.triggered || result.goal.updated || result.goal.status && result.goal.status !== 'complete')) {
     return surface + '-goal-stopped'
   }
   // Reuse the checked app-server delivery and recovery path on Mac CLI.
@@ -1769,6 +1771,7 @@ async function transferMac(home, request, launch, adapter, desktop, pause, tools
   }
   try {
     brief.gitBranch = await currentBranch(brief.cwd)
+    if (orca) brief.orca={askBranch:request.askBranch===true}
     if (request.preferences?.prompt && request.preferences.prompt !== defaultPrompt &&
         !goal && !brief.pendingQuestions?.length && !(belay && request.deleteBelayOriginal)) {
       brief.customPrompt = request.preferences.prompt
@@ -1781,7 +1784,7 @@ async function transferMac(home, request, launch, adapter, desktop, pause, tools
         brief.backgroundNote = '原会话交接时仍有 ' + runningCommands.length + ' 项后台命令。完成任务后请在原授权范围内核实并正常释放本任务独占且已用完的临时资源。保留仍在使用、归属不明或其他会话依赖的进程。'
       } else delete brief.backgroundNote
       const body = JSON.stringify(brief, null, 2)
-      if (belay || macDesktop || brief.groupHandoff) briefDigest = digest(body)
+      if (belay || macDesktop || orca || brief.groupHandoff) briefDigest = digest(body)
       await writeFile(saved, body, { mode: 0o600 })
     }
     await saveBrief()
@@ -1808,7 +1811,7 @@ async function transferMac(home, request, launch, adapter, desktop, pause, tools
     }
     async function current() {
       if (belay && await findRollout(home, request.id, 'belay') !== file) return false
-      if ((macDesktop || cli) && await findRollout(home,request.id)!==file) return false
+      if ((macDesktop || orca || cli) && await findRollout(home,request.id)!==file) return false
       const info = await stat(file)
       if (info.size > version.size) return refresh()
       return info.size === version.size && info.mtimeMs === version.mtimeMs &&
@@ -1844,6 +1847,15 @@ async function transferMac(home, request, launch, adapter, desktop, pause, tools
       await release()
       return status
     }
+    if (orca) {
+      const client=request.orcaClient || createOrca(home)
+      const code=await client.start(result,file,briefPrompt(brief,saved),{
+        current,active,claimTab,onHandoff,provider:request.provider,kind:request.kind
+      })
+      // 只有未取得派发权时才释放锁。启动结果不明时保留摘要供已经接单的聊天读取。
+      await release()
+      return code
+    }
     if (macDesktop) {
       const client = request.macDesktop || createMacDesktop(home)
       const resultCode = await client.start(result,file,briefPrompt(brief,saved),{
@@ -1868,8 +1880,8 @@ async function transferMac(home, request, launch, adapter, desktop, pause, tools
       request.onHandoff?.({ source: brief.source, sourceTurn: turn.turn_id, cwd: brief.cwd,
         provider: request.provider, sourceBytes: version.size, sourceMtime: version.mtimeMs, sourceDigest, runningCommands,
         ...(belay ? {belay:{...proof,sourceFile:file,briefDigest,kind:request.kind},commandTurns,belayAgents:result.belayAgents} : {}),
-        ...(macDesktop ? {desktop:{...proof,briefDigest},commandTurns} : {}),
-        ...(!macDesktop && !belay && commandTurns ? {commandTurns} : {}),
+        ...(macDesktop || orca ? {desktop:{...proof,briefDigest},commandTurns} : {}),
+        ...(!macDesktop && !orca && !belay && commandTurns ? {commandTurns} : {}),
         reader, readerTurn, ...(goal ? { goal } : {}) })
     }
     launch ??= belay ? launchBelay : launchCodexHost

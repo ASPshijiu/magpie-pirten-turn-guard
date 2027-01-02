@@ -570,3 +570,15 @@ test('Mac 面板显示 100 轮预警、上下文峰值和静默分钟数，关�
   page.update(await css({watching:true,meters:readings,at:Date.now()-90000}))
   assert.equal(page.element('#meter-panel').hidden,true)
 })
+
+
+test('Mac 设置可以单独启用 Orca，显示接手与归档并保留其他客户端选择',async t=>{
+  const {css}=await statusFiles(t)
+  const live=await css({watching:true,client:'orca',delivery:'orca-started'})
+  const page=await settingsPage({enabled:true,providers:['pirten'],desktop:false,archiveOriginal:true,belay:true},[{id:'pirten'}],live,'MacIntel')
+  assert.equal(page.element('#orca').checked,false)
+  assert.match(page.element('#client-name').textContent,/Orca/)
+  page.element('#orca').checked=true;page.element('fieldset').handlers.change()
+  const saved=page.saved.at(-1)
+  assert.equal(saved.orca,true);assert.equal(saved.desktop,false);assert.equal(saved.belay,true);assert.equal(saved.archiveOriginal,true)
+})

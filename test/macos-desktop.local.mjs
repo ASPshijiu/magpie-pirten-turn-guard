@@ -5,6 +5,7 @@ import {createServer} from 'node:http'
 import path from 'node:path'
 import {setTimeout as sleep} from 'node:timers/promises'
 import {macCodex,createMacDesktop} from '../desktop.mjs'
+import {createOrca} from '../orca.mjs'
 import {appServer,withServer} from '../successor.mjs'
 import {candidate,findRollout,readHandoff,branchPrompt} from '../handoff.mjs'
 import {createGuard,archiveQueue} from '../pirten.hooks.mjs'
@@ -15,11 +16,12 @@ import {pauseUsage} from '../usage.mjs'
 const bin=macCodex()
 assert.ok(bin,'请先安装 Mac 版 Codex 桌面端')
 let root,home,cwd,env
+const orca=process.argv.includes('--orca')
 const manual=process.argv.includes('--manual')
 const onlyBackground=process.argv.includes('--background-only')
 const background=onlyBackground || process.argv.includes('--background')
 let opens=0
-const model='gpt-6.3-astra', failure='pirten: 当前会话已达 '+(manual?80:100)+' 轮上限，请新开会话继续'
+const model=orca?'pirten/gpt-6.3-astra':'gpt-6.3-astra', failure='pirten: 当前会话已达 '+(manual?80:100)+' 轮上限，请新开会话继续'
 let source,reader,guard,original,successor
 const requests=[],pictures=[]
 const image='data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='
@@ -40,7 +42,7 @@ const local=createServer(async(req,res)=>{
   const message={type:'message',id:itemId,role:'assistant',status:'completed',content:[{type:'output_text',text}]}
   const events=[{type:'response.created',response:{id}}]
   let item=message
-  if(requests.length===3){
+  if(requests.length===(orca?2:3)){
     const file=path.join(home,'pirten-handoff',source,'brief.json')
     const cmd='/bin/cat '+file
     item={type:'function_call',id:'fc_'+randomUUID(),call_id:'call_'+randomUUID(),name:'exec_command',arguments:JSON.stringify({cmd,login:false})}
@@ -59,7 +61,7 @@ local.on('upgrade',(_req,socket)=>socket.end('HTTP/1.1 426 Upgrade Required\r\nC
 async function client(){
   const c=appServer(bin,env,20000)
   try {
-    await c.call('initialize',{clientInfo:{name:'codex_work_desktop',version:'1'},capabilities:{experimentalApi:true,requestAttestation:false}})
+    await c.call('initialize',{clientInfo:{name:orca?'orca_desktop':'codex_work_desktop',version:'1'},capabilities:{experimentalApi:true,requestAttestation:false}})
     c.notify('initialized',{})
     return c
   } catch (e){await c.close();throw e}
@@ -88,10 +90,30 @@ try {
   const finished=await until(async()=> (await records(source)).find(x=>x.payload.type==='task_complete'))
   const file=await findRollout(home,source,'desktop')
   const usage={t:finished.timestamp,ms:0,agent:'codex',session:source,provider:'pirten',req:model,status:400,upstream_status:400,ep:'/v1/responses',err:failure}
-  const request={...candidate(usage,Date.parse(usage.t),usage.provider,'codexhost',true),desktop:true,askBranch:true}
+  const request={...candidate(usage,Date.parse(usage.t),usage.provider,'codexhost',true),desktop:!orca,orca,askBranch:true}
   const parsed=await readHandoff(home,file,request)
-  assert.equal(parsed?.surface,'desktop')
-  const macDesktop=createMacDesktop(home,{codex:bin,server,pause:background?async()=>{}:undefined,open:async id=>{
+  assert.equal(parsed?.surface,orca?'orca':'desktop')
+  // Orca 只模拟工作区和启动回执。两个线程、工具读取、写入锁、归档和索引都由隔离的本机 Codex 执行。
+  const chat=randomUUID(),dest=randomUUID(),workspace='fixture::'+cwd
+  const seat={provider:'codex',workspace,host:'local',kind:'git-worktree',model,effort:'max',home,
+    mode:'full-access',open:1,proven:1,queued:0,state:'settled',turn:finished.payload.turn_id,failed:1,settled:'failure'}
+  const orcaClient=orca?createOrca(home,{
+    find:async ({thread,session})=>thread===source?[{...seat,chat,thread}]:
+      reader && (thread===reader || session===dest)?[{...seat,chat:dest,thread:reader,failed:0,settled:'success'}]:[],
+    run:async args=>{
+      if(args[0]==='worktree')return {worktrees:[{worktreeId:workspace,path:cwd,hostId:'local',isArchived:false,
+        address:{worktree:'identity:local',environment:'local'}}]}
+      if(args[1]==='show')return {kind:'chat',orcaSessionId:chat,places:[{kind:'chat',agent:'codex',hostId:'local',
+        orcaSessionId:chat,worktreeId:workspace,state:'done'}]}
+      assert.equal(args[1],'launch');assert.equal(args[args.indexOf('--model')+1],model);opens++
+      successor=await client()
+      const result=await successor.call('thread/start',{cwd,model,modelProvider:'openai',sandbox:'danger-full-access',
+        approvalPolicy:'never',threadSource:'user',config:{model_reasoning_effort:'max'}})
+      reader=result.thread.id
+      await successor.call('turn/start',{threadId:reader,input:[{type:'text',text:args[args.indexOf('--prompt')+1],text_elements:[]}]})
+      return {worktreeId:workspace,outcome:{kind:'structured',sessionId:dest},prompt:{outcome:'journaled'}}
+    }}):undefined
+  const macDesktop=createMacDesktop(home,{codex:bin,server,orcaClient,pause:background?async()=>{}:undefined,open:async id=>{
     assert.equal(requests.length,1)
     opens++
     if (background) {
@@ -107,13 +129,13 @@ try {
     assert.equal(resumed.approvalPolicy,'never')
   }})
   const log=path.join(root,'usage.jsonl'),config=path.join(root,'plugins.json')
-  const options={desktop:true,enabled:true,providers:['pirten'],delaySeconds:1,askBranch:true,archiveOriginal:true}
+  const options={desktop:!orca,orca,enabled:true,providers:['pirten'],delaySeconds:1,askBranch:true,archiveOriginal:true}
   if (onlyBackground) Object.assign(options,{deliveryMode:'background',handoffPrompt:'按最新要求继续 {provider}，读 {brief}'})
   await writeFile(config,JSON.stringify(options));await writeFile(log,'')
   const queue=archiveQueue(home,config)
   let published
   const statusPublisher=(_home,_watching,state)=>()=>{published=state.manual}
-  const boot=()=>createGuard({home,usage:log,platform:'darwin',queue,macDesktop,durable:true,statusPublisher})
+  const boot=()=>createGuard({home,usage:log,platform:'darwin',queue,macDesktop,orcaClient,durable:true,statusPublisher})
   guard=boot()
   if (manual) {
     // 模拟守护停用期间漏掉的 80 轮错误。列表展示不应自行发出请求。
@@ -134,8 +156,9 @@ try {
   guard=boot()
   await guard.start(options)
   if (onlyBackground) reader=await until(async()=> (await queue.awaiting())[0]?.reader)
-  await until(async()=> reader && (await records(reader)).filter(r=>r.payload.type==='task_complete').length>=2)
-  assert.equal(requests[1],branchPrompt)
+  await until(async()=> reader && (await records(reader)).filter(r=>r.payload.type==='task_complete').length>=(orca?1:2))
+  if (orca) assert.match(requests[1],/Git 分支/)
+  else assert.equal(requests[1],branchPrompt)
   assert.equal(opens,onlyBackground?0:background?3:1)
   if (onlyBackground) assert.ok(requests[2]?.includes('按最新要求继续 pirten，读 '))
   if(background){
@@ -143,8 +166,8 @@ try {
     assert.deepEqual(pictures[1],[])
     assert.deepEqual(pictures[2],pictures[0])
   }
-  assert.ok(requests[2]?.startsWith('【Pirten 自动接续 '+source+'】'))
-  assert.equal(requests.length,4)
+  assert.ok(requests[orca?1:2]?.startsWith('【Pirten 自动接续 '+source+'】'))
+  assert.equal(requests.length,orca?3:4)
   await until(async()=> (await queue.awaiting()).length===1)
   guard.dispose()
   guard=boot()
@@ -159,8 +182,8 @@ try {
   assert.deepEqual(await queue.pending(),[])
   assert.deepEqual(await queue.awaiting(),[])
   assert.equal((await lookupThread(home,reader)).archived,0)
-  assert.equal(requests.length,4)
-  console.info('Mac 本机 Codex 验证通过，'+(onlyBackground?'仅后台接续和自定义文案':background?'链接未打开时后台接续':manual?'手动补接 80 轮错误':'自动接续 100 轮错误')+'，重载后交接仅执行一次，释放写入锁后原对话已归档。')
+  assert.equal(requests.length,orca?3:4)
+  console.info('Mac 本机 Codex 验证通过，'+(orca?'Orca 隔离接续':onlyBackground?'仅后台接续和自定义文案':background?'链接未打开时后台接续':manual?'手动补接 80 轮错误':'自动接续 100 轮错误')+'，重载后交接仅执行一次，释放写入锁后原对话已归档。')
 } finally {
   guard?.dispose()
   await Promise.allSettled([original?.close(),successor?.close()])

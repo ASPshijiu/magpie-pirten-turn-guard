@@ -51,6 +51,7 @@ export function sessionSurface(meta, id, mac = false) {
   if (meta.source === 'exec' && meta.originator === 'codex_exec') return 'exec'
   if (meta.source !== 'vscode') return
   if (!mac && meta.originator === 'codex-tui') return 'shared'
+  if (mac && meta.originator === 'orca_desktop' && !meta.forked_from_id) return 'orca'
   if (meta.originator === 'Codex Desktop' || meta.originator === 'codex_work_desktop') return 'desktop'
   if (meta.originator === 'pirten_guard') return 'successor'
 }
@@ -520,7 +521,7 @@ async function previousBrief(home, id, cwds, reader, recorded) {
 
 // Never remove the brief just because a tab opened or the prompt was submitted.
 // Wait for both the complete read and a subsequent model response in this thread.
-export async function cleanupReadBrief(home, reader, target, onReceipt) {
+export async function cleanupReadBrief(home, reader, target, onReceipt, orcaWithoutArchive=false) {
   const file = await findRollout(home, reader, target)
   if (!file) return 'waiting'
   let meta, parent, turn, promptTurn, prompt
@@ -536,7 +537,8 @@ export async function cleanupReadBrief(home, reader, target, onReceipt) {
       meta = p
       const surface = await threadSurface(home, meta, reader, true)
       if (target === 'codexhost' && surface === 'cli') target = 'cli'
-      if (target === 'desktop' || target === 'cli') {
+      if (target === 'codexhost' && surface === 'orca' && orcaWithoutArchive) target='orca'
+      if (target === 'desktop' || target === 'cli' || target === 'orca') {
         if (surface !== target || target === 'desktop' && meta.originator !== 'pirten_guard') return 'unrelated'
       } else if (!matchesSession(meta, reader, target)) return 'unrelated'
     }
@@ -557,9 +559,14 @@ export async function cleanupReadBrief(home, reader, target, onReceipt) {
         brief = JSON.parse(body)
         if (!samePath(brief.cwd, meta.cwd)) return 'unrelated'
         fingerprint = digest(body)
+        if (target==='orca') {
+          if (!brief.orca || prompt!==briefPrompt(brief,saved) || !turn || turn!==promptTurn) return 'waiting'
+          if (p?.turn_id!==turn || p.thread_id!==reader) continue
+        }
         if (brief.groupHandoff && (target!=='codexhost' || prompt!==briefPrompt(brief,saved) || !turn || turn!==promptTurn ||
             p?.turn_id!==turn || p.thread_id!==reader)) return 'waiting'
-        await writeFile(lock, JSON.stringify({reader, digest: fingerprint, ...(brief.groupHandoff && {groupTurn:turn})}))
+        await writeFile(lock, JSON.stringify({reader, digest: fingerprint, ...(brief.groupHandoff && {groupTurn:turn}),
+          ...(target==='orca' && {surface:'orca',readerTurn:turn})}))
         await unlink(saved)
       } catch (error) {
         if (error.code === 'ENOENT') return 'absent'
@@ -568,7 +575,7 @@ export async function cleanupReadBrief(home, reader, target, onReceipt) {
       // Old logs still qualify for cleanup, but only a response in the exact
       // turn that received our prompt is evidence for automatic archival.
       const belay = target === 'belay' && !brief.goalHandoff && !brief.pendingQuestions?.length
-      const desktop = target === 'desktop' && !brief.goalHandoff && !brief.pendingQuestions?.length
+      const desktop = (target === 'desktop' || target === 'orca') && !brief.goalHandoff && !brief.pendingQuestions?.length
       if ((target === 'codexhost' || belay || desktop) && prompt === briefPrompt(brief, saved) &&
           turn && turn === promptTurn && p?.turn_id === turn && p.thread_id === reader) {
         await onReceipt?.({ source: parent, reader, readerTurn: turn, cwd: meta.cwd, sourceBytes: brief.sourceBytes,
@@ -853,7 +860,8 @@ export async function readHandoff(home, file, request) {
         if (mac && !matchesSession(meta,request.id,request.target)) {
           if (request.target !== 'codexhost') return
           surface = await threadSurface(home, meta, request.id, true)
-          if (!(surface === 'desktop' && request.desktop || surface === 'cli' && request.cli)) return
+          if (!(surface === 'desktop' && request.desktop || surface === 'cli' && request.cli ||
+              surface === 'orca' && request.orca===true)) return
         }
         if (!surface || (request.desktopOnly && surface!=='desktop')) return
         continue
@@ -965,7 +973,7 @@ export async function readHandoff(home, file, request) {
       }
       if (record.type === 'token_usage_record' && p.turn_id === started &&
           (goal.triggered || goal.updated)) goalResponse = true
-      if ((!mac || surface === 'desktop' || surface === 'cli') && record.type === 'event_msg' && bookkeeping.has(p.type)) continue
+      if ((!mac || surface === 'desktop' || surface === 'cli' || surface === 'orca') && record.type === 'event_msg' && bookkeeping.has(p.type)) continue
       end = record.type === 'event_msg' && p.type === 'task_complete' ? record : undefined
       if (record.type !== 'response_item') continue
       if (mac && own && p.type === 'message' && p.role === 'developer') {
@@ -997,7 +1005,7 @@ export async function readHandoff(home, file, request) {
           }
         }
         if (text) idleReview = idleReviewPrompt.test(text)
-        if (own && (surface === 'desktop' || surface === 'cli') && text.startsWith('<send_user_message_question_reply>')) {
+        if (own && (surface === 'desktop' || surface === 'cli' || surface === 'orca') && text.startsWith('<send_user_message_question_reply>')) {
           try {
             const replies=JSON.parse(text.slice(text.indexOf('>')+1,text.lastIndexOf('</')))
             for (const answer of replies) {
@@ -1046,7 +1054,7 @@ export async function readHandoff(home, file, request) {
       }
       if (['custom_tool_call', 'function_call'].includes(p.type)) {
         if (own && request.target === 'codexhost' && p.name === 'request_user_input_async') {
-          if (surface === 'desktop' || surface === 'cli') pendingQuestions.add(p.call_id)
+          if (surface === 'desktop' || surface === 'cli' || surface === 'orca') pendingQuestions.add(p.call_id)
           if (typeof p.call_id === 'string' && p.call_id) questionCalls.push(p.call_id)
           continue
         }
@@ -1159,7 +1167,7 @@ export async function readHandoff(home, file, request) {
       reasoning_effort: turn.effort === undefined ? applied.reasoning_effort : turn.effort}
   }
   if (mac && prior?.pendingQuestions?.length) brief.pendingQuestions = prior.pendingQuestions
-  if (mac && useLatest && (pendingQuestions.size || brief.pendingQuestions?.length)) return
+  if (mac && (useLatest || surface==='orca') && (pendingQuestions.size || brief.pendingQuestions?.length)) return
   if (macCli && (!['read-only', 'workspace-write', 'danger-full-access'].includes(turn.sandbox_policy?.type) ||
       !['never', 'on-request'].includes(turn.approval_policy))) return
   const earlier = [...commandOwners].filter(([,owner])=>owner!==started)
@@ -1168,7 +1176,7 @@ export async function readHandoff(home, file, request) {
   if (request.kind==='other400' && (goal.triggered || goal.updated || earlyLimit && !compactRefusal.test(error))) return
   return { brief, turn, version, surface, trigger, goal, runningCommands: [...runningCommands], sourceDigest: hash?.digest('hex'),
     ...(groupSeen && {group:!privateGroup && matchesMacLimit(error) && group || {blocked:true}}),
-    ...(surface==='desktop' ? {modelProvider:meta.model_provider,originator:meta.originator} : {}),
+    ...(['desktop','orca'].includes(surface) ? {modelProvider:meta.model_provider,originator:meta.originator} : {}),
     ...(earlier.length ? {commandTurns:Object.fromEntries(earlier)} : {}),
     ...(belayAgents.length ? {belayAgents} : {}),
     questionTurns: userInTurn && !goal.triggered && !goal.updated ? questionTurns : null }
@@ -1198,6 +1206,11 @@ export function configuredPrompt(id, briefFile, template = defaultPrompt, values
 // changes before a Mac client reads the brief. Goal and pending-question
 // handoffs have their own acknowledgement protocol.
 export function briefPrompt(brief, file) {
+  if (brief.orca) {
+    const branch=brief.orca.askBranch ? '请先查询当前 Git 分支。' : ''
+    return configuredPrompt(brief.source,file,branch+'请一次完整读取交接摘要，确保输出未截断。'+(brief.customPrompt || defaultPrompt),
+      {cwd:brief.cwd,branch:brief.gitBranch,...brief.variables})
+  }
   if (brief.groupHandoff) return configuredPrompt(brief.source,file,
     '请用 UTF-8 一次完整读取「{brief}」，确保没有截断。本轮只读摘要并简短确认，不要执行任务、修改文件、发群消息或调用其他角色。' +
     '等待下一轮原生群聊消息后再继续。先看所有新消息，优先遵守最新的暂停、取消、变更及权限要求。' +

@@ -22,7 +22,7 @@ export const noticeStatuses = new Set(['resumed-background', 'needs-open', 'app-
   'handoff-started', 'handoff-stopped', 'handoff-unconfirmed', 'client-unavailable',
   'group-preparing', 'group-confirming', 'group-resumed', 'group-check-needed',
   'archive-waiting-commands', 'archive-waiting-reader', 'archive-idle-countdown', 'desktop-waiting-writer', 'archive-skipped', 'archive-unconfirmed',
-  'codexhost-archived', 'desktop-archived', 'belay-delete-waiting', 'belay-delete-waiting-host',
+  'codexhost-archived', 'desktop-archived', 'orca-archived', 'belay-delete-waiting', 'belay-delete-waiting-host',
   'belay-delete-skipped', 'belay-delete-unconfirmed', 'belay-source-gone', 'belay-deleted',
   'belay-codex-archived', 'belay-codex-skipped', 'belay-codex-unconfirmed', 'belay-codex-unavailable',
   'subagent-unconfirmed', 'receipt-expired'])

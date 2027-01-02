@@ -35,6 +35,7 @@ function list() {
 // Only replace byte-for-byte, unmodified Mac builds. Keep custom
 // installations untouched. Each rename is atomic, with the manifest last.
 const knownBuilds = new Set([
+  '5bb80a44e1eb11daa6d2a807b79beea2a2a4b164af333bab96afca81e74b0f45',
   '95fffb6380547ae3d042059c11703a6c2520d6536ee6700d23069bade5f68e04',
   '924899edc5ffcec74110c957a0f6a2bf65b6e56da4bd8be27075cff45cc5f87f',
   '28d254b515e65ce4c862f8e0b67f7d3b36e1cbce8b9c1ca29fcf7ce4a0da0dc6',
@@ -78,7 +79,7 @@ const addedModules = new Set([
   'mac-terminal.mjs', 'same_tab_macos.py', 'bin/codex-guard', 'codexhost-follow/manifest.json',
   'codexhost-follow/follow.mjs', 'config.mjs', 'logs.mjs', 'threads.mjs',
   'review.mjs', 'review.worker.mjs', 'history.mjs', 'reader.html',
-  'reader.js', 'page/customize.js', 'page/history.js', 'group.mjs', 'monitor.mjs',
+  'reader.js', 'page/customize.js', 'page/history.js', 'group.mjs', 'monitor.mjs', 'orca.mjs',
 ])
 
 async function upgradeKnownBuild(pkg) {
@@ -196,9 +197,9 @@ async function install() {
   const [active, inactive] = restoring ? [original, local] : [local, original]
   if (restoring && (!old || !previous)) throw new Error('未找到可恢复的原版或本地版')
   if (!restoring) {
-    const clients = ['/Applications/codexhost.app/Contents/MacOS/codexhost','/Applications/Belay.app/Contents/MacOS/desktop',...(macCodex()||[]),...(findCodex()||[]).slice(0,1)]
+    const clients = ['/Applications/Orca.app/Contents/Resources/bin/orca','/Applications/codexhost.app/Contents/MacOS/codexhost','/Applications/Belay.app/Contents/MacOS/desktop',...(macCodex()||[]),...(findCodex()||[]).slice(0,1)]
     await Promise.any(clients.map(file=>access(file,constants.X_OK))).catch(()=>{
-      throw new Error('未找到 Codex CLI、Codex 桌面端、CodexHost 或 Belay，请先在本机安装客户端。')
+      throw new Error('未找到 Codex CLI、Codex 桌面端、CodexHost、Orca 或 Belay，请先在本机安装客户端。')
     })
     await stage()
     if (following) await enableFollow()

@@ -6,6 +6,7 @@ import {lstat,readFile,readdir,writeFile} from 'node:fs/promises'
 import {createInterface} from 'node:readline'
 import path from 'node:path'
 import {promisify} from 'node:util'
+import {createOrca} from './orca.mjs'
 import {lookupThread} from './belay-sync.mjs'
 import {branchPrompt,findRollout,handoffError,sessionId,sourceSnapshot,surfaceFile} from './handoff.mjs'
 import {handoffStarted,resumeThread,successorFor,withServer,withdrawHandoff} from './successor.mjs'
@@ -32,7 +33,8 @@ export async function openMacThread(id,codex,execute=run) {
 function identity(thread,id,cwd,proof) {
   return thread?.id===id && thread.cwd===cwd && thread.source==='vscode' &&
     (!thread.threadSource || thread.threadSource==='user') && !thread.parentThreadId && !thread.attachedToThreadId &&
-    origins.has(thread.originator) && thread.originator===proof.originator && thread.model===proof.model &&
+    (origins.has(thread.originator) || thread.originator==='orca_desktop' && proof.orcaSource && proof.orcaReader) &&
+    thread.originator===proof.originator && thread.model===proof.model &&
     thread.modelProvider===proof.modelProvider && ['openai','magpie'].includes(proof.modelProvider)
 }
 
@@ -52,7 +54,7 @@ async function stillRunning(home,reader,turn) {
   return responded
 }
 
-export function createMacDesktop(home,{codex=macCodex(),server=withServer,open=openMacThread,lookup=lookupThread,pause}={}) {
+export function createMacDesktop(home,{codex=macCodex(),server=withServer,open=openMacThread,lookup=lookupThread,pause,orcaClient=createOrca(home)}={}) {
   const env={...process.env,CODEX_HOME:home}
   for (const key of ['CODEX_INTERNAL_ORIGINATOR_OVERRIDE','CODEX_THREAD_ID','CODEX_SESSION_ID']) delete env[key]
   const use=work=>server(codex,env,work)
@@ -196,13 +198,19 @@ export function createMacDesktop(home,{codex=macCodex(),server=withServer,open=o
   async function archive(ticket,active) {
     const {source,reader,readerTurn,cwd,sourceTurn,desktop}=ticket
     const skip='desktop-archive-skipped'
+    const orca=desktop?.originator==='orca_desktop'
     let sent=false
     try {
       if (!codex || !active() || !ticket.archive || ticket.belay || ticket.goal || !sessionId.test(source) ||
           !sessionId.test(reader) || source===reader || !readerTurn || !sourceTurn || !desktop) return skip
       const receipt=JSON.parse(await readFile(path.join(home,'pirten-handoff',source,'launch.lock'),'utf8'))
-      const meta=JSON.parse(await readFile(surfaceFile(home,reader),'utf8'))
-      if (receipt.reader!==reader || receipt.digest!==desktop.briefDigest || meta.surface!=='desktop' || meta.source!==source) return skip
+      if (receipt.reader!==reader || receipt.digest!==desktop.briefDigest) return skip
+      if (orca) {
+        if (receipt.surface!=='orca' || receipt.readerTurn!==readerTurn || !await orcaClient.confirm(ticket)) return skip
+      } else {
+        const meta=JSON.parse(await readFile(surfaceFile(home,reader),'utf8'))
+        if (meta.surface!=='desktop' || meta.source!==source) return skip
+      }
       const snapshot=await sourceSnapshot(home,ticket,active,true)
       if (!snapshot) return skip
       const {file,info}=snapshot
@@ -219,7 +227,7 @@ export function createMacDesktop(home,{codex=macCodex(),server=withServer,open=o
       if (!await unchanged()) return skip
       return await use(async rpc=>{
         const next=(await rpc.call('thread/read',{threadId:reader})).thread
-        if (!identity(next,reader,cwd,{...desktop,originator:'pirten_guard'})) return skip
+        if (!identity(next,reader,cwd,orca?desktop:{...desktop,originator:'pirten_guard'})) return skip
         const latest=(await rpc.call('thread/turns/list',{threadId:reader,limit:1,sortDirection:'desc',itemsView:'notLoaded'})).data?.[0]
         if (latest?.id!==readerTurn || !['completed','inProgress'].includes(latest.status) &&
             !(latest.status==='interrupted' && locked(reader) && await stillRunning(home,reader,readerTurn))) return skip
@@ -229,11 +237,12 @@ export function createMacDesktop(home,{codex=macCodex(),server=withServer,open=o
         if (row?.id!==source || row.cwd!==cwd || row.rollout_path!==file || row.originator!==desktop.originator ||
             row.source!=='vscode' || (row.thread_source && row.thread_source!=='user') || row.archived!==0 ||
             row.is_pinned!==0 || row.thread_section_id || !await unchanged() || locked(source)) return skip
+        if (orca && !await orcaClient.confirm(ticket)) return skip
         if (ticket.claimArchive && !await ticket.claimArchive()) return skip
         if (!await unchanged() || locked(source) || !active()) return skip
         sent=true
         await rpc.call('thread/archive',{threadId:source})
-        return (await lookup(home,source))?.archived===1?'desktop-archived':'desktop-archive-unconfirmed'
+        return (await lookup(home,source))?.archived===1?(orca?'orca-archived':'desktop-archived'):'desktop-archive-unconfirmed'
       })
     } catch {return sent?'desktop-archive-unconfirmed':skip}
   }

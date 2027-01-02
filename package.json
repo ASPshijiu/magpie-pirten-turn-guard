@@ -3,9 +3,10 @@
   "version": "1.8.10-codexhost.7",
   "private": true,
   "type": "module",
-  "description": "Pirten百轮守护 · 支持 macOS 和 Windows 的 Codex CLI、Codex 桌面端，以及 Mac 版 CodexHost 与 Belay。",
+  "description": "Pirten百轮守护 · 支持 macOS 和 Windows 的 Codex CLI、Codex 桌面端，以及 Mac 版 CodexHost、Orca 与 Belay。",
   "keywords": [
     "codexhost",
+    "orca",
     "belay",
     "macos",
     "magpie-plugin",
@@ -58,13 +59,14 @@
     "page/customize.js",
     "page/history.js",
     "group.mjs",
-    "monitor.mjs"
+    "monitor.mjs",
+    "orca.mjs"
   ],
   "magpie": {
     "name": "Pirten百轮守护 · CodexHost",
     "summary": {
-      "zh": "支持 100 轮 / 100 次调用和上下文上限。上游拦截且同一轮失败后接续，Mac 另支持 CodexHost 群聊、归档和 Belay。",
-      "en": "Continue failed Codex turns after upstream HTTP 400 errors, including 100 replies or 100 calls. Supports CodexHost groups, archiving and Belay on Mac."
+      "zh": "支持 100 轮 / 100 次调用和上下文上限。上游拦截且同一轮失败后接续，Mac 另支持 Orca 聊天、CodexHost 群聊、归档和 Belay。",
+      "en": "Continue failed Codex turns after upstream HTTP 400 errors, including 100 replies or 100 calls. Supports Orca chats, CodexHost groups, archiving and Belay on Mac."
     },
     "hooks": "./pirten.hooks.mjs",
     "middleware": "./privacy.middleware.mjs",
@@ -107,7 +109,8 @@
         "subagent",
         "exec",
         "codexhost",
-        "belay"
+        "belay",
+        "orca"
       ],
       "triggers": [
         "turn",
@@ -123,7 +126,8 @@
       "fileCount": 80,
       "imageCount": 6,
       "includeTools": true,
-      "followCodexHost": false
+      "followCodexHost": false,
+      "orca": false
     },
     "page": {
       "title": "Pirten百轮守护 · CodexHost",

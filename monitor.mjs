@@ -59,7 +59,7 @@ async function activity(home,item,settings,now){
       surface='belay'
     } else if (meta.originator==='codexhost_identity_reader' && meta.source==='vscode') surface='codexhost'
     else surface=await threadSurface(home,meta,item.id,true)
-    if (!surface || surface==='desktop' && !settings.desktop ||
+    if (!surface || surface==='desktop' && !settings.desktop || surface==='orca' && !settings.orca ||
         settings.preferences && !settings.preferences.targets.includes(surface)) return
     const start=Math.max(0,info.size-384*1024)
     const tail=await chunk(handle,start,info.size-start)

@@ -4,6 +4,7 @@ if (onMac) document.querySelector('h1').textContent = 'Pirten百轮守护 · Mac
 const askBranch = document.querySelector('#askBranch')
 const continueSubagents = document.querySelector('#continueSubagents')
 const desktop = document.querySelector('#desktop')
+const orca = document.querySelector('#orca')
 const belay = document.querySelector('#belay')
 const deleteBelayOriginal = document.querySelector('#deleteBelayOriginal')
 const archiveClosedBelay = document.querySelector('#archiveClosedBelay')
@@ -69,6 +70,7 @@ const reasons = {
 }
 
 const clients = {
+  orca: ['Orca', '在原工作区新建 Codex 聊天'],
   codexhost: ['CodexHost', '原项目接续'],
   belay: ['Belay', '原工作区接续'],
   cli: ['独立终端', '优先原标签页接续'],
@@ -103,6 +105,7 @@ const outcomes = {
   'archive-skipped': () => '原对话或接手状态未通过复核，已保留原对话。',
   'archive-unconfirmed': () => '已申请归档，尚未确认结果。请检查 Codex 的对话列表。',
   'codexhost-archived': () => '已确认原对话在 CodexHost 归档。',
+  'orca-archived': () => '已归档 Orca 对应的 Codex 原记录，原聊天标签保留。',
   'desktop-archived': () => '已确认原对话在 Codex 桌面端归档。',
   'belay-delete-waiting': () => '接手已确认，正在等旧任务退出或接手会话满足空闲条件。',
   'belay-delete-waiting-host': () => '正在等 Belay 确认后台任务已退出。',
@@ -382,6 +385,10 @@ function render() {
   askBranch.disabled = !enabled.checked
   continueSubagents.checked = options.continueSubagents === true
   continueSubagents.disabled = !enabled.checked
+  if (orca) {
+    orca.checked = options.orca === true
+    orca.disabled = !enabled.checked
+  }
   if (desktop) {
     desktop.checked = options.desktop === true
     desktop.disabled = !enabled.checked
@@ -542,7 +549,7 @@ fields.addEventListener('change', event => {
     protectTools: protectTools ? protectTools.checked : options.protectTools !== false,
     ...(onMac ? {askBranch:askBranch.checked, continueSubagents:continueSubagents.checked,
       usageMonitor: usageMonitor.checked,
-      followCodexHost: followCodexHost.checked, groupHandoff: groupHandoff.checked, desktop: desktop.checked, archiveOriginal: archiveOriginal.checked, continueGoal: continueGoal.checked,
+      followCodexHost: followCodexHost.checked, groupHandoff: groupHandoff.checked, orca: orca.checked, desktop: desktop.checked, archiveOriginal: archiveOriginal.checked, continueGoal: continueGoal.checked,
       belay: belay.checked, deleteBelayOriginal: belay.checked && deleteBelayOriginal.checked,
       archiveClosedBelay: belay.checked && archiveClosedBelay.checked,
       belayIdleMinutes: belay.checked && deleteBelayOriginal.checked ? Number(belayIdleMinutes.value) : 0} : {}),

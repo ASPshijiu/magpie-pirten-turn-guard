@@ -13,7 +13,7 @@ test('local CodexHost limit failures qualify only at the failed turn', async t =
   const home = process.env.CODEX_HOME || path.join(os.homedir(),'.codex')
   const usage = path.join(os.homedir(),'.config','magpie','usage.jsonl')
   const history = createInterface({input:createReadStream(usage),crlfDelay:Infinity})
-  let hits = 0, resumed = 0, compact = 0, foreign = 0
+  let hits = 0, resumed = 0, compact = 0, foreign = 0, orca = 0
   for await (const line of history) {
     if (!line.includes('新开')) continue
     const r = JSON.parse(line)
@@ -66,6 +66,16 @@ test('local CodexHost limit failures qualify only at the failed turn', async t =
         foreign++
         continue
       }
+      if (meta.payload.originator==='orca_desktop') {
+        assert.equal(matched,undefined,'Orca routed to CodexHost')
+        assert.equal(actual,undefined,'Orca routed to desktop')
+        const result=await readHandoff(home,snapshot,{...live,desktop:true,orca:true})
+        assert.equal(result?.surface,'orca')
+        assert.equal(result.turn.turn_id,JSON.parse(lines[end]).payload.turn_id)
+        assert.ok(result.brief.user.length)
+        orca++
+        continue
+      }
       assert.equal(meta.payload.originator,'codexhost_identity_reader')
       assert.ok(matched && matched.brief.user.length)
       assert.ok(actual?.brief.user.length)
@@ -87,6 +97,6 @@ test('local CodexHost limit failures qualify only at the failed turn', async t =
       await rm(dir,{recursive:true,force:true})
     }
   }
-  t.diagnostic('matched failures: '+hits+' / compression refusals: '+compact+' / suppressed after further activity: '+resumed+' / excluded Belay: '+foreign)
+  t.diagnostic('matched failures: '+hits+' / compression refusals: '+compact+' / suppressed after further activity: '+resumed+' / excluded Belay: '+foreign+' / Orca only: '+orca)
   assert.ok(hits > 0,'no real CodexHost limit errors available')
 })

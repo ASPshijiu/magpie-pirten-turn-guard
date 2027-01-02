@@ -9,6 +9,7 @@ import { macBinaries, recoverMacWaiting, recoverPending, transfer, watchMacRuns,
 import { continuation, inScope } from './config.mjs'
 import { archiveChannel, archiveOriginal, finishHandoff, followHandoff, runHost } from './codexhost.mjs'
 import { watchGroups } from './group.mjs'
+import { createOrca } from './orca.mjs'
 import { createMonitor } from './monitor.mjs'
 import { finishBelayDeletion } from './belay.mjs'
 import { createBelaySync } from './belay-sync.mjs'
@@ -40,8 +41,11 @@ export function handoffDelay(ended, seconds, now = Date.now()) {
   return Math.max(0, delay - Math.max(0, now - ended))
 }
 
-// 只保存已经核实接手轮次、仍在等待命令退出的交接。两种操作不共用文件，
-// 单独的 launch.lock 不能授权归档或删除，也不保存消息、命令或连接凭据。
+function clientOf(ticket){
+  return ticket.belay?'belay':ticket.desktop?.originator==='orca_desktop'?'orca':ticket.desktop?'desktop':'codexhost'
+}
+
+// 归档和删除各自核对已验证的接手回执。单独的 launch.lock 不能授权这两项操作。
 export function archiveQueue(home, config = path.join(os.homedir(), '.config', 'magpie', 'plugins.json')) {
   const root = path.join(home,'pirten-handoff')
   const suffix = belay => belay ? '.belay-delete-wait.json' : '.archive-wait.json'
@@ -121,6 +125,10 @@ export function archiveQueue(home, config = path.join(os.homedir(), '.config', '
       const {sourceFile,originator,modelProvider,model,kind,briefDigest}=ticket.desktop
       if (briefDigest!==digest) throw new Error('desktop-receipt')
       record.desktop={sourceFile,originator,modelProvider,model,kind,briefDigest}
+      if (originator==='orca_desktop') {
+        const {orcaSource,orcaReader}=ticket.desktop
+        Object.assign(record.desktop,{orcaSource,orcaReader})
+      }
     }
     if (ticket.idleMinutes) record.idleMinutes=ticket.idleMinutes
     if (ticket.commandTurns) record.commandTurns = ticket.commandTurns
@@ -211,7 +219,7 @@ function belayDeleteEnabled(provider) {
   return options?.deleteBelayOriginal===true && selectedProviders(options).has(provider)
 }
 
-export function createGuard({ home, usage, platform, launch, finish = finishHandoff, connect, queue, belayConnect, macDesktop, statusPublisher=startStatus, observed={},groupRun=runHost,
+export function createGuard({ home, usage, platform, launch, finish = finishHandoff, connect, queue, belayConnect, macDesktop, orcaClient=createOrca(home), statusPublisher=startStatus, observed={},groupRun=runHost,
   durable=false, childLaunch=continueSubagents, verifyDelete = belayDeleteEnabled, startSync = createBelaySync,
   verifyIdle = minutes => liveBelayOptions()?.belayIdleMinutes===minutes }) {
   const target = platform==='darwin' ? 'codexhost' : undefined
@@ -222,7 +230,8 @@ export function createGuard({ home, usage, platform, launch, finish = finishHand
     observed.delivery=delivery
     refreshStatus?.()
   }
-  const desktopClient=macDesktop || createMacDesktop(home)
+  const desktopClient=macDesktop || createMacDesktop(home,{orcaClient})
+  const clientEnabled=t=>!t.desktop || (clientOf(t)==='orca'?settings.orca:settings.desktop)
   let monitor, sampling, nextSample=0
   function checkMeters(){
     if (!settings.usageMonitor || sampling || Date.now()<nextSample) return
@@ -246,13 +255,13 @@ export function createGuard({ home, usage, platform, launch, finish = finishHand
     } catch (error) { logError(error) }
   }
   function archiveStatus(ticket,status) {
-    const surface=ticket.belay?'belay':ticket.desktop?'desktop':'codexhost'
+    const surface=clientOf(ticket)
     if (typeof status!=='string') return
     return report(ticket.source,status.replace(/^desktop-archive-/, 'archive-'),surface,ticket.source,undefined,'archive')
   }
   function deliveryStatus(status) {
     if (status?.startsWith('group-')) return status
-    if (['belay-started','desktop','codexhost-started','codexhost-started-with-questions','same-tab','background-tab'].includes(status)) return 'handoff-started'
+    if (['orca-started','belay-started','desktop','codexhost-started','codexhost-started-with-questions','same-tab','background-tab'].includes(status)) return 'handoff-started'
     if (/unavailable/.test(status)) return 'client-unavailable'
     if (/unconfirmed/.test(status)) return 'handoff-unconfirmed'
     if (/stopped|changed|pending|rejected/.test(status)) return 'handoff-stopped'
@@ -334,7 +343,7 @@ export function createGuard({ home, usage, platform, launch, finish = finishHand
       await queue?.forget?.(ticket.source)
     }
     const active = () => handoffs.get(ticket.source) === ticket && Date.now() < ticket.expires &&
-      settings.enabled && (!ticket.desktop || settings.desktop) && settings.providers.has(ticket.provider) && (!pendingRecord || queue.current(pendingRecord)) &&
+      settings.enabled && clientEnabled(ticket) && settings.providers.has(ticket.provider) && (!pendingRecord || queue.current(pendingRecord)) &&
       (ticket.belay ? settings.deleteBelayOriginal && verifyDelete(ticket.provider) :
         ticket.goal ? settings.continueGoal : ticket.archive && settings.archiveOriginal)
     if (!ticket.goal && (ticket.archive || ticket.belay)) {
@@ -387,7 +396,7 @@ export function createGuard({ home, usage, platform, launch, finish = finishHand
   async function restore(interrupted) {
     for (const record of await queue.pending()) {
       if (interrupted !== resuming) return
-      const permitted = record.belay ? settings.deleteBelayOriginal && verifyDelete(record.provider) : settings.archiveOriginal
+      const permitted = record.belay ? settings.deleteBelayOriginal && verifyDelete(record.provider) : settings.archiveOriginal && clientEnabled(record)
       if (interrupted.has(record.source) || !permitted || !settings.providers.has(record.provider)) {
         await queue.claim(record)
         continue
@@ -402,14 +411,14 @@ export function createGuard({ home, usage, platform, launch, finish = finishHand
     for (const record of await queue.awaiting()) {
       if (interrupted!==resuming) return
       if (interrupted.has(record.source) || !settings.providers.has(record.provider) ||
-          (record.belay ? !settings.deleteBelayOriginal : !settings.archiveOriginal || record.desktop && !settings.desktop)) {
+          (record.belay ? !settings.deleteBelayOriginal : !settings.archiveOriginal || !clientEnabled(record))) {
         await queue.forget(record.source)
         continue
       }
       if (handoffs.has(record.source)) continue
       handoffs.set(record.source,{...record,archive:!record.belay})
       console.info('[pirten-handoff]',record.source.slice(0,8),'receipt-resumed')
-      scheduleCleanup(record.reader,record.belay?'belay':record.desktop?'desktop':'codexhost')
+      scheduleCleanup(record.reader,clientOf(record))
     }
   }
 
@@ -420,13 +429,17 @@ export function createGuard({ home, usage, platform, launch, finish = finishHand
       try {
         // 不让长时间运行的构建或模拟器占住接手对话的文件流。
         const link = path.join(home,'pirten-handoff','successors',reader+'.json')
+        if (client==='codexhost') {
+          const task=[...handoffs.values()].find(t=>t.reader===reader)
+          if (task && clientOf(task)==='orca') client='orca'
+        }
         if (client==='codexhost' && statSync(link,{throwIfNoEntry:false})?.isFile()) {
           if (JSON.parse(readFileSync(link, 'utf8')).surface === 'cli') client = 'cli'
           else if (settings.desktop) client = 'desktop'
         }
         const result = await cleanupReadBrief(home, reader, client, receipt => {
           void received(receipt).catch(logError)
-        })
+        }, settings.orca && !settings.archiveOriginal)
         if (result !== 'waiting') {
           if (checked.size >= 256) checked.delete(checked.values().next().value)
           checked.add(reader)
@@ -503,7 +516,7 @@ export function createGuard({ home, usage, platform, launch, finish = finishHand
           console.info('[pirten-handoff]', request.id.slice(0, 8), 'stopped-after-rejection')
           return
         }
-        job.done = transfer(home, { ...request, cli: durable && !request.manualTurn, belayConnect, desktop:settings.desktop,macDesktop:desktopClient,onSurface:client=>{job.client=client;observe(client)}, askBranch: settings.askBranch,
+        job.done = transfer(home, { ...request, cli: durable && !request.manualTurn, belayConnect, desktop:settings.desktop,macDesktop:desktopClient,orca:settings.orca,orcaClient,onSurface:client=>{job.client=client;observe(client)}, askBranch: settings.askBranch,
           preferences:settings.preferences, deliveryMode:settings.deliveryMode,
           groupHandoff:settings.groupHandoff,archiveOriginal:job.archive,
           resumeAfterStop: settings.resumeAfterStop, stopOnRejection: settings.stopOnRejection,
@@ -514,6 +527,8 @@ export function createGuard({ home, usage, platform, launch, finish = finishHand
           onReader:reader=>{job.reader=reader},
           onHandoff: ticket => {
             job.reader=ticket.reader
+            // Orca 有时先完成首次回复，稍后才向 CLI 公布新线程绑定。
+            if (clientOf(ticket)==='orca') checked.delete(ticket.reader)
             const archive = job.archive && settings.archiveOriginal
             const wanted = belay ? ticket.belay && job.deleteBelayOriginal && settings.deleteBelayOriginal :
               ticket.goal ? job.goal && settings.continueGoal : archive
@@ -637,6 +652,7 @@ export function createGuard({ home, usage, platform, launch, finish = finishHand
       deliveryMode: ['window', 'background'].includes(ctx.options?.deliveryMode) ? ctx.options.deliveryMode : 'auto',
       enabled: ctx.options?.enabled !== false,
       desktop: target==='codexhost' && ctx.options?.desktop===true,
+      orca: target==='codexhost' && ctx.options?.orca===true,orcaClient,
       delaySeconds: ctx.options?.delaySeconds,
       belay,children:ctx.options?.continueSubagents===true,
       stopOnRejection: ctx.options?.stopOnRejection !== false,
@@ -683,7 +699,7 @@ export function createGuard({ home, usage, platform, launch, finish = finishHand
     }
     paused=false
     const archiveClosed=belay && ctx.options.archiveClosedBelay===true
-    const key = JSON.stringify([belay,archiveClosed,settings.desktop,settings.children,settings.groupHandoff,settings.usageMonitor,settings.preferences.targets,
+    const key = JSON.stringify([belay,archiveClosed,settings.desktop,settings.orca,settings.children,settings.groupHandoff,settings.usageMonitor,settings.preferences.targets,
       settings.preferences.triggers,settings.preferences.compact,...providers])
     if (timer && current === key) return
     stop()
@@ -712,7 +728,7 @@ export function createGuard({ home, usage, platform, launch, finish = finishHand
         })
       }
       console.info('[pirten-handoff]', 'codexhost-ready', 'external-client', 'compact-guard', 'async-questions', 'deferred-archive', durable ? 'cli-on' : 'cli-off',
-        belay ? 'belay-on' : 'belay-off', settings.desktop ? 'desktop-on' : 'desktop-off',
+        belay ? 'belay-on' : 'belay-off', settings.desktop ? 'desktop-on' : 'desktop-off', settings.orca ? 'orca-on' : 'orca-off',
         settings.deleteBelayOriginal ? 'belay-delete-on' : 'belay-delete-off',
         settings.continueGoal ? 'goal-on' : 'goal-off',
         settings.archiveOriginal ? 'archive-on' : 'archive-off',
@@ -770,7 +786,7 @@ export function createGuard({ home, usage, platform, launch, finish = finishHand
       if (Date.now()>=ticket.expires) { cancelHandoff(id); void archiveStatus(ticket,'receipt-expired') }
       else if (durable && !ticket.checking && Date.now()>=(ticket.nextCheck||0)) {
         ticket.nextCheck=Date.now()+15000
-        scheduleCleanup(ticket.reader,ticket.belay?'belay':ticket.desktop?'desktop':'codexhost')
+        scheduleCleanup(ticket.reader,clientOf(ticket))
       }
     }
     const scan=read().then(checkManual).catch(logError).finally(()=>{if (inFlight===scan) inFlight=undefined})
