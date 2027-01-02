@@ -609,32 +609,32 @@ async function post(home, request, claims, options, sent, limited) {
     if (surface === 'desktop' && (!options.mac.desktop || request.target !== 'codexhost')) surface = undefined
     if (!['desktop', 'codexhost', 'belay'].includes(surface)) return close(home, list, 'unsupported-surface')
   }
-  if (!surface) return close(home,list, 'unsupported-surface')
-  if (surface==='belay' || surface==='codexhost') {
+  if (!surface) return close(home, list, 'unsupported-surface')
+  if (surface === 'belay' || surface === 'codexhost') {
     const attempt = {thread: target.thread, clientId: 'pirten-child-' + list[0].child, notified: now()}
-    if (!await allowed() || signal?.aborted) return close(home,list,'cancelled')
-    // 原生客户端直接接收消息，先记下发送意图。丢失响应时不能猜测未送达。
-    await close(home,list,'sending',attempt)
-    const current=async()=>{
-      const latest=await open(home,target.thread)
+    if (!await allowed() || signal?.aborted) return close(home, list, 'cancelled')
+    // Native clients cannot look up a delivery by message ID. Record intent before sending.
+    await close(home, list, 'sending', attempt)
+    const current = async () => {
+      const latest = await open(home, target.thread)
       return !signal?.aborted && await allowed() && !changed(latest)
     }
-    let accepted=false
+    let delivered = false
     try {
       const text = prompt(home, list, request.preferences?.childPrompt)[0].text
-      accepted=surface==='belay' ? await notifyBelayParent(target.thread,turn,text,current,options.belayConnect) :
-        await notifyHostParent(home,target.thread,turn,text,current,options.connect,options.run)
-    } catch { /* 不能确认是否送达，保留记录防止重发。 */ }
-    await close(home,list,accepted?'delivered':'unconfirmed',attempt)
-    return accepted?'subagent-resumed':'subagent-unconfirmed'
+      delivered = surface === 'belay'
+        ? await notifyBelayParent(target.thread, turn, text, current, options.belayConnect)
+        : await notifyHostParent(home, target.thread, turn, text, current, options.connect, options.run)
+    } catch { /* Delivery unknown. Keep the claim so a retry cannot send it twice. */ }
+    await close(home, list, delivered ? 'delivered' : 'unconfirmed', attempt)
+    return delivered ? 'subagent-resumed' : 'subagent-unconfirmed'
   }
   const queued = async (some, extra) => {
     await close(home, some, 'queued', {...extra, owner: process.pid})
     for (const record of some) sent.add(record.child)
   }
   try {
-    let skipped
-    await server(await candidates(options.codex, surface), home, async (app, codex) => {
+    const skipped = await server(await candidates(options.codex, surface), home, async (app, codex) => {
       // Already queued, perhaps under another failure's id. Matching the text
       // also covers a reply that was lost after the message was stored.
       let left = list.filter(record => !sent.has(record.child))
@@ -656,11 +656,10 @@ async function post(home, request, claims, options, sent, limited) {
       if (!left.length) return
       if (options.mac) {
         const threadId = target.thread
-        const pending = await app.call('thread/queue/list', {threadId,limit:1})
-        if (pending.data?.length!==0 || pending.nextCursor || (await app.call('thread/goal/get',{threadId})).goal!==null ||
-            changed(await open(home,threadId)) || signal?.aborted || !await allowed()) {
-          skipped = await close(home, left, 'parent-changed')
-          return
+        const pending = await app.call('thread/queue/list', {threadId, limit: 1})
+        if (pending.data?.length !== 0 || pending.nextCursor || (await app.call('thread/goal/get', {threadId})).goal !== null ||
+            changed(await open(home, threadId))) {
+          return close(home, left, 'parent-changed')
         }
       }
       const attempt = {thread: target.thread, clientId: 'pirten-child-' + left[0].child, notified: now()}
@@ -731,7 +730,7 @@ async function follow(home, thread, list, options, justSent) {
   // Archived or deleted. A withdrawal can still reach the queue.
   if (!seen) return 'missing'
   const off = async () => signal?.aborted || !await allowed()
-  const surface = await threadSurface(home, seen.meta, thread, !!options.mac)
+  const surface = await threadSurface(home, seen.meta, thread, Boolean(options.mac))
   const commands = [list[0].codex, ...await candidates(options.codex, surface)].filter(Boolean)
   let waiting = list
   async function delivered() {
@@ -826,7 +825,6 @@ async function deliver(home, request, claims, options) {
 export async function continueSubagents(home, request, options = {}) {
   if (!inScope(request.preferences, request)) return 'out-of-scope'
   const settings = {pause: sleep, now: Date.now, start: appServer, desktop: openDesktopThread,
-    target:request.target,desktopOnly:request.desktopOnly,
     allowed: async () => true, ...options}
   // Failures already claimed for this request. A subagent since given more work
   // no longer lists as failed, but its message may still be on the way.

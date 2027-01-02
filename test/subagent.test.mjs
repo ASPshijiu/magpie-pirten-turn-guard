@@ -282,6 +282,13 @@ test('the message waits for the parent turn; a pause cancels it and withdraws a 
   const second = harness({allowed: async () => false})
   assert.equal(await continueSubagents(paused.home, request, second.options), 'cancelled')
   assert.deepEqual(second.calls, [])
+
+  const checked = await setup(t, {...threads, [root]:threads[root] + completed('root', false, 900)})
+  const last = harness()
+  last.options.allowed = async () => !last.calls.some(call => call.method === 'thread/queue/list')
+  assert.equal(await continueSubagents(checked.home, request, last.options), 'cancelled')
+  assert.equal(await status(checked.home, child), 'cancelled')
+  assert.deepEqual(last.added(), [])
 })
 
 test('a root that hit its own limit gets the message on its continuation, never on itself', async t => {
@@ -441,50 +448,6 @@ test('a subagent re-tasked and rejected again gets one more message, not a third
   assert.equal(added().length, 2)
 })
 
-test('Mac 桌面主会话有目标、已有排队消息或用户已继续时不补派子任务',async t=>{
-  for(const reason of ['goal','queue','user']) {
-    const r=childCandidate(row,+time,provider,60000,false,{target:'codexhost',desktop:true})
-    const parent=meta(root,{source:'vscode',originator:'Codex Desktop',thread_source:'user',model_provider:'openai',cwd:'/work'})+
-      started('root')+record('turn_context',{turn_id:'root',cwd:'/work',model:r.model,sandbox_policy:{type:'danger-full-access'},approval_policy:'never'})+
-      spawned(child)+completed('root',false,800)+(reason==='user'?message('user','已自行处理',900):'')
-    const {home}=await setup(t,{[root]:parent,[child]:failedThread(child)})
-    const {options,added,entries}=harness({mac:{desktop:true},goal:reason==='goal'?{status:'active'}:null})
-    if(reason==='queue') entries.push({id:'user',clientUserMessageId:'user'})
-    assert.equal(await continueSubagents(home,r,options),'parent-changed',reason)
-    assert.equal(added().length,0)
-  }
-})
-
-test('Mac 子任务只从匹配的主会话通知，Belay 与 CodexHost 使用各自客户端且不重复发送', async t=>{
-  for(const host of ['belay','codexhost','desktop']) {
-    const agent=host==='belay'?'belay':'codex'
-    const originator={belay:'belay',codexhost:'codexhost_identity_reader',desktop:'Codex Desktop'}[host]
-    const mac={desktop:true,belay:true,children:true}
-    const r=childCandidate({...row,agent,ep:'/backend-api/codex/responses'},+time,provider,60000,false,
-      {target:host==='belay'?'belay':'codexhost',desktop:true})
-    assert.ok(r)
-    const parent=meta(root,{source:'vscode',originator,thread_source:'user',model_provider:'openai',cwd:'/work'})+
-      started('root')+record('turn_context',{turn_id:'root',cwd:'/work',model:r.model,sandbox_policy:{type:'danger-full-access'},approval_policy:'never'})+
-      spawned(child)+completed('root',false,800)
-    const {home,file}=await setup(t,{[root]:parent,[child]:failedThread(child)})
-    const calls=[]
-    const run=async args=>{
-      if(args[1]==='read')return {threadId:root,cwd:'/work',harnessId:'codex',status:'completed',turn:{turnId:'root',status:'completed'},pendingQuestions:[]}
-      assert.equal(args[1],'send');calls.push(args.at(-1));return {threadId:root,turnId:'new',harnessId:'codex'}
-    }
-    const api={workspaces:async()=>[{id:'ws',sessions:1}],sessions:async()=>[{provider_session_id:root,id:'00000000-0000-4000-8000-000000000001',
-      status:'idle',provider:'codex',mode:'solo',cwd:'/work',settings:{model:r.model,approvals:'full'},last_turn:{status:'completed'}}],
-      entries:async()=>[{turn:1,body:{type:'user',provider_turn:'root'}},{turn:1,body:{type:'turn',status:'completed'}}],
-      send:async(ws,id,text)=>{calls.push(text);return {session_id:id,id:'sent',body:{type:'user',text}}}}
-    const {options,added}=harness({mac,run,belayConnect:async()=>api,connect:async()=>({queueEmpty:async()=>true,getGoal:async()=>null})})
-    options.pause=async()=>{if(added().length)await appendFile(file(root),message('user',added()[0].params.input[0].text,2500))}
-    assert.equal(await continueSubagents(home,r,options),'subagent-resumed',host)
-    assert.equal(await continueSubagents(home,r,options),'duplicate')
-    assert.equal(added().length,host==='desktop'?1:0)
-    assert.equal(calls.length,host==='desktop'?0:1)
-    assert.match(calls[0]||added()[0].params.input[0].text,childNotice)
-  }
-})
 // Two subagents that fail further apart than one request covers.
 const later = (id, offset) => failedThread(id) + started('more', offset - 5000) + context('more') +
   completed('more', true, offset)
@@ -907,7 +870,9 @@ test('Mac 子任务只从匹配的主会话通知，Belay 与 CodexHost 使用�
     assert.equal(await continueSubagents(home,r,options),'duplicate')
     assert.equal(added().length,host==='desktop'?1:0)
     assert.equal(calls.length,host==='desktop'?0:1)
-    assert.match(calls[0]||added()[0].params.input[0].text,childNotice)
+    const text = calls[0] || added()[0].params.input[0].text
+    assert.match(text, childNotice)
+    assert.ok(text.includes(path.join(home, 'pirten-handoff', 'children', child + '.brief.json')))
   }
 })
 
