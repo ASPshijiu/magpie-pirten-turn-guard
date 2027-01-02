@@ -55,7 +55,7 @@ test('独立面板按本机主线程响应去重，不把缓存和输出重复�
   await appendFile(f.file,'{"type":');assert.equal((await readSignals(f.file,source)).failure,undefined)
 })
 test('Orca 独立守护区分 GPT 与 Gemini，在 85% 时只提醒', posix, async t=>{
-  for(const [route,cap,tokens] of [['pirten/gpt-6.3-astra',130,400000],['pirten/gemini-3-pro',140,1000000]]){
+  for(const [route,cap,tokens] of [['pirten/gpt-6.3-astra',100,250000],['pirten/gemini-3-pro',140,1000000]]){
     const f=await setup(t,{turn:{model:route}});f.entry.model=route
     const rows=[f.meta(source),f.turn('old')]
     const token=(i,n)=>event('token_usage_record',{thread_id:source,turn_id:'old',response_id:'resp-'+i,usage:{input_tokens:n}})
@@ -70,7 +70,7 @@ test('Orca 独立守护区分 GPT 与 Gemini，在 85% 时只提醒', posix, asy
 
 test('首次启用不重放，手动补接须重验票据，重载后凭接手回执归档一次', posix, async t=>{
   const f=await setup(t),g=f.boot();await g.init();const s=await g.configure({auto:true});assert.equal(s.rows.length,1)
-  assert.deepEqual([s.rows[0].roundLimit,s.rows[0].contextLimit],[130,400000])
+  assert.deepEqual([s.rows[0].roundLimit,s.rows[0].contextLimit],[100,250000])
   assert.doesNotMatch(JSON.stringify(s),/继续本地验证|7000-8000|Desktop|pirten\/gpt/)
   assert.equal(f.launches(),0);await g.resume('forged');assert.equal(f.launches(),0)
   await Promise.all([g.resume(s.rows[0].key),g.resume(s.rows[0].key)])

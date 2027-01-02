@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import {appendFile,mkdir,mkdtemp,rm,writeFile} from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
+import {pirtenLimits, usageLevel} from '../handoff.mjs'
 import {createMonitor} from '../monitor.mjs'
 
 const at=Date.now(),stamp=at.toString(16).padStart(12,'0')
@@ -26,6 +27,16 @@ async function fixture(t){
   const monitor=createMonitor(home,usage,groups)
   return {file,usage,groups,read:(now=at,patch={})=>monitor({...settings,...patch},now)}
 }
+
+test('GPT 提醒线包含第 85 轮、第 85 次调用和 212.5K 输入，任一项达到上限就显示限额', () => {
+  const limits = pirtenLimits('pirten/gpt-6.3-astra')
+  assert.deepEqual(limits, {roundLimit: 100, callLimit: 100, contextLimit: 250_000})
+  assert.deepEqual(pirtenLimits('pirten/gemini-3-pro'), {roundLimit: 140, callLimit: 140, contextLimit: 1_000_000})
+  const level = values => usageLevel({...limits, rounds: 84, calls: 84, peak: 212_499, ...values})
+  assert.equal(level({}), 'normal')
+  for (const values of [{rounds: 85}, {calls: 85}, {peak: 212_500}]) assert.equal(level(values), 'warning')
+  for (const values of [{rounds: 100}, {calls: 100}, {peak: 250_000}]) assert.equal(level(values), 'limit')
+})
 
 const posix = {skip: process.platform === 'win32' && 'requires POSIX owner and mode checks'}
 
@@ -87,40 +98,40 @@ test('Gemini 按 1M 估算，切换模型族保留轮数且不混用上下文峰
   await appendFile(usage,entry(3,850000));assert.equal((await read())[0].level,'warning')
   await appendFile(usage,entry(4,1000000));assert.equal((await read())[0].level,'limit')
   await appendFile(usage,sample(5,{model:'gpt-6.3-astra'}))
-  const [gpt]=await read();assert.equal(gpt.rounds,5);assert.equal(gpt.contextLimit,400000)
+  const [gpt]=await read();assert.equal(gpt.rounds,5);assert.equal(gpt.contextLimit,250000)
   assert.equal(gpt.peak,9700);assert.equal(gpt.level,'normal')
 })
 
-test('GPT 按 130 轮、400K 单次输入分别估算，达到 85% 时提醒', posix, async t=>{
+test('GPT 按 100 轮、250K 单次输入分别估算，达到 85% 时提醒', posix, async t=>{
   const {usage,read}=await fixture(t)
-  const gpt=(i,extra={})=>sample(i,{req:'pirten/gpt-6.3-astra',cache_read:1000,cache_write:2000,in:336999,out:12000,...extra})
-  await writeFile(usage,Array.from({length:110},(_,i)=>gpt(i+1)).join(''))
+  const gpt=(i,extra={})=>sample(i,{req:'pirten/gpt-6.3-astra',cache_read:1000,cache_write:2000,in:209499,out:12000,...extra})
+  await writeFile(usage,Array.from({length:84},(_,i)=>gpt(i+1)).join(''))
   const [before]=await read()
-  assert.deepEqual([before.peak,before.roundLimit,before.level],[339999,130,'normal'])
-  await appendFile(usage,gpt(111))
+  assert.deepEqual([before.peak,before.roundLimit,before.level],[212499,100,'normal'])
+  await appendFile(usage,gpt(85))
   assert.equal((await read())[0].level,'warning')
-  await appendFile(usage,Array.from({length:18},(_,i)=>gpt(i+112)).join(''))
+  await appendFile(usage,Array.from({length:14},(_,i)=>gpt(i+86)).join(''))
   assert.equal((await read())[0].level,'warning')
-  await appendFile(usage,gpt(130))
+  await appendFile(usage,gpt(100))
   assert.equal((await read())[0].level,'limit')
-  await writeFile(usage,gpt(1,{in:337000}))
+  await writeFile(usage,gpt(1,{in:209500}))
   assert.equal((await read())[0].level,'warning')
-  await appendFile(usage,gpt(2,{in:397000}))
+  await appendFile(usage,gpt(2,{in:247000}))
   assert.equal((await read())[0].level,'limit')
 })
 
-test('GPT 调用按请求编号去重，重发不增加轮数，按 140 次调用独立估算', posix, async t=>{
+test('GPT 调用按请求编号去重，重发不增加轮数，按 100 次调用独立估算', posix, async t=>{
   const {usage,read}=await fixture(t)
   const attempt=i=>sample(1,{rid:'req-'+i,model:'gpt-6.3-astra',...(i>1&&{upstream_status:503,status:503,out:0})})
-  await writeFile(usage,Array.from({length:118},(_,i)=>attempt(i+1)).join('')+attempt(118)+sample(2,{rid:'internal',kind:'composer_predictions'}))
+  await writeFile(usage,Array.from({length:84},(_,i)=>attempt(i+1)).join('')+attempt(84)+sample(2,{rid:'internal',kind:'composer_predictions'}))
   const [low]=await read()
-  assert.deepEqual([low.calls,low.rounds,low.level],[118,1,'normal'])
-  await appendFile(usage,attempt(119))
+  assert.deepEqual([low.calls,low.rounds,low.level],[84,1,'normal'])
+  await appendFile(usage,attempt(85))
   const [warning]=await read()
-  assert.deepEqual([warning.calls,warning.rounds,warning.level],[119,1,'warning'])
-  await appendFile(usage,Array.from({length:21},(_,i)=>attempt(i+120)).join(''))
+  assert.deepEqual([warning.calls,warning.rounds,warning.level],[85,1,'warning'])
+  await appendFile(usage,Array.from({length:15},(_,i)=>attempt(i+86)).join(''))
   const [limit]=await read()
-  assert.deepEqual([limit.calls,limit.rounds,limit.level],[140,1,'limit'])
+  assert.deepEqual([limit.calls,limit.rounds,limit.level],[100,1,'limit'])
   assert.doesNotMatch(JSON.stringify(limit),/req-|resp-/)
 })
 

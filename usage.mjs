@@ -259,6 +259,7 @@ export function followUsage(file, consume, onSuccess, onFailure, root = defaultH
         if (!mac && item.target) continue
         const hint = item.hint
         const saved = {id, model, provider, startedAt, ended, compact, background, limit, child, trigger}
+        if (child && item.sharedLimit === true) saved.sharedLimit = true
         if (threadId.test(hint?.thread) && threadId.test(hint?.turn)) saved.hint = {thread: hint.thread, turn: hint.turn}
         if (mac) Object.assign(saved, {target:item.target, desktopOnly:item.desktopOnly, kind:item.kind})
         collect(saved, oldHandoff)

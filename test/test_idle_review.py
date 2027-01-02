@@ -133,6 +133,29 @@ class IdleReview(unittest.TestCase):
         self.assertNotIn(str(self.home).replace("\\", "\\\\"), data)
         return json.loads(data)["threads"]
 
+    def test_sibling_call_limit_blocks_only_the_same_session_and_provider(self):
+        self.add(CHILD, n=3)
+        self.add(OTHER, n=4)
+        self.settings = TIME - 1, {"pirten", "p2"}, ""
+        file = self.home / "usage.jsonl"
+        rows = list(review.records(file))
+        for row in rows[3:]:
+            row["provider"] = "p2"
+        error = dict(agent="codex", session=ROOT, provider="pirten", kind="collab_spawn", ep="/v1/responses",
+                     status=400, upstream_status=400, err="pirten: 本会话累计调用已达 100 次上限，请新开会话继续。")
+        exhausted = set()
+        review.usage_index([dict(error, err="当前会话已达 140 次调用上限")], exhausted=exhausted)
+        self.assertEqual(exhausted, {(ROOT, "pirten")})
+        rows.extend([error, dict(error, provider="p2", session=OTHER), dict(error, provider="p2", upstream_status=None),
+                     dict(error, provider="p2", err_type="agent_canceled"),
+                     dict(error, provider="p2", err="当前会话已达 100 轮上限"),
+                     dict(error, provider="p2", err="输入上下文已达 250K 上限")])
+        file.write_text(lines(rows), encoding="utf8")
+        self.run_scan()
+        self.assertEqual([tid for tid, _ in self.sent], [OTHER])
+        self.assertEqual(self.tracked()[CHILD]["review"], "session-limit")
+        self.assertEqual(self.tracked()[CHILD]["byProvider"]["pirten"]["replies"], 3)
+
     def test_selected_and_rerouted_siblings_are_recorded_before_idle_only_selected_runs(self):
         self.add(CHILD, n=14, questions=2)
         self.add(OTHER, n=24, questions=1)
@@ -650,9 +673,9 @@ class IdleReview(unittest.TestCase):
             review.direct_review(rpc, target, "review", Mock(), False, file)
 
     def test_shortfall_near_the_call_limit_is_not_reported_complete(self):
-        for model, cap in (("gpt-6.3-astra", 130), ("Gemini-3-pro", 100), ("other-model", 100), (None, 100)):
-            for replies, questions, status in ((cap - 10, 1, "due"), (cap - 9, 1, "near-limit"),
-                                               (cap - 1, 1, "near-limit"), (cap - 9, 2, "complete"), (cap, 1, "limit")):
+        for model in ("gpt-6.3-astra", "Gemini-3-pro", "other-model", None):
+            for replies, questions, status in ((90, 1, "due"), (91, 1, "near-limit"), (99, 1, "near-limit"),
+                                               (91, 2, "complete"), (100, 1, "limit")):
                 events, usage = history(ROOT, replies, questions)
                 target = analyze(ROOT, events, [dict(row, model=model) for row in usage])
                 self.assertEqual(review.review_status(target, {"state": "completed"}, self.settings, TIME + review.IDLE),

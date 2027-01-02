@@ -193,7 +193,7 @@
               <label><input type="checkbox" name="triggers" value="other" checked>其他 400</label>
             </div>
             <label>包含压缩失败<input id="includeCompaction" type="checkbox" role="switch" checked></label>
-            <small>GPT 实验上限为 130 轮 / 140 次调用 / 400K 输入。</small>
+            <small>GPT 单会话上限为 100 轮 / 100 次调用 / 250K 单次输入。</small>
             <h3>交接摘要</h3>
             <div class="sizes">
               <label>主会话提问<input id="userMessages" type="number" min="1" max="100" value="24"></label>
@@ -258,7 +258,8 @@
         <details>
           <summary>空闲审查什么时候停止？</summary>
           <p>每个子代理独立满足 2 次有效提问和 15 次助手回复。同一任务轮内的追问只计一次，另需工具定义和完整的工具往返。未达标时在后台继续补审，无需打开子代理窗口。</p>
-          <p>主会话和只缺工具记录的子代理在 GPT 回复超过 120 次、其他模型超过 90 次时停止补审。</p>
+          <p>主会话和只缺工具记录的子代理在回复超过 90 次时停止补审。</p>
+          <p>主会话和子代理可能共用调用次数。供应商确认累计调用达到上限后，插件会停止该会话在这家供应商的补审。</p>
           <p>无法直发时，主会话可收到一条让原子代理继续的转交消息。只有原子代理的成功回复计入该子代理。每轮最多分派 3 个审查。</p>
           <p>每条提交只派一次。每次审查正常完成后重新计时。</p>
         </details>

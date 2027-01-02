@@ -30,7 +30,7 @@ const uuid = n => {
   return stamp.slice(0, 8) + '-' + stamp.slice(8) + '-7000-8000-00000000000' + n.toString(16)
 }
 const source = uuid(1), provider = 'pirten', model = 'pirten/gpt-6.3-astra'
-const limit = 'pirten: 本会话累计调用已达 140 次上限，请新开会话继续'
+const limit = 'pirten: 本会话累计调用已达 100 次上限，请新开会话继续'
 const record = (type, payload, at = time) => JSON.stringify({timestamp: at.toISOString(), type, payload}) + '\n'
 const message = (role, text) => record('response_item', {type: 'message', role, content: [{type: 'input_text', text}]})
 const user = text => message('user', text)
@@ -175,7 +175,7 @@ const notices = async root => (await readNotices(root)).map(({status, thread, ki
 const successRow = (n, extra = {}) => JSON.stringify({session:source, agent:'codex', provider, req:model,
   ep:'/v1/responses', t:time.toISOString(), ms:0, status:200, upstream_status:200, response_id:'response-' + n,
   ...extra}) + '\n'
-test('successful replies, warnings and retries through 140 calls never hand off, the next rejected turn does', async t => {
+test('successful replies, warnings and retries through 100 calls never hand off, the next rejected turn does', async t => {
   for (const originator of ['codex-tui', 'Codex Desktop']) {
     const root = await home(t), found = []
     const file = rollout(root, source), usage = path.join(root, 'usage.jsonl')
@@ -184,18 +184,18 @@ test('successful replies, warnings and retries through 140 calls never hand off,
     const completed = event('task_complete', {turn_id:'task'})
     let log = (await readFile(file,'utf8')).replace(completed,'')
     await poll(+time, provider)
-    for (let n = 1; n <= 140; n++) {
-      // Ten retries or tool calls leave 130 assistant replies.
+    for (let n = 1; n <= 100; n++) {
+      // Ten retries or tool calls leave 90 assistant replies.
       if (n > 10) log += record('token_usage_record', {turn_id:'task', thread_id:source, response_id:'response-' + n})
-      const warning = n === 119 ? {err:'119 次调用 / 340K 输入预警'} : n === 121 ? {err:'111 轮预警'} : {}
+      const warning = n === 85 ? {err:'85 次调用 / 212.5K 输入预警'} : n === 95 ? {err:'85 轮预警'} : {}
       await appendFile(usage, successRow(n, warning))
-      if (![56,67,70,80,95,99,100,111,119,121,130,139,140].includes(n)) continue
+      if (![56,67,70,80,85,90,95,99,100].includes(n)) continue
       await writeFile(file, log + completed)
       await poll(+time, provider)
       assert.deepEqual(found, [], 'successful response ' + n)
       assert.deepEqual((await json(cursorFile(root))).pending, [])
     }
-    await appendFile(usage, successRow(141, {status:400, upstream_status:400, err:limit, response_id:undefined}))
+    await appendFile(usage, successRow(101, {status:400, upstream_status:400, err:limit, response_id:undefined}))
     await poll(+time, provider)
     assert.equal(found.length, 1)
     assert.equal(found[0].trigger, 'turn')

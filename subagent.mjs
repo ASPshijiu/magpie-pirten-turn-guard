@@ -8,7 +8,7 @@ import { createInterface } from 'node:readline'
 import path from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { childNotice, findRollout, handoffTag, isLocalCodexUsage, isModelRoute, isResponsesEndpoint, limitType,
-  supportedModelProvider, threadLines, threadSurface, unsafeFailure, userText } from './handoff.mjs'
+  sharedCallLimit, supportedModelProvider, threadLines, threadSurface, unsafeFailure, userText } from './handoff.mjs'
 import { appServer, handoffStarted, openDesktopThread } from './successor.mjs'
 import { indexedThreads, parentOf, recentChildren } from './threads.mjs'
 import { continuation, defaultChildPrompt, inScope, renderTemplate } from './config.mjs'
@@ -41,6 +41,7 @@ export function childCandidate(row, now, provider, maxAge = 60_000, includeGuard
   // The usage row only names the root conversation, not the subagent thread.
   const trigger = limitType(row.err)
   return {id: row.session, provider, model, startedAt, ended, child: true, ...(trigger && {trigger}),
+    ...(sharedCallLimit(row.err) && {sharedLimit: true}),
     ...(mac ? {target:mac.target,desktopOnly:!isModelRoute(model) || row.agent==='pirten_guard'} : {})}
 }
 
@@ -92,7 +93,9 @@ async function scan(home, file) {
       if (item.type === 'task_complete') {
         seen.running = undefined
         seen.aborted = false
-        seen.end = {at, error: Boolean(item.error), turn: item.turn_id, trigger: limitType(item.error?.message), unsafe: unsafeFailure(item.error?.message)}
+        const message = item.error?.message
+        seen.end = {at, error: Boolean(item.error), turn: item.turn_id, trigger: limitType(message),
+          sharedLimit: sharedCallLimit(message), unsafe: unsafeFailure(message)}
       }
       const done = item.type === 'item_completed' && item.item
       if (done?.type === 'CollabAgentToolCall' && done.tool === 'spawn_agent') {
@@ -191,6 +194,7 @@ export async function failedChildren(home, request, index = indexedThreads) {
     const spawn = seen.meta.source?.subagent?.thread_spawn
     if (hinted && !threadId.test(spawn?.parent_thread_id)) continue
     found.push({child: thread, root: request.id, parent: spawn?.parent_thread_id || request.id, depth: spawn?.depth || depth, trigger,
+      ...(seen.end.sharedLimit && {sharedLimit: true}),
       nickname: spawn?.agent_nickname || spawn?.agent_path || thread.slice(0, 8), role: spawn?.agent_role,
       spawnedAt: Date.parse(seen.meta.timestamp) || 0, stoppedAt: seen.end.at, replies: seen.replies,
       cwd: seen.turn?.cwd || seen.meta.cwd, model: seen.turn?.model,
@@ -238,7 +242,8 @@ export async function recoverSubagents(home, providers, resumedAt = 0, now = Dat
         (status === 'pending' && now - ended > 7 * 86400_000)) continue
     const key = [root, provider, model, ended].join(':')
     const hint = threadId.test(record.hint?.turn) ? {thread: child, turn: record.hint.turn} : undefined
-    requests.set(key, {id: root, model, provider, startedAt, ended, trigger: record.trigger, compact: record.compact, hint,
+    requests.set(key, {id: root, model, provider, startedAt, ended, trigger: record.trigger, sharedLimit: record.sharedLimit,
+      compact: record.compact, hint,
       child: true, retry: 1, late: now - ended > 300_000})
   }
   return [...requests.values()]
@@ -326,7 +331,8 @@ async function take(home, child, request) {
   const record = {child: child.child, root: child.root, parent: child.parent, nickname: child.nickname,
     provider: request.provider, model: request.model, startedAt: request.startedAt, ended: request.ended,
     stoppedAt: child.stoppedAt, spawnedAt: child.spawnedAt, replies: child.replies, owner: process.pid,
-    trigger: child.trigger, compact: request.compact, hint: request.hint, status: 'pending'}
+    trigger: child.trigger, sharedLimit: request.sharedLimit || child.sharedLimit, compact: request.compact,
+    hint: request.hint, status: 'pending'}
   const file = recordFile(home, child.child)
   try {
     await writeFile(file, JSON.stringify(record), {flag: 'wx', mode: 0o600})
@@ -354,6 +360,7 @@ async function take(home, child, request) {
       if (prior.status === 'pending') {
         record.attempts = attempts
         record.attempt = prior.attempt
+        record.sharedLimit ||= prior.sharedLimit
       } else Object.assign(record, prior, {owner: process.pid})
     }
   }
@@ -426,8 +433,15 @@ export function childPrompt(list, template = defaultChildPrompt) {
     source: list[0]?.root, provider: list[0]?.provider, model: [...new Set(list.map(item => item.model))].join('、')})
 }
 
-const prompt = (home, list, template) => [{type: 'text', text_elements: [],
-  text: childPrompt(list.map(record => ({...record, file: briefFile(home, record.child)})), template)}]
+function prompt(home, list, thread, template = defaultChildPrompt) {
+  if (template === defaultChildPrompt && list.some(record => record.sharedLimit && record.root === thread)) {
+    template = '{provider} 已确认本会话达到累计调用上限。子任务交接文件为{children}。' +
+      '请用 UTF-8 读取交接文件，核对任务和进度。仅在独立的新 Codex 会话中接续未完成的编程任务。' +
+      '同一主会话下新派的子代理仍会共享调用次数。遵守原授权，保留已有修改，已完成或已另派的任务请跳过。'
+  }
+  const children = list.map(record => ({...record, file: briefFile(home, record.child)}))
+  return [{type: 'text', text_elements: [], text: childPrompt(children, template)}]
+}
 // A notice names each of its subagents by their brief file.
 const names = (text, record) => childNotice.test(text || '') && text.includes(record.child)
 const about = (entry, record) => names(entry.input?.[0]?.text, record)
@@ -621,7 +635,7 @@ async function post(home, request, claims, options, sent, limited) {
     }
     let delivered = false
     try {
-      const text = prompt(home, list, request.preferences?.childPrompt)[0].text
+      const text = prompt(home, list, target.thread, request.preferences?.childPrompt)[0].text
       delivered = surface === 'belay'
         ? await notifyBelayParent(target.thread, turn, text, current, options.belayConnect)
         : await notifyHostParent(home, target.thread, turn, text, current, options.connect, options.run)
@@ -667,7 +681,7 @@ async function post(home, request, claims, options, sent, limited) {
       for (const record of left) await update(home, record, {attempt})
       for (const record of left) record.attempt = attempt
       await app.call('thread/queue/add', {threadId: target.thread, clientUserMessageId: attempt.clientId,
-        input: prompt(home, left, request.preferences?.childPrompt)})
+        input: prompt(home, left, target.thread, request.preferences?.childPrompt)})
       await queued(left, {...attempt, codex})
     }, start)
     if (skipped) return skipped

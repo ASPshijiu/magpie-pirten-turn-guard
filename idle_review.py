@@ -27,7 +27,9 @@ MIN_QUESTIONS = 2
 MIN_REPLIES = 15
 DESKTOP_ORIGINS = ("Codex Desktop", "codex_work_desktop", "pirten_guard")
 RESPONSES_ENDPOINTS = ("/v1/responses", "/backend-api/codex/responses")
+CALL_LIMIT = re.compile(r"(?:累计调用(?:次数)?\s*(?:已达到?|达到)?|当前会话已达到?)\s*(?:100|140)\s*次(?:调用)?\s*上限")
 # Reserve room for the review itself against the assistant reply limit.
+REPLY_LIMIT = 100
 REVIEW_HEADROOM = 10
 RETRY = 10 * 60 * 1000
 PER_PASS = 3  # after a long sleep many threads fall due at once
@@ -96,24 +98,26 @@ def records(file):
             yield from parse(stream)
 
 
-def usage_index(rows, providers=None):
+def usage_index(rows, providers=None, exhausted=None):
     """A gateway session can serve several parallel threads. Only join by response ID."""
     index = {}
     for row in rows:
         if (row.get("agent") not in ("codex", "pirten_guard") or not row.get("provider")
                 or (providers is not None and row.get("provider") not in providers)
                 or row.get("kind") not in (None, "", "collab_spawn")
-                or row.get("upstream_status") not in (None, 200)
-                or row.get("status") != 200 or (row.get("ep") or "").split(" → ", 1)[0] not in RESPONSES_ENDPOINTS
+                or (row.get("ep") or "").split(" → ", 1)[0] not in RESPONSES_ENDPOINTS
                 or row.get("client_ip") not in (None, "", "127.0.0.1", "::1", "::ffff:127.0.0.1")
                 or (row.get("native_session") and row.get("native_session") != row.get("session"))):
             continue
+        if (exhausted is not None and row.get("status") == 400 and row.get("upstream_status") == 400
+                and row.get("err_type") != "agent_canceled" and UUID.fullmatch(row.get("session") or "")
+                and CALL_LIMIT.search(str(row.get("err") or ""))):
+            exhausted.add((row["session"], row["provider"]))
         response = row.get("response_id")
-        if not response:
+        if not response or row.get("status") != 200 or row.get("upstream_status") not in (None, 200):
             continue
         model = row.get("req") or row["provider"] + "/" + row.get("model", "")
-        reply_limit = 130 if re.search(r"(?:^|/)gpt(?:[\d._-]|$)", row.get("model") or model, re.I) else 100
-        item = (row.get("session"), row["provider"], model, bool((row.get("up_parts") or {}).get("tools")), reply_limit)
+        item = (row.get("session"), row["provider"], model, bool((row.get("up_parts") or {}).get("tools")), REPLY_LIMIT)
         index[response] = item if index.get(response, item) == item else None
     return index
 
@@ -402,7 +406,7 @@ def gateway_rows(file):
     # A partial write at EOF or an old damaged line must not hide other agents.
     with (gzip.open if file.suffix == ".gz" else open)(file, "rb") as stream:
         for line in stream:
-            if b'response_id' not in line:
+            if b'response_id' not in line and b'400' not in line:
                 continue
             try:
                 row = json.loads(line.lstrip(b"\0"))
@@ -432,13 +436,15 @@ def child_usage(folder, cache, stamp):
                     # Missing responses stay unverified. Other archives and
                     # the live file remain useful for independent children.
                     continue
-        cache["past"] = usage_index(row for row in retired() if row.get("kind") in (None, "", "collab_spawn"))
+        cache["past_exhausted"] = set()
+        cache["past"] = usage_index(retired(), exhausted=cache["past_exhausted"])
         cache["archives"] = archives
     file = folder / "usage.jsonl"
-    current = usage_index(gateway_rows(file)) if current_stamp else {}
+    exhausted = cache["past_exhausted"].copy()
+    current = usage_index(gateway_rows(file), exhausted=exhausted) if current_stamp else {}
     for rid, row in cache["past"].items():
         current[rid] = row if current.get(rid, row) == row else None
-    cache.update(usageStamp=stamp, index=current)
+    cache.update(usageStamp=stamp, index=current, exhausted=exhausted)
     return current
 
 
@@ -927,6 +933,11 @@ def scan(home, folder, settings, cache, now, send, active):
                         or child.get("unmatchedReplies") or child.get("provider") != target.provider):
                     continue
                 updates[tid] = "changed"
+            if (target.session, target.provider) in cache["exhausted"]:
+                if target.parent:
+                    updates[tid] = "session-limit"
+                cache[tid] = stamp
+                continue
             repo = Path(override or target.cwd)
             if (not repo.is_absolute() or str(repo).startswith("\\\\") or not repo.is_dir()
                     or any(c in str(repo) for c in "\r\n\t\0")):
@@ -959,6 +970,8 @@ def scan(home, folder, settings, cache, now, send, active):
                 if (not owner or owner.parent or owner.finished < since or owner.provider not in providers
                         or now - max(relay[1][1] // 1000000, owner.finished) < CHILD_IDLE):
                     return "parent-waiting"
+                if (owner.session, owner.provider) in cache["exhausted"]:
+                    return "parent-limit"
                 if not current():
                     return "changed"
                 owner = replace(owner, cli=False, relay=f"pirten-review-{tid}-{target.turn}")

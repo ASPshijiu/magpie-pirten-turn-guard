@@ -10,11 +10,9 @@ import { continuation, defaultPrompt, renderTemplate } from './config.mjs'
 
 export const sessionId = /^[a-f0-9]{8}-[a-f0-9]{4}-7[a-f0-9]{3}-[a-f0-9]{4}-[a-f0-9]{12}$/i
 // 用量面板独立估算。接续只核对上游拦截和对应的失败轮次。
-const gptLimits = Object.freeze({roundLimit: 130, callLimit: 140, contextLimit: 400_000})
 const geminiLimits = Object.freeze({roundLimit: 140, callLimit: 140, contextLimit: 1_000_000})
 const standardLimits = Object.freeze({roundLimit: 100, callLimit: 100, contextLimit: 250_000})
 export function pirtenLimits(model) {
-  if (/(?:^|\/)gpt(?:[\d._-]|$)/i.test(model)) return gptLimits
   if (/(?:^|\/)gemini(?:[\d._-]|$)/i.test(model)) return geminiLimits
   return standardLimits
 }
@@ -26,8 +24,9 @@ export function usageLevel({rounds, calls = 0, peak, roundLimit, callLimit, cont
 }
 
 // Mac 客户端和终端还要核对新会话或交接提醒。仅有轮数、预警、重试提示均不足以切换。
-// GPT 130 轮、140 次调用。保留此前的上限以兼容旧记录和实验回调。
-const sessionLimit = /(?:(?:累计调用(?:次数)?\s*(?:已达到?|达到)?|当前会话已达到?)\s*(?:95|100|140)\s*次(?:调用)?|(?:本|当前|单)会话\s*(?:助手轮数)?\s*(?:已达到?|达到)?\s*(?:80|100|130)\s*轮)\s*上限/
+// 保留旧上限以识别历史记录。只有明确的累计调用上限才适用于同会话的其他线程。
+const sessionLimit = /(?:(?:累计调用(?:次数)?\s*(?:已达到?|达到)?|当前会话已达到?)\s*(95|100|140)\s*次(?:调用)?|(?:本|当前|单)会话\s*(?:助手轮数)?\s*(?:已达到?|达到)?\s*(?:80|100|130)\s*轮)\s*上限/
+export const sharedCallLimit = text => ['100', '140'].includes(sessionLimit.exec(text || '')?.[1])
 const handoffAdvice = /(?:请|建议|可(?:以)?)\s*(?:直接)?(?:(?:整理|生成|保存|完成|使用)?交接(?:摘要|文档|模板)?(?:后|并)?[，,、]?\s*)?(?:新开|新建|在新|到新|开启新)(?:一个)?(?:会话|对话)(?:中|里)?(?:继续|接续|续接)/
 const callLimitError = new RegExp(sessionLimit.source +
   /[，,。.]\s*(?:跨日不清零[，,]\s*重发也可能计次[。.]\s*)?/.source + handoffAdvice.source)
