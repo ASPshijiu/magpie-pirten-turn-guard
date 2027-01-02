@@ -81,6 +81,7 @@ test('only a rejected subagent request of a selected supplier starts a subagent 
     assert.equal(childCandidate({...row, ...patch}, +time, provider), undefined, JSON.stringify(patch))
   }
   assert.equal(childCandidate(row, +time + 61_000, provider), undefined)
+  assert.equal(childCandidate({...row, ep: '/backend-api/codex/responses'}, +time, provider)?.child, true)
   // The plugin's own background server names its requests after itself.
   assert.equal(childCandidate({...row, agent: 'pirten_guard'}, +time, provider), undefined)
   assert.equal(childCandidate({...row, agent: 'pirten_guard'}, +time, provider, undefined, true).child, true)

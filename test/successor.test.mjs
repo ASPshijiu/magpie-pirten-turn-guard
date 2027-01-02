@@ -446,6 +446,10 @@ test('Windows desktop handoff accepts standard openai provider threads', async t
   assert.equal((await readHandoff(root, file, request))?.surface, 'desktop')
 })
 
+test('Windows accepts Codex Desktop backend-api response endpoints', () => {
+  assert.equal(candidate({...row, ep: '/backend-api/codex/responses', err: limit}, +time, provider)?.limit, true)
+})
+
 const rejected = (patch = {}) => ({...row, session: successor, native_session: successor, t: new Date(+time - 100).toISOString(),
   ms: 100, err: 'pirten: 检测到 Magpie 等客户端脱敏代理用占位符替换真实内容，本会话已停止。', ...patch})
 const providers = new Set([provider])

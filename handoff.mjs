@@ -122,7 +122,8 @@ export const isLimitError = text => Boolean(limitType(text))
 // Match the supplier that served the request and keep the model Codex asked for.
 function upstreamCandidate(row, now, provider, includeGuard = false, unread = false) {
   if (!provider || (row?.kind && row.kind !== 'compact') || row?.err_type === 'agent_canceled' || !isLocalCodexUsage(row, {includeGuard}) || row.provider !== provider ||
-      row.status !== 400 || row.upstream_status !== 400 || (row.ep || '').split(' → ')[0] !== '/v1/responses') return
+      row.status !== 400 || row.upstream_status !== 400 ||
+      !['/v1/responses', '/backend-api/codex/responses'].includes((row.ep || '').split(' → ')[0])) return
   const model = row.req || (row.model && provider + '/' + row.model)
   if (!isModelRoute(model)) return
   const startedAt = Date.parse(row.t)
@@ -154,7 +155,7 @@ export function candidate(row, now, provider, target, desktop = false, options =
     typeof row.err === 'string' && compactRefusal.test(row.err)
   if (row.kind && !compact && !(extended && row.kind==='compact')) return
   const endpoint = typeof row.ep === 'string' ? row.ep.split(' → ')[0] : ''
-  if (endpoint !== '/v1/responses' && !(mac && endpoint === '/backend-api/codex/responses')) return
+  if (endpoint !== '/v1/responses' && endpoint !== '/backend-api/codex/responses') return
   const model = row.req || (row.model && provider + '/' + row.model)
   const bare = desktop && target==='codexhost' && typeof row.req==='string' && /^[\w.-]+$/.test(row.req)
   if (!isModelRoute(model) && !bare) return

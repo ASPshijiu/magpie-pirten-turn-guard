@@ -32,7 +32,7 @@ export function childCandidate(row, now, provider, maxAge = 60_000, includeGuard
   if (mac && unsafeFailure([row?.err,row?.err_type,row?.err_code].join(' '))) return
   if (!provider || row?.kind !== 'collab_spawn' || row.err_type === 'agent_canceled' ||
       !isLocalCodexUsage(row,mac?.target ?? {includeGuard},mac?.desktop && includeGuard) || row.provider !== provider || row.status !== 400 ||
-      row.upstream_status !== 400 || !['/v1/responses', ...(mac ? ['/backend-api/codex/responses'] : [])].includes((row.ep || '').split(' → ')[0])) return
+      row.upstream_status !== 400 || !['/v1/responses', '/backend-api/codex/responses'].includes((row.ep || '').split(' → ')[0])) return
   const model = row.req || (row.model && provider + '/' + row.model)
   if (!isModelRoute(model) && !(mac?.desktop && typeof model==='string' && /^[\w.-]+$/.test(model))) return
   const startedAt = Date.parse(row.t)
