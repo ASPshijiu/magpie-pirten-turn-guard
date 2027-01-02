@@ -195,14 +195,14 @@ class IdleReview(unittest.TestCase):
 
     def test_desktop_without_cli_still_records_children_and_never_dispatches(self):
         self.add(CHILD)
-        folder = self.home / ".config" / "magpie"
+        folder = self.home / "custom config" / "magpie"
         folder.mkdir(parents=True)
         (self.home / "usage.jsonl").rename(folder / "usage.jsonl")
         spec = str(Path(review.__file__).resolve().parent)
         opts = dict(idleReview=True, providers=["pirten"], reviewSince=TIME-1)
         plugins = dict(plugins=[dict(spec=spec, options=opts)])
         (folder / "plugins.json").write_text(json.dumps(plugins), encoding="utf8")
-        with patch.dict(os.environ, {"CODEX_HOME": str(self.home)}), \
+        with patch.dict(os.environ, {"CODEX_HOME": str(self.home), "XDG_CONFIG_HOME": str(folder.parent)}), \
                 patch.object(Path, "home", return_value=self.home), \
                 patch.object(sys, "argv", ["idle_review.py"]), \
                 patch.object(sys, "stdin", io.StringIO(str(TIME-1) + "\n")), \

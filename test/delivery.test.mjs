@@ -1186,7 +1186,7 @@ test('the saved options tell a retired host that the plugin or supplier was swit
 
 test('a delayed continuation is dropped once the saved options deselect its supplier', {skip: process.platform !== 'win32'}, async t => {
   const root = await home(t)
-  const config = path.join(root, '.config', 'magpie')
+  const config = path.join(root, 'custom config', 'magpie')
   await mkdir(config, {recursive: true})
   await writeFile(path.join(config, 'usage.jsonl'), '')
   await writeFile(path.join(config, 'plugins.json'), JSON.stringify({plugins: [
@@ -1206,7 +1206,10 @@ test('a delayed continuation is dropped once the saved options deselect its supp
     process.exit(0)
   `)
   const {stdout} = await promisify(execFile)(process.execPath, [script], {windowsHide: true, timeout: 30_000,
-    env: {...process.env, USERPROFILE: root, HOME: root, CODEX_HOME: path.join(root, '.codex')}})
+    env: {...process.env, USERPROFILE: root, HOME: root, CODEX_HOME: path.join(root, '.codex'),
+      XDG_CONFIG_HOME: path.dirname(config)}})
+  const cursor = JSON.parse(await readFile(cursorFile(path.join(root, '.codex')), 'utf8'))
+  assert.equal(cursor.offset, (await readFile(path.join(config, 'usage.jsonl'))).length)
   assert.doesNotMatch(stdout, /\[pirten-handoff\]/, 'no transfer was attempted')
 })
 

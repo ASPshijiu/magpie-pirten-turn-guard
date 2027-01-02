@@ -1,11 +1,10 @@
 import { randomUUID } from 'node:crypto'
 import { constants, readFileSync, statSync } from 'node:fs'
 import { open, readdir, rename, unlink, writeFile } from 'node:fs/promises'
-import os from 'node:os'
 import path from 'node:path'
 import { cleanupReadBrief, digest, selectedProviders, sessionId } from './handoff.mjs'
 import { macBinaries, recoverMacWaiting, recoverPending, transfer, watchRuns, withdrawPending } from './launch.mjs'
-import { continuation, inScope } from './config.mjs'
+import { continuation, inScope, magpieConfigDir } from './config.mjs'
 import { finishHandoff } from './codexhost.mjs'
 import { finishBelayDeletion } from './belay.mjs'
 import { createBelaySync } from './belay-sync.mjs'
@@ -40,7 +39,7 @@ export function handoffDelay(ended, seconds, now = Date.now()) {
 
 // 只保存已经核实接手轮次、仍在等待命令退出的交接。两种操作不共用文件，
 // 单独的 launch.lock 不能授权归档或删除，也不保存消息、命令或连接凭据。
-export function archiveQueue(home, config = path.join(os.homedir(), '.config', 'magpie', 'plugins.json')) {
+export function archiveQueue(home, config = path.join(magpieConfigDir(), 'plugins.json')) {
   const root = path.join(home,'pirten-handoff')
   const suffix = belay => belay ? '.belay-delete-wait.json' : '.archive-wait.json'
   const file = (source,belay) => path.join(root,source+suffix(belay))
@@ -193,7 +192,7 @@ export function archiveQueue(home, config = path.join(os.homedir(), '.config', '
 
 // 等待期间即使没有新请求，也要以本机插件当前的显式授权为准。
 function liveBelayOptions() {
-  const file=path.join(os.homedir(),'.config/magpie/plugins.json')
+  const file = path.join(magpieConfigDir(), 'plugins.json')
   try {
     const plugin = configuredPlugin(file)
     const options=plugin?.options

@@ -8,10 +8,11 @@ import { createReadStream } from 'node:fs'
 import { createInterface } from 'node:readline'
 import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import { candidate, findRollout, readHandoff } from '../handoff.mjs'
+import { magpieConfigDir } from '../config.mjs'
 
 test('local CodexHost limit failures qualify only at the failed turn', async t => {
   const home = process.env.CODEX_HOME || path.join(os.homedir(),'.codex')
-  const usage = path.join(os.homedir(),'.config','magpie','usage.jsonl')
+  const usage = path.join(magpieConfigDir(),'usage.jsonl')
   const history = createInterface({input:createReadStream(usage),crlfDelay:Infinity})
   let hits = 0, resumed = 0, compact = 0, foreign = 0
   for await (const line of history) {

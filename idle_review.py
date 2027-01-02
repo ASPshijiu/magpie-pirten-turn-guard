@@ -987,7 +987,7 @@ def scan(home, folder, settings, cache, now, send, active):
 
 def main():
     home = Path(os.getenv("CODEX_HOME") or Path.home() / ".codex").resolve()
-    folder = Path.home() / ".config" / "magpie"
+    folder = Path(os.getenv("XDG_CONFIG_HOME") or (Path.home() / ".config")) / "magpie"
     codex = sys.argv[1:]
     cache = {}
 
