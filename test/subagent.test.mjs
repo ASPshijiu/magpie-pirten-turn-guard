@@ -150,6 +150,41 @@ test('independent subagent scope, custom notices and recovery from the child rec
   assert.deepEqual(await recoverSubagents(home, new Set([provider]), +time, +time + 1000), [])
 })
 
+test('an idle shared parent runs the exact queued notice without a window or a second submission', async t => {
+  const {home, file} = await setup(t, {
+    [root]: rootMeta + started('root') + context('root') + spawned(child) + completed('root', false, 900),
+    [child]: failedThread(child)
+  })
+  await mkdir(path.join(home, 'thread-writer-locks', root + '.lock'), {recursive:true})
+  const {options, added, entries} = harness({deliveryMode:'background'})
+  const start = options.start, runs = []
+  let busy = true
+  options.start = (_cmd, _env, _timeout, shared) => {
+    const app = start()
+    if (!shared) return app
+    return {...app, async call(method, params) {
+      if (method === 'thread/read') return {thread:{id:root, modelProvider:'magpie', model:request.model,
+        status:{type:busy ? 'active' : 'idle'}, canAcceptDirectInput:true}}
+      if (method === 'thread/turns/list') return {data:[{id:'root',status:'completed'}]}
+      if (method === 'thread/queue/start') {
+        runs.push(params)
+        await appendFile(file(root), message('user', entries.shift().input[0].text, 2500))
+        return {}
+      }
+      return app.call(method, params)
+    }}
+  }
+  assert.equal(await continueSubagents(home, request, options), 'subagent-queued')
+  busy = false
+  entries.push({id:'another',clientUserMessageId:'user-input'})
+  assert.equal(await continueSubagents(home, request, options), 'subagent-queued')
+  entries.pop()
+  assert.deepEqual(runs, [])
+  assert.equal(await continueSubagents(home, request, options), 'subagent-resumed')
+  assert.deepEqual(runs, [{threadId:root,queuedSubmissionId:'q0'}])
+  assert.equal(added().length, 1)
+})
+
 test('a child notice can wake its unattended plugin successor after the writer leaves', async t => {
   const {home, file} = await setup(t, {
     [root]:meta(root, {source:'vscode', originator:'pirten_guard'}) + started('root') +
@@ -172,6 +207,33 @@ test('a child notice can wake its unattended plugin successor after the writer l
   }
   assert.equal(await continueSubagents(home, request, options), 'subagent-resumed')
   assert.equal(added().length, 1)
+})
+
+test('Mac 只唤醒本插件的空闲接续线程，持有写锁时不启动 Windows 共享通道',async t=>{
+  const r=childCandidate(row,+time,provider,60000,false,{target:'codexhost',desktop:false})
+  const parent=meta(root,{source:'vscode',originator:'pirten_guard',cwd:'/work'})+started('root')+
+    record('turn_context',{turn_id:'root',model:r.model,cwd:'/work',approval_policy:'never',sandbox_policy:{type:'danger-full-access'}})+
+    message('user',promptFor(next,'brief.json'))+spawned(child)+completed('root',false,900)
+  const {home,file}=await setup(t,{[root]:parent,[child]:failedThread(child)})
+  await mkdir(path.dirname(surfaceFile(home,root)),{recursive:true})
+  await writeFile(surfaceFile(home,root),JSON.stringify({source:next,surface:'cli'}))
+  const lock=path.join(home,'thread-writer-locks',root+'.lock')
+  await mkdir(path.dirname(lock));await writeFile(lock,'held')
+  const {options,added,entries}=harness({mac:{desktop:false},deliveryMode:'background'})
+  const start=options.start;let shared=0,wakes=0
+  options.start=(...args)=>{if(args[3])shared++;return start()}
+  options.wake=async(dir,{beforeResume})=>{
+    wakes++
+    const app={call:async method=>({data:method==='thread/queue/list'?entries:[{id:'root',status:'completed'}]})}
+    assert.equal(await beforeResume(app),true)
+    await appendFile(file(root),message('user',entries[0].input[0].text,2500))
+    return true
+  }
+  assert.equal(await continueSubagents(home,r,options),'subagent-queued')
+  assert.equal(shared,0);assert.equal(wakes,0)
+  await rm(lock)
+  assert.equal(await continueSubagents(home,r,options),'subagent-resumed')
+  assert.equal(wakes,1);assert.equal(shared,0);assert.equal(added().length,1)
 })
 
 test('a re-tasked subagent gets no message', async t => {
@@ -249,13 +311,19 @@ test('an app server failure is retried by a later attempt or after a restart', a
 })
 
 test('only replacements that keep failing are limited', async t => {
-  for (const [sentBefore, replies, expected] of [[1, 0, 'subagent-early-limit'], [3, 5, 'subagent-loop-guard'],
-    [2, 5, 'subagent-queued']]) {
+  for (const [sentBefore, replies, expected, error = 'ordinary 400'] of [
+    [1, 0, 'subagent-early-limit'], [3, 5, 'subagent-loop-guard'], [2, 5, 'subagent-queued'],
+    [1, 0, 'subagent-queued', limit], [3, 0, 'subagent-loop-guard', limit],
+    [3, 130, 'subagent-queued', limit], [3, 15, 'subagent-queued', '本会话累计调用已达 140 次上限'],
+    [3, 15, 'subagent-queued', '当前会话输入上下文已达 400K 上限']
+  ]) {
     const {home} = await setup(t, {
       [root]: rootMeta + started('root') + message('user', '修复支付', -9000) + spawned(child) +
         completed('root', false, 900),
       [child]: childMeta(child, root, 1, {}, -100) + started('work') + context('work') +
-        record('token_usage_record', {}, -90).repeat(replies) + completed('work', true)
+        record('token_usage_record', {thread_id:root,response_id:'copied'}, -90).repeat(4) +
+        Array.from({length:replies}, (_,i) => record('token_usage_record',
+          {thread_id:child,response_id:'resp-'+i}, -90)).join('') + completed('work', true).replace(limit, error)
     })
     const children = path.join(home, 'pirten-handoff', 'children')
     await mkdir(children, {recursive: true})
@@ -677,7 +745,7 @@ test('a given-up replacement is reported also when another message gets through'
   const {home, file} = await setup(t, {
     [root]: rootMeta + started('root') + message('user', '修复支付', -9000) + spawned(child) + spawned(sibling) +
       completed('root', false, 900),
-    [child]: childMeta(child, root, 1, {}, -100) + started('work') + context('work') + completed('work', true),
+    [child]: childMeta(child, root, 1, {}, -100) + started('work') + context('work') + completed('work', true).replace(limit, 'ordinary 400'),
     [sibling]: failedThread(sibling, root, 1, -8000)
   })
   const children = path.join(home, 'pirten-handoff', 'children')

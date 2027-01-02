@@ -6,7 +6,7 @@ import { scanLog, usageArchives } from '../logs.mjs'
 import { appendFile, copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
-import { candidate, historyFile, handoffFolder, readHandoff, surfaceFile } from '../handoff.mjs'
+import { candidate, historyFile, handoffFolder, handoffTag, readHandoff, surfaceFile } from '../handoff.mjs'
 import { onProvider } from '../privacy.middleware.mjs'
 import { helperResult, launchHandoff, launchPending, transfer } from '../launch.mjs'
 import { followUsage, handoffDelay } from '../pirten.hooks.mjs'
@@ -142,18 +142,19 @@ async function replayTurn(root, row, request, label, checkDuplicate, checkLaunch
   const ended = request.ended
   const history = await historyFor(row)
   const records = snapshot(history.records, ended, label)
-  const parent = records.filter(r => r.type === 'response_item' && r.payload.role === 'user')
-    .flatMap(r => r.payload.content).map(p => p.text?.match(/^【Pirten 自动接续 ([a-f0-9-]+)】/)?.[1]).find(Boolean)
+  const parentOf = items => items.filter(r => r.type === 'response_item' && r.payload.role === 'user')
+    .flatMap(r => r.payload.content).map(p => p.text?.match(handoffTag)?.[1]).find(Boolean)
+  let parent = parentOf(records), inheritedLink
   // Simulate the active record at the original failure, never the live archive.
   const day = new Date(parseInt(row.session.replaceAll('-', '').slice(0, 12), 16))
   const file = path.join(root, 'sessions', ...day.toISOString().slice(0,10).split('-'), path.basename(history.file, '.zst'))
   await mkdir(path.dirname(file), {recursive:true})
   await writeFile(file, serialize(records))
-  const copyLocal = async (from, to) => {
+  const copyLocal = async (from, to, readLink = false) => {
     try {
       await mkdir(path.dirname(to), {recursive:true})
       await copyFile(from, to)
-      if (to === surfaceFile(root, row.session)) return JSON.parse(await readFile(to, 'utf8'))
+      if (readLink) return JSON.parse(await readFile(to, 'utf8'))
     } catch (error) {
       if (error.code !== 'ENOENT') throw error
     }
@@ -166,10 +167,16 @@ async function replayTurn(root, row, request, label, checkDuplicate, checkLaunch
     await mkdir(path.dirname(target), {recursive: true})
     await copyFile(source, target)
     // A fork of a handoff inherits the original thread's desktop or CLI window.
-    await copyLocal(surfaceFile(codexHome, base.thread_id), surfaceFile(root, base.thread_id))
+    const link = await copyLocal(surfaceFile(codexHome, base.thread_id), surfaceFile(root, base.thread_id), true)
     const bytes = await readFile(source)
     const text = source.endsWith('.zst') ? zlib.zstdDecompressSync(bytes) : bytes
-    base = JSON.parse(text.toString('utf8').split('\n')[0]).payload.history_base
+    const inherited = text.subarray(0, base.end_byte_offset).toString('utf8').split('\n').filter(Boolean).map(JSON.parse)
+    const original = parentOf(inherited)
+    if (original) {
+      parent = original
+      inheritedLink = link
+    }
+    base = inherited[0].payload.history_base
   }
   // Validate chains against their original read-only receipts before moving
   // the working directory into the isolated terminal simulation.
@@ -191,7 +198,8 @@ async function replayTurn(root, row, request, label, checkDuplicate, checkLaunch
   }
   // Reuse the original parent receipt and cwd. Only the isolated copy is
   // writable. The launcher and the queue below are in-memory stand-ins.
-  const link = await copyLocal(surfaceFile(codexHome, row.session), surfaceFile(root, row.session))
+  const ownLink = await copyLocal(surfaceFile(codexHome, row.session), surfaceFile(root, row.session), true)
+  const link = inheritedLink || ownLink
   if (parent) {
     for (const name of ['brief.json', 'launch.lock']) {
       await copyLocal(path.join(handoffFolder(codexHome, parent, link?.key), name),
@@ -209,7 +217,7 @@ async function replayTurn(root, row, request, label, checkDuplicate, checkLaunch
   // question. The next one at 14:42 followed a new question.
   if (row.session.startsWith('01a2b63b-') && row.t.startsWith('2026-12-27T14:41:57')) {
     const after = records.slice(records.findLastIndex(record => record.type === 'response_item' &&
-      record.payload.role === 'user' && record.payload.content.some(part => part.text?.startsWith('【Pirten 自动接续')))+1)
+      record.payload.role === 'user' && record.payload.content.some(part => handoffTag.test(part.text)))+1)
     assert.equal(after.filter(record => record.type === 'token_usage_record').length, 2)
     assert.equal(after.some(record => record.type === 'response_item' && record.payload.role === 'user'), false)
     assert.equal(sampleLabel(row), 'invalid history reference')
@@ -229,7 +237,8 @@ async function replayTurn(root, row, request, label, checkDuplicate, checkLaunch
   const prepare = async (home, input) => {
     assert.equal(++prepared, 1)
     assert.equal(input.turn.model, request.model)
-    assert.ok(input.prompt.startsWith('【Pirten 自动接续 ' + row.session + '】'))
+    const prefix = input.brief.handoffTitle ? input.brief.handoffTitle + '\n' : ''
+    assert.ok(input.prompt.startsWith(prefix + '【Pirten 自动接续 ' + row.session + '】'))
     // Simulate only the local RPC peer. Exercise the real queue, saved id,
     // and recovery logic even when the server dies before acknowledging add.
     const {turn, brief} = input
@@ -250,6 +259,10 @@ async function replayTurn(root, row, request, label, checkDuplicate, checkLaunch
     const open = (_, env, work, shared) => work({async call(method, params) {
       if (method === 'thread/start') return {...profile, sandbox}
       assert.equal(params.threadId, queued)
+      if (method === 'thread/name/set') {
+        assert.equal(params.name, brief.handoffTitle)
+        return {}
+      }
       if (method === 'thread/inject_items') return {}
       if (method === 'thread/settings/update') {
         profile.activePermissionProfile = {id:params.permissions}
@@ -322,7 +335,8 @@ try:
     def owner(file):
         return None if file.stem == successor and not case.loaded else 42
     case.time = int(sys.argv[4]) / 1000
-    prompt = "【Pirten 自动接续 " + saved.parent.name.split(".")[0] + "】离线回放"
+    title = json.loads(saved.read_text(encoding="utf-8")).get("handoffTitle")
+    prompt = (title + " " if title else "") + "【Pirten 自动接续 " + saved.parent.name.split(".")[0] + "】离线回放"
     rows = [""] * 33 + ["■ " + sys.argv[5], "", replay.EMPTY]
     footer = ["", "  GPT-6.3 Astra · pirten xhigh fast · D:/demo 排查Pirten插件未生效及未接续原因",
               "  ← for agents · ? for shortcuts            ⚠ 1 warning · f2 to view"]

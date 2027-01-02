@@ -245,10 +245,10 @@
       </section>
       <section id="review-panel" class="settings-panel idle-settings" role="tabpanel" aria-labelledby="review-tab" hidden>
         <label>
-          <span>空闲 30 分钟后自动审查提交</span>
+          <span>空闲时自动审查提交</span>
           <input id="idleReview" type="checkbox" role="switch">
         </label>
-        <small>主会话和每个子代理独立计数。所有子代理都记录，只有勾选的供应商才会自动补审。审查消耗真实额度。</small>
+        <small>主会话空闲 30 分钟、子代理空闲 30 秒后开始检查。所有子代理都记录，只有勾选的供应商才会自动补审。审查消耗真实额度。</small>
         <small>桌面主会话只通过现有连接补审。无法连接时跳过，避免后台占用会话。</small>
         <small id="review-unavailable" hidden>暂时找不到 Codex，仅记录回复次数。</small>
         <div id="review-options">
@@ -257,7 +257,9 @@
         </div>
         <details>
           <summary>空闲审查什么时候停止？</summary>
-          <p>每个子代理单独检查 2 次有效提问和 15 次助手回复，还会检查工具定义和实际工具调用与返回。全部满足时停止补审。GPT 回复超过 120 次、其他模型回复超过 90 次时也会停止补审。每轮最多分派 3 个审查。</p>
+          <p>每个子代理独立满足 2 次有效提问和 15 次助手回复。同一任务轮内的追问只计一次，另需工具定义和完整的工具往返。未达标时在后台继续补审，无需打开子代理窗口。</p>
+          <p>主会话和只缺工具记录的子代理在 GPT 回复超过 120 次、其他模型超过 90 次时停止补审。</p>
+          <p>无法直发时，主会话可收到一条让原子代理继续的转交消息。只有原子代理的成功回复计入该子代理。每轮最多分派 3 个审查。</p>
           <p>每条提交只派一次。每次审查正常完成后重新计时。</p>
         </details>
       </section>

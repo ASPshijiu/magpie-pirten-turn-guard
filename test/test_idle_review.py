@@ -44,13 +44,22 @@ def history(tid, n=3, questions=1, pair=True, turn=TURN, at=TIME, cwd="local"):
         add("response_item", type="message", role="user", content=[dict(text=text)])
 
     add("session_meta", **meta)
+    last_turn = turn
+    if child and questions == 2:
+        turn = TURN[:-2] + "80"
     add("event_msg", type="task_started", turn_id=turn)
     add("turn_context", turn_id=turn, model=MODEL, approval_policy="on-request",
         sandbox_policy={"type": "workspace-write", "exclude_tmpdir_env_var": True, "exclude_slash_tmp": True})
     message("<environment_context>")
     message("<subagent_notification>{}</subagent_notification>")
     for i in range(n):
-        if i < questions:
+        if child and questions == 2 and i == 2:
+            add("event_msg", type="task_complete", turn_id=turn)
+            turn = last_turn
+            add("event_msg", type="task_started", turn_id=turn)
+            add("turn_context", **{**events[2]["payload"], "turn_id": turn})
+            message("请复查调用方")
+        if i < questions and (not child or i == 0):
             message("请检查这个提交")
         if i == 0:
             add("response_item", type="function_call", call_id="a")
@@ -168,6 +177,21 @@ class IdleReview(unittest.TestCase):
         self.assertEqual(self.tracked()[CHILD]["localReplies"], 3)
         self.assertEqual(self.tracked()[CHILD]["state"], "unreadable")
         self.assertFalse(self.sent)
+
+    def test_supplier_pause_stops_idle_child_dispatch_until_resume(self):
+        self.add(CHILD)
+        path = self.home / "pirten-handoff" / "stopped.json"
+        path.parent.mkdir()
+        path.write_text(json.dumps(dict(at=TIME)), encoding="utf8")
+        opts = dict(idleReview=True, providers=["pirten"], reviewSince=TIME-1)
+        spec = str(Path(review.__file__).resolve().parent)
+        for resumed, count in [(0, 0), (TIME + 1, 1)]:
+            opts["resumeAfterStop"] = resumed
+            plugins = dict(plugins=[dict(spec=spec, options=opts)])
+            (self.home / "plugins.json").write_text(json.dumps(plugins), encoding="utf8")
+            self.settings = review.config(self.home, self.home)
+            self.run_scan(TIME + review.CHILD_IDLE)
+            self.assertEqual(len(self.sent), count)
 
     def test_desktop_without_cli_still_records_children_and_never_dispatches(self):
         self.add(CHILD)
@@ -345,13 +369,13 @@ class IdleReview(unittest.TestCase):
         self.run_scan(send=lambda *a: "not-writable")
         self.assertEqual(self.tracked()[CHILD]["review"], "not-writable")
         self.assertFalse(self.sent)
-        self.run_scan()
-        at = TIME + review.IDLE + 1
+        self.run_scan(TIME + review.IDLE + review.CHILD_IDLE)
+        at = TIME + review.IDLE + review.CHILD_IDLE + 1
         self.add(CHILD, n=2, questions=1, turn=OTHER, at=at)
-        self.run_scan(at + review.IDLE - 1)
+        self.run_scan(at + review.CHILD_IDLE - 1)
         self.assertEqual(self.tracked()[CHILD]["byProvider"]["pirten"]["missingReplies"], 1)
-        self.run_scan(at + review.IDLE)
-        at += review.IDLE + 1
+        self.run_scan(at + review.CHILD_IDLE)
+        at += review.CHILD_IDLE + 1
         self.add(CHILD, n=1, questions=1, turn=ROOT, at=at)
         self.run_scan(at + review.IDLE)
         self.assertEqual([t for t, _ in self.sent], [CHILD, CHILD])
@@ -364,7 +388,7 @@ class IdleReview(unittest.TestCase):
             t = analyze(tid, events, usage + usage)
             self.assertEqual((t.replies, t.questions, t.needs_review), counts)
         self.assertTrue(analyze(CHILD, *history(CHILD, 16, 2, False)).needs_review)
-        self.assertFalse(analyze(CHILD, *history(CHILD, 100, 1)).needs_review)
+        self.assertTrue(analyze(CHILD, *history(CHILD, 100, 1)).needs_review)
 
     def test_mismatches_and_incomplete_turns_never_dispatch(self):
         events, usage = history(CHILD)
@@ -381,8 +405,12 @@ class IdleReview(unittest.TestCase):
         self.add(ROOT)
         self.add(CHILD)
         self.add(OTHER, n=15, questions=2)
-        self.run_scan(TIME + review.IDLE - 1)
+        self.run_scan(TIME + review.CHILD_IDLE - 1)
         self.assertFalse(self.sent)
+        self.run_scan(TIME + review.CHILD_IDLE)
+        self.assertEqual([tid for tid, _ in self.sent], [CHILD])
+        self.run_scan(TIME + review.IDLE - 1)
+        self.assertEqual(len(self.sent), 1)
         self.run_scan()
         self.assertEqual({tid for tid, _ in self.sent}, {ROOT, CHILD})
         self.assertIn(str(self.home), self.sent[0][1])
@@ -392,7 +420,7 @@ class IdleReview(unittest.TestCase):
         self.assertEqual(len(self.sent), 2)
         new_time = TIME + review.IDLE + 10000
         self.add(CHILD, turn=OTHER, at=new_time)
-        self.run_scan(new_time + review.IDLE - 1)
+        self.run_scan(new_time + review.CHILD_IDLE - 1)
         self.assertEqual(len(self.sent), 2)
         self.run_scan(new_time + review.IDLE)
         self.assertEqual(self.sent[-1][0], CHILD)
@@ -445,7 +473,7 @@ class IdleReview(unittest.TestCase):
                 config = {"sandbox_mode": "workspace-write", "sandbox_workspace_write": {
                     "exclude_slash_tmp": True, "exclude_tmpdir_env_var": True}}
                 rpc.call.side_effect = [{}, {"config": config}, {"data": []}, {"thread": {**thread, **update}},
-                                        {"data": [{"id": TURN, "status": "completed"}]}, {"turn": {"id": OTHER}}]
+                                        {"data": [{"id": TURN, "status": "completed"}]}, {"data": []}, {"turn": {"id": OTHER}}]
                 claim = Mock(return_value=True)
                 result = review.direct_review(rpc, target, "review", claim, shared, self.folder / "review.jsonl")
                 methods = [c.args[0] for c in rpc.call.call_args_list]
@@ -591,7 +619,7 @@ class IdleReview(unittest.TestCase):
 
         with patch.object(review.same_tab, "codex_owner", return_value=42), \
                 patch.object(review, "AppServer", side_effect=unreachable):
-            for later in (0, 30000, review.RETRY):
+            for later in (0, review.CHILD_IDLE - 1, review.CHILD_IDLE):
                 self.run_scan(TIME + review.IDLE + later, send=send)
                 self.assertEqual(self.tracked()[CHILD]["review"], "owner-busy")
         self.assertEqual(started, [True, True])
@@ -607,16 +635,16 @@ class IdleReview(unittest.TestCase):
         for model, cap in (("gpt-6.3-astra", 130), ("Gemini-3-pro", 100), ("other-model", 100), (None, 100)):
             for replies, questions, status in ((cap - 10, 1, "due"), (cap - 9, 1, "near-limit"),
                                                (cap - 1, 1, "near-limit"), (cap - 9, 2, "complete"), (cap, 1, "limit")):
-                events, usage = history(CHILD, replies, questions)
-                target = analyze(CHILD, events, [dict(row, model=model) for row in usage])
+                events, usage = history(ROOT, replies, questions)
+                target = analyze(ROOT, events, [dict(row, model=model) for row in usage])
                 self.assertEqual(review.review_status(target, {"state": "completed"}, self.settings, TIME + review.IDLE),
                                  status, (model, replies))
         self.add(CHILD, n=91)
         self.run_scan()
-        self.assertEqual(self.tracked()[CHILD]["review"], "near-limit")
-        self.assertFalse(self.sent)
+        self.assertEqual(self.tracked()[CHILD]["review"], "submitted")
+        self.assertEqual(len(self.sent), 1)
 
-    def test_multi_agent_v2_child_is_recorded_but_never_dispatched(self):
+    def test_multi_agent_v2_without_a_verified_path_is_not_dispatched(self):
         path = self.add(CHILD)
         events = list(review.records(path))
         events[0]["payload"]["multi_agent_version"] = "v2"
@@ -625,6 +653,65 @@ class IdleReview(unittest.TestCase):
         self.run_scan()
         self.assertEqual(self.tracked()[CHILD]["review"], "unsupported")
         self.assertFalse(self.sent)
+
+    def test_child_counts_only_distinct_completed_turns_and_matched_successes(self):
+        events, usage = history(CHILD, n=15)
+        events.insert(-2, dict(type="response_item", payload=dict(type="message", role="user", content="追加")))
+        target = analyze(CHILD, events, usage + usage)
+        self.assertEqual((target.questions, target.replies, target.needs_review), (1, 15, True))
+        usage[0]["upstream_status"] = 400
+        self.assertIsNone(analyze(CHILD, events, usage))
+
+    def test_locked_v1_child_can_relay_after_a_late_notification(self):
+        file = self.add(ROOT)
+        self.add(CHILD)
+        notice = dict(type="response_item", metadata=dict(client_authored=False), payload=dict(
+            type="message", role="user", content=[dict(text="<subagent_notification/>")],
+            internal_chat_message_metadata_passthrough=dict(content_item_kinds=["multi_agent.subagent_notification"])))
+        with file.open("a", encoding="utf8") as stream:
+            stream.write(lines([notice]))
+        os.utime(file, (TIME / 1000, TIME / 1000))
+
+        def send(path, target, prompt, claim, current):
+            if target.thread == CHILD:
+                return "owner-busy"
+            self.assertEqual(target.thread, ROOT)
+            self.assertIn("send_input", prompt)
+            self.assertIn(CHILD, prompt)
+            self.assertTrue(claim())
+            return "relay-queued"
+
+        self.run_scan(TIME + review.CHILD_IDLE, send=send)
+        self.assertEqual(self.tracked()[CHILD]["review"], "relay-queued")
+
+    def test_v2_task_is_routed_once_to_the_verified_root_without_a_console(self):
+        self.add(ROOT, n=15, questions=2)
+        file = self.add(CHILD, n=15)
+        events = list(review.records(file))
+        meta = events[0]["payload"]
+        meta["multi_agent_version"] = "v2"
+        meta["source"]["subagent"]["thread_spawn"]["agent_path"] = "/root/worker"
+        events.insert(1, history(ROOT)[0][0])
+        events.insert(5, dict(type="response_item", payload=dict(type="agent_message", recipient="/root/worker",
+                              content=[dict(type="input_text", text="Message Type: NEW_TASK\n"), dict(type="encrypted_content")])))
+        file.write_text(lines(events), encoding="utf8")
+        os.utime(file, (TIME / 1000, TIME / 1000))
+
+        def send(file, target, prompt, claim, current):
+            self.assertFalse(target.cli)
+            self.assertTrue(target.relay.endswith(CHILD + "-" + TURN))
+            self.assertIn("collaboration.followup_task", prompt)
+            self.assertIn("/root/worker", prompt)
+            self.assertTrue(claim())
+            self.sent.append(target.thread)
+            return "submitted"
+
+        self.run_scan(TIME + review.CHILD_IDLE, send=send)
+        self.assertEqual(self.tracked()[CHILD]["review"], "relayed")
+        self.assertEqual(self.tracked()[CHILD]["byProvider"]["pirten"]["missingQuestions"], 1)
+        self.cache.clear()
+        self.run_scan(TIME + review.CHILD_IDLE, send=send)
+        self.assertEqual(self.sent, [ROOT])
 
     def test_locked_child_never_types_in_its_parent(self):
         target = analyze(CHILD, *history(CHILD))

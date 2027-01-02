@@ -16,6 +16,7 @@ import { indexedThreads, parentOf } from './threads.mjs'
 
 const run = promisify(execFile)
 const idle = 30 * 60_000
+const childIdle = 30_000
 const retry = 10 * 60_000
 const reviewHeadroom = 10
 const reviews = new Set()
@@ -48,6 +49,7 @@ async function* events(file) {
 
 export function indexResponse(index, row) {
   if (!row?.response_id || !row.provider || row.status !== 200 || (row.kind && row.kind !== 'collab_spawn') ||
+      (row.upstream_status != null && row.upstream_status !== 200) ||
       !isLocalCodexUsage(row, {includeGuard: true}) || row.ep?.split(' → ')[0] !== '/v1/responses') return
   // A group route can hide the model. Use the served model when available.
   const model = row.req || row.provider + '/' + row.model
@@ -99,23 +101,29 @@ function restoreSettings(turn, applied) {
 
 function hasQuestion(content) {
   const parts = typeof content === 'string' ? [{text: content}] : content || []
-  return parts.some(part => part.text?.trim() && !context.test(part.text.trim()))
+  return parts.some(part => part.text?.trim() && !context.test(part.text.trim()) &&
+    !part.text.trimStart().startsWith('【Pirten 子代理补审】'))
 }
 
 // Counts are per response ID, per provider and per child, even for siblings
 // that share a gateway session. Never retain prompts or tool output.
 export async function summarize(records, id, index, observation = {}, home) {
   let meta, session, parent, turn, started, complete, latest, applied, restored, workspace
+  let agentPath, delegated = false, questionProvider
+  const answered = new Set()
   const counts = new Map(), replies = new Set(), calls = new Map()
   const pending = new Set(), returned = new Set()
   let questions = 0, missing = 0, asked = false, trusted = true, state = 'waiting'
-  for await (const {type, payload: item, timestamp} of records) {
+  for await (const {type, payload: item, timestamp, metadata} of records) {
     if (type === 'session_meta') {
+      // A fork can embed its ancestors' headers before the child's first task.
+      if (parent && !replies.size && item.id !== id && threadId.test(item.id)) continue
       if (meta || item.id !== id || item.model_provider !== 'magpie') return
       parent = item.source?.subagent?.thread_spawn?.parent_thread_id
       session = item.session_id || id
       if (!threadId.test(session)) return
       if (parent) {
+        if (item.multi_agent_version === 'v2') agentPath = item.source.subagent.thread_spawn.agent_path
         if (!threadId.test(parent) || parent === id || (observation.parent && observation.parent !== parent) ||
             (item.parent_thread_id && item.parent_thread_id !== parent)) return
         trusted = item.thread_source === 'subagent' &&
@@ -135,6 +143,7 @@ export async function summarize(records, id, index, observation = {}, home) {
         pending.clear()
         returned.clear()
         asked = false
+        questionProvider = undefined
       } else if (item.type === 'thread_settings_applied' && item.thread_id === id) {
         applied = item.thread_settings
         if (complete) restored = applied
@@ -143,15 +152,32 @@ export async function summarize(records, id, index, observation = {}, home) {
         started = complete = undefined
       } else if (item.type === 'task_complete') {
         const ok = !item.error && item.turn_id === started
+        if (ok && parent && threadId.test(started) && questionProvider && !answered.has(started)) {
+          answered.add(started)
+          questions++
+          counts.get(questionProvider).questions++
+        }
         state = ok ? 'completed' : 'error'
         complete = ok ? Date.parse(timestamp) : undefined
       }
     } else if (type === 'response_item') {
+      // Codex can append a late child notification to an idle v1 parent.
+      if (complete && metadata?.client_authored === false && item.type === 'message' && item.role === 'user' &&
+          equal(item.internal_chat_message_metadata_passthrough?.content_item_kinds,
+            ['multi_agent.subagent_notification'])) continue
       complete = undefined
-      if (item.type === 'message' && item.role === 'user') asked ||= hasQuestion(item.content)
+      if (agentPath) {
+        // Only the task envelope is visible. Never read the sealed payload.
+        if (item.type === 'agent_message' && item.recipient === agentPath &&
+            item.content?.some(part => part.type === 'input_text' && /^Message Type: NEW_TASK(?:\s|$)/.test(part.text))) {
+          asked = true
+          delegated = true
+        }
+      } else if (item.type === 'message' && item.role === 'user') asked ||= hasQuestion(item.content)
       if (item.call_id && ['function_call', 'custom_tool_call'].includes(item.type)) pending.add(item.call_id)
       if (item.call_id && ['function_call_output', 'custom_tool_call_output'].includes(item.type)) returned.add(item.call_id)
     } else if (type === 'token_usage_record') {
+      if (agentPath && !delegated) continue
       complete = latest = undefined
       const rid = item.response_id
       const own = meta && started && item.thread_id === id && [session, id].includes(item.session_id) && item.turn_id === started
@@ -159,7 +185,7 @@ export async function summarize(records, id, index, observation = {}, home) {
       const fresh = own && rid && !replies.has(rid)
       if (fresh) {
         replies.add(rid)
-        if (asked) questions++
+        if (asked && !parent) questions++
       }
       const row = index.get(rid)
       if (own && row && [session, id].includes(row.session) && row.model === item.model) {
@@ -167,7 +193,8 @@ export async function summarize(records, id, index, observation = {}, home) {
         if (fresh) {
           const values = counts.get(row.provider) || {questions: 0, replies: 0, tools: false, pair: false}
           values.replies++
-          if (asked) values.questions++
+          if (parent && asked) questionProvider ??= row.provider
+          if (!parent && asked) values.questions++
           values.tools ||= row.tools
           for (const call of returned) if (calls.get(call) === row.provider) values.pair = true
           for (const call of pending) calls.set(call, row.provider)
@@ -205,7 +232,7 @@ export async function summarize(records, id, index, observation = {}, home) {
   const surface = !parent && (home ? await threadSurface(home, meta, id) : sessionSurface(meta, id))
   const requiresOwner = !parent && !['cli', 'shared', 'exec'].includes(surface)
   return {thread: id, session, parent, turn: started, model: latest.model, provider: latest.provider, cwd, permissions,
-    replyLimit: latest.replyLimit,
+    replyLimit: latest.replyLimit, agentPath,
     requiresOwner, finished: complete, direct: !(parent && meta.multi_agent_version === 'v2'), ...counts.get(latest.provider)}
 }
 
@@ -214,11 +241,13 @@ function reviewStatus(target, record, settings, now) {
   if (!target) return record.state === 'completed' ? 'unverified' : record.state
   if (target.finished < settings.reviewSince) return 'before-enabled'
   if (!settings.providers.includes(target.provider)) return 'unselected'
-  if (target.replies >= target.replyLimit) return 'limit'
+  const shortChild = target.parent && (target.missingQuestions || target.missingReplies)
+  if (!target.parent && target.replies >= target.replyLimit) return 'limit'
   if (!target.missingQuestions && !target.missingReplies && target.tools && target.pair) return 'complete'
-  if (target.replies > target.replyLimit - reviewHeadroom) return 'near-limit'
-  if (!target.direct) return 'unsupported'
-  return now - target.finished >= idle ? 'due' : 'waiting'
+  if (!shortChild && target.replies >= target.replyLimit) return 'limit'
+  if (!shortChild && target.replies > target.replyLimit - reviewHeadroom) return 'near-limit'
+  if (!target.direct && !/^\/root(?:\/[\p{L}\p{N}_.-]+)+$/u.test(target.agentPath)) return 'unsupported'
+  return now - target.finished >= (target.parent ? childIdle : idle) ? 'due' : 'waiting'
 }
 
 async function rollout(home, row) {
@@ -288,12 +317,21 @@ export async function directReview(server, shared, target, file, prompt, claim) 
       return 'settings-unavailable'
     }
   }
-  if ((await server.call('thread/queue/list', {threadId})).data.length) return 'queued-pending'
+  const pending = async () => {
+    const page = await server.call('thread/queue/list', {threadId})
+    return page.data?.length !== 0 || Boolean(page.nextCursor)
+  }
+  if (await pending()) return 'queued-pending'
   const {thread} = shared ? await server.call('thread/read', {threadId})
     : await server.call('thread/resume', {threadId, excludeTurns: true})
+  if (shared && (target.parent || target.relay) && thread?.id === threadId && thread.status?.type === 'notLoaded') {
+    return 'owner-busy'
+  }
   if (!sameThread(thread, target) || thread.canAcceptDirectInput !== true) return 'not-writable'
   const latest = await lastTurn(server, threadId)
-  if (latest?.id !== target.turn || latest.status !== 'completed' || latest.error || !await claim()) return 'changed'
+  if (latest?.id !== target.turn || latest.status !== 'completed' || latest.error) return 'changed'
+  if ((target.parent || target.relay) && await pending()) return 'queued-pending'
+  if (!await claim()) return 'changed'
   server.holdForTurn(threadId)
   const {turn} = await server.call('turn/start', {threadId, input: [{type: 'text', text: prompt, text_elements: []}],
     approvalPolicy: 'never', sandboxPolicy: {type: 'readOnly', networkAccess: false}})
@@ -312,6 +350,20 @@ export async function directReview(server, shared, target, file, prompt, claim) 
   return 'submitted'
 }
 
+// The owner of a child may be a private desktop/CLI process without a proxy.
+// In that case use the same persistent root queue as interrupted child tasks.
+async function queueRelay(server, target, prompt, claim) {
+  const threadId = target.thread
+  const latest = await lastTurn(server, threadId)
+  if (latest?.id !== target.turn || latest.status !== 'completed' || latest.error) return 'changed'
+  const page = await server.call('thread/queue/list', {threadId})
+  if (page.data?.length !== 0 || page.nextCursor) return 'queued-pending'
+  if (!await claim()) return 'changed'
+  await server.call('thread/queue/add', {threadId, clientUserMessageId: target.relay,
+    input: [{type: 'text', text: prompt, text_elements: []}]})
+  return 'relay-queued'
+}
+
 async function deliver(home, commands, target, file, prompt, claim, claimed) {
   // The owner can disappear after the scan. Use only the proxy in this case,
   // never a standalone app-server that would resume and lock the conversation.
@@ -320,13 +372,27 @@ async function deliver(home, commands, target, file, prompt, claim, claimed) {
   delete env.CODEX_INTERNAL_ORIGINATOR_OVERRIDE
   for (const command of commands) {
     try {
-      return await withServer(command, env, server => directReview(server, shared, target, file, prompt, claim), shared)
+      const result = await withServer(command, env, server => directReview(server, shared, target, file, prompt, claim), shared)
+      if (result !== 'owner-busy') return result
     } catch {
       // A lost turn/start acknowledgement is never retried.
       if (claimed()) return 'unconfirmed'
     }
   }
+  if (target.relay && shared && await writerHeld(home, target.thread)) {
+    for (const command of commands) {
+      try { return await withServer(command, env, server => queueRelay(server, target, prompt, claim)) }
+      catch { if (claimed()) return 'unconfirmed' }
+    }
+  }
   return shared ? 'owner-busy' : 'unavailable'
+}
+
+function relayPrompt(child, prompt) {
+  const action = child.direct ? '用 send_input 将任务发给原子代理 ' + child.thread :
+    '用 collaboration.followup_task 将任务发给 ' + child.agentPath + '（原线程 ' + child.thread + '）'
+  return '【Pirten 子代理补审】' + action + '，等待它完成。若该子代理已不存在、正在工作或已有新任务，请跳过。' +
+    '只转交一次，不另建子代理，不代做。原样转交以下只读审查任务。\n' + prompt
 }
 
 async function nextCommit(repo, ledger) {
@@ -447,7 +513,7 @@ export function reviewScanner(home, usage, {lookup = indexedThreads, send = deli
         status = reviewStatus(target, record, settings, time)
         if (child) update(id, {...record, review: status})
         if (status !== 'due') {
-          const next = status === 'waiting' ? target.finished + idle : Infinity
+          const next = status === 'waiting' ? target.finished + (child ? childIdle : idle) : Infinity
           known.set(id, {file, version, updatedAt, next, unmatched: record.unmatchedReplies || !target})
           continue
         }
@@ -456,21 +522,50 @@ export function reviewScanner(home, usage, {lookup = indexedThreads, send = deli
         continue
       }
       if (!commands.length || sent >= 3 || historical || Boolean(target.parent) !== child ||
-          (child && (!parent || target.parent !== parent)) || time - version.mtime < idle) continue
+          (child && (!parent || target.parent !== parent)) || time - version.mtime < (child ? childIdle : idle)) continue
+      let relay
       async function current() {
         if (!await active()) return false
-        const live = (await lookup(home, since)).find(row => row.id === id)
+        const latest = await lookup(home, since)
+        const live = latest.find(row => row.id === id)
+        if (relay) {
+          const root = latest.find(row => row.id === relay.target.thread)
+          if (!root || root.archived || await rollout(home, root) !== relay.file ||
+              !equal(relay.version, await stamp(relay.file))) return false
+        }
         return live && !live.archived && live.updated_at_ms >= since && await rollout(home, live) === file &&
           equal(version, await stamp(file)) && await active()
+      }
+      async function submit(prompt, claim, claimed) {
+        if (target.direct) {
+          const result = await send(home, commands, target, file, prompt, claim, claimed, current)
+          if (!child || result !== 'owner-busy' || claimed()) return result
+        }
+        // A v2 thread only accepts followup_task from its session. Never
+        // attribute the root's submission or replies to the original child.
+        const root = rows.find(entry => entry.id === target.session && !entry.archived && !parentOf(entry))
+        if (!root) return target.direct ? 'owner-busy' : 'parent-waiting'
+        const rootFile = await rollout(home, root)
+        if (!rootFile) return 'parent-waiting'
+        const rootVersion = await stamp(rootFile)
+        const owner = await summarize(events(rootFile), root.id, index, {}, home)
+        if (!owner || owner.parent || owner.finished < since || !settings.providers.includes(owner.provider) ||
+            time - Math.max(rootVersion.mtime, owner.finished) < childIdle) return 'parent-waiting'
+        owner.relay = 'pirten-review-' + id + '-' + target.turn
+        relay = {target: owner, file: rootFile, version: rootVersion}
+        if (!await current()) return 'changed'
+        if (owner.requiresOwner && !await writerHeld(home, owner.thread)) return 'owner-required'
+        const result = await send(home, commands, owner, rootFile, relayPrompt(target, prompt), claim, claimed, current)
+        return result === 'submitted' ? 'relayed' : result
       }
       try {
         if (!await current()) continue
         if (target.requiresOwner && !await writerHeld(home, id)) status = 'owner-required'
-        else status = await assignReview(target, settings.reviewRepo || target.cwd, ledger, current,
-          (prompt, claim, claimed) => send(home, commands, target, file, prompt, claim, claimed))
+        else status = await assignReview(target, settings.reviewRepo || target.cwd, ledger, current, submit)
       } catch { status = 'unavailable' }
-      if (status === 'submitted' || status === 'unconfirmed') sent++
-      const next = ['submitted', 'unconfirmed', 'already-sent'].includes(status) ? Infinity : time + retry
+      const dispatched = ['submitted', 'relayed', 'relay-queued', 'unconfirmed'].includes(status)
+      if (dispatched) sent++
+      const next = dispatched || status === 'already-sent' ? Infinity : time + (child ? childIdle : retry)
       known.set(id, {file, version, updatedAt, next})
       if (child) update(id, {...record, review: status})
       report(id, status)

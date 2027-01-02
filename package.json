@@ -151,7 +151,7 @@
     "test:idle-history": "python3 -B test/idle-history.local.py",
     "test:terminal:macos": "python3 -B test/test_same_tab_macos.py"
   },
-  "upstreamVersion": "1.17.3",
+  "upstreamVersion": "1.17.4",
   "license": "MIT",
   "bin": {
     "codex-guard": "./bin/codex-guard"

@@ -14,7 +14,7 @@ import threading
 import time
 import zlib
 from contextlib import closing
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
 
@@ -22,6 +22,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import same_tab
 
 IDLE = 30 * 60 * 1000
+CHILD_IDLE = 30_000
 MIN_QUESTIONS = 2
 MIN_REPLIES = 15
 # Reserve room for the review itself against the assistant reply limit.
@@ -56,6 +57,12 @@ class Target:
     # Codex never accepts direct input for a multi-agent v2 sub-agent.
     direct: bool = True
     requires_owner: bool = False
+    agent_path: str | None = None
+    relay: str | None = None
+
+    @property
+    def short_child(self):
+        return bool(self.parent) and (self.replies < MIN_REPLIES or self.questions < MIN_QUESTIONS)
 
     @property
     def shortfall(self):
@@ -63,7 +70,7 @@ class Target:
 
     @property
     def needs_review(self):
-        return self.replies <= self.reply_limit - REVIEW_HEADROOM and self.shortfall
+        return self.short_child or (self.replies <= self.reply_limit - REVIEW_HEADROOM and self.shortfall)
 
 
 def records(file):
@@ -93,6 +100,7 @@ def usage_index(rows, providers=None):
         if (row.get("agent") not in ("codex", "pirten_guard") or not row.get("provider")
                 or (providers is not None and row.get("provider") not in providers)
                 or row.get("kind") not in (None, "", "collab_spawn")
+                or row.get("upstream_status") not in (None, 200)
                 or row.get("status") != 200 or (row.get("ep") or "").split(" → ")[0] != "/v1/responses"
                 or row.get("client_ip") not in (None, "", "127.0.0.1", "::1", "::ffff:127.0.0.1")
                 or (row.get("native_session") and row.get("native_session") != row.get("session"))):
@@ -110,13 +118,16 @@ def usage_index(rows, providers=None):
 def question(content):
     if isinstance(content, str):
         content = [{"text": content}]
-    return any(text and not CONTEXT.match(text) for part in content
+    return any(text and not CONTEXT.match(text) and not text.startswith("【Pirten 子代理补审】") for part in content
                if (text := (part.get("text") or "").strip()))
 
 
 def summarize(events, thread, index, observation=None, home=None):
     """Keep counters, never the text of messages, commands or tool output."""
     meta = turn = started = complete = latest = applied = None
+    agent_path = question_provider = parent = None
+    delegated = False
+    answered = set()
     workspace = restored = None
     calls, counts, seen = {}, {}, set()
     pending, returned = set(), set()
@@ -128,7 +139,9 @@ def summarize(events, thread, index, observation=None, home=None):
         typ, p = event["type"], event["payload"]
         kind = p.get("type")
         if typ == "session_meta":
-            if p.get("id") != thread or p.get("model_provider") != "magpie":
+            if parent and not seen and p.get("id") != thread and UUID.fullmatch(p.get("id") or ""):
+                continue  # An ancestor header copied into the child's fork.
+            if meta or p.get("id") != thread or p.get("model_provider") != "magpie":
                 return
             src = p.get("source")
             # Some old child histories lack a client name. Their counts are
@@ -146,6 +159,8 @@ def summarize(events, thread, index, observation=None, home=None):
             elif isinstance(src, dict) and p.get("thread_source") in ("subagent", None):
                 trusted &= p.get("thread_source") == "subagent"
                 parent = src.get("subagent", {}).get("thread_spawn", {}).get("parent_thread_id")
+                if p.get("multi_agent_version") == "v2":
+                    agent_path = src["subagent"]["thread_spawn"].get("agent_path")
                 if (not UUID.fullmatch(parent or "") or parent == thread
                         or p.get("parent_thread_id", parent) != parent
                         or (observation is not None and observation.get("parent", parent) != parent)):
@@ -167,6 +182,7 @@ def summarize(events, thread, index, observation=None, home=None):
             pending.clear()
             returned.clear()
             asked = False
+            question_provider = None
         elif typ == "turn_context":
             turn = p
             complete = restored = None
@@ -185,16 +201,32 @@ def summarize(events, thread, index, observation=None, home=None):
                 complete = None
             else:
                 state = "completed"
+                if parent and question_provider and UUID.fullmatch(started or "") and started not in answered:
+                    answered.add(started)
+                    local_questions += 1
+                    counts[question_provider][1] += 1
                 complete = event["timestamp"]
         elif typ == "response_item":
+            # A late completion notification is not a new turn on the idle parent.
+            if (complete and (event.get("metadata") or {}).get("client_authored") is False
+                    and kind == "message" and p.get("role") == "user"
+                    and (p.get("internal_chat_message_metadata_passthrough") or {}).get("content_item_kinds")
+                    == ["multi_agent.subagent_notification"]):
+                continue
             complete = None
-            if kind == "message" and p.get("role") == "user":
+            if agent_path and kind == "agent_message" and p.get("recipient") == agent_path:
+                if any(part.get("type") == "input_text" and (part.get("text") or "").splitlines()[:1] == ["Message Type: NEW_TASK"]
+                       for part in p.get("content", [])):
+                    asked = delegated = True
+            elif not agent_path and kind == "message" and p.get("role") == "user":
                 asked |= question(p.get("content", []))
             elif p.get("call_id") and kind in ("function_call", "custom_tool_call"):
                 pending.add(p["call_id"])
             elif p.get("call_id") and kind in ("function_call_output", "custom_tool_call_output"):
                 returned.add(p["call_id"])
         elif typ == "token_usage_record":
+            if agent_path and not delegated:
+                continue
             complete = latest = None
             rid = p.get("response_id")
             row = index.get(rid)
@@ -205,14 +237,16 @@ def summarize(events, thread, index, observation=None, home=None):
             fresh = own and rid and rid not in seen
             if fresh:
                 seen.add(rid)
-                local_questions += int(asked)
+                local_questions += int(asked and not parent)
             if own and rid and row and row[0] in (session, thread) and row[2] == p.get("model"):
                 latest = row
                 provider = row[1]
                 if fresh:
                     stats = counts.setdefault(provider, [0, 0, False, False])
                     stats[0] += 1
-                    stats[1] += int(asked)
+                    if parent and asked:
+                        question_provider = question_provider or provider
+                    stats[1] += int(asked and not parent)
                     stats[2] |= row[3]
                     stats[3] |= any(calls.get(cid) == provider for cid in returned)
                     calls.update(dict.fromkeys(pending, provider))
@@ -250,7 +284,7 @@ def summarize(events, thread, index, observation=None, home=None):
         requires_owner = home is None or surface(home, thread) not in ("cli", "shared")
     return Target(thread, session, parent, started, latest[2], latest[1], latest[4], *counts[latest[1]], finished,
                   cwd, cli, permissions, direct=not (parent and meta.get("multi_agent_version") == "v2"),
-                  requires_owner=requires_owner)
+                  requires_owner=requires_owner, agent_path=agent_path)
 
 
 def workspace_policy(sandbox):
@@ -411,13 +445,15 @@ def review_status(target, record, settings, now):
         return "before-enabled"
     if target.provider not in providers:
         return "unselected"
-    if target.replies >= target.reply_limit:
+    if target.parent and not target.shortfall:
+        return "complete"
+    if not target.short_child and target.replies >= target.reply_limit:
         return "limit"
     if not target.needs_review:
         return "near-limit" if target.shortfall else "complete"
-    if not target.direct:
+    if not target.direct and not re.fullmatch(r"/root(?:/[\w.-]+)+", target.agent_path or ""):
         return "unsupported"
-    return "waiting" if now - target.finished < IDLE else "due"
+    return "waiting" if now - target.finished < (CHILD_IDLE if target.parent else IDLE) else "due"
 
 
 def save_children(file, data):
@@ -484,7 +520,7 @@ def track_children(home, folder, settings, cache, now):
                 if (prior and prior[0] == stamp and prior[1] == archived and prior[2] == updated
                         and (not parent or old.get("parent") == parent)
                         and (not prior[3] or prior[4] == usage_stamp)):
-                    if old.get("review") == "waiting" and now - old["finished"] >= IDLE:
+                    if old.get("review") == "waiting" and now - old["finished"] >= CHILD_IDLE:
                         old["review"] = "due"
                         dirty = True
                     continue
@@ -620,10 +656,17 @@ def direct_review(rpc, target, prompt, claim, shared=False, file=None):
         return "owner-busy"
     if not can_restore(rpc, target):
         return "settings-unavailable"
-    if rpc.call("thread/queue/list", {"threadId": tid}).get("data"):
+    def queued():
+        page = rpc.call("thread/queue/list", {"threadId": tid})
+        return page.get("data") != [] or bool(page.get("nextCursor"))
+
+    if queued():
         return "queued-pending"
     if shared:
         thread = rpc.call("thread/read", {"threadId": tid})["thread"]
+        if ((target.parent or target.relay) and thread.get("id") == tid
+                and thread.get("status", {}).get("type") == "notLoaded"):
+            return "owner-busy"
     else:
         result = rpc.call("thread/resume", {"threadId": tid, "excludeTurns": True})
         thread = result["thread"]
@@ -634,7 +677,11 @@ def direct_review(rpc, target, prompt, claim, shared=False, file=None):
         return "not-writable"
     turns = rpc.call("thread/turns/list", {"threadId": tid, "limit": 1, "sortDirection": "desc"})["data"]
     if (not turns or turns[0]["id"] != target.turn or turns[0]["status"] != "completed"
-            or turns[0].get("error") or not claim()):
+            or turns[0].get("error")):
+        return "changed"
+    if (target.parent or target.relay) and queued():
+        return "queued-pending"
+    if not claim():
         return "changed"
     result = rpc.call("turn/start", {
         "threadId": tid, "input": [{"type": "text", "text": prompt, "text_elements": []}],
@@ -740,6 +787,38 @@ def surface(home, thread):
         return None
 
 
+def queue_relay(codex, target, prompt, claim):
+    rpc = AppServer(codex, False)
+    try:
+        rpc.call("initialize", {"clientInfo": {"name": "pirten_guard", "version": "1"},
+                                "capabilities": {"experimentalApi": True, "requestAttestation": False}})
+        rpc.notify("initialized", {})
+        tid = target.thread
+        turns = rpc.call("thread/turns/list", {"threadId": tid, "limit": 1, "sortDirection": "desc"})["data"]
+        if (not turns or turns[0]["id"] != target.turn or turns[0]["status"] != "completed" or turns[0].get("error")):
+            return "changed"
+        page = rpc.call("thread/queue/list", {"threadId": tid})
+        if page.get("data") != [] or page.get("nextCursor"):
+            return "queued-pending"
+        if not claim():
+            return "changed"
+        try:
+            rpc.call("thread/queue/add", {"threadId": tid, "clientUserMessageId": target.relay,
+                                          "input": [{"type": "text", "text": prompt, "text_elements": []}]})
+        except (OSError, ValueError, queue.Empty):
+            return "unconfirmed"
+        return "relay-queued"
+    finally:
+        rpc.close()
+
+
+def relay_prompt(child, prompt):
+    action = (f"用 send_input 将任务发给原子代理 {child.thread}" if child.direct else
+              f"用 collaboration.followup_task 将任务发给 {child.agent_path}（原线程 {child.thread}）")
+    return (f"【Pirten 子代理补审】{action}，等待它完成。若该子代理已不存在、正在工作或已有新任务，请跳过。"
+            f"只转交一次，不另建子代理，不代做。原样转交以下只读审查任务。\n{prompt}")
+
+
 def deliver(home, codex, file, target, prompt, claim, current):
     locks = home / "thread-writer-locks"
     lock = locks / (target.thread + ".lock")
@@ -765,13 +844,16 @@ def deliver(home, codex, file, target, prompt, claim, current):
             return "busy"
     rpc = AppServer(codex, bool(pid))
     try:
-        return direct_review(rpc, target, prompt, claim, bool(pid), file)
+        status = direct_review(rpc, target, prompt, claim, bool(pid), file)
     finally:
         if rpc.owned:
             rpc.close()
+    if target.relay and status == "owner-busy" and same_tab.codex_owner(lock):
+        return queue_relay(codex, target, prompt, claim)
+    return status
 
 
-def config(folder):
+def config(folder, home=None):
     plugins = json.loads((folder / "plugins.json").read_text(encoding="utf-8-sig"))
     for plugin in plugins["plugins"]:
         spec = plugin.get("spec", "")
@@ -785,6 +867,13 @@ def config(folder):
                 or since <= 0 or not isinstance(providers, list)
                 or not all(isinstance(x, str) and x for x in providers)):
             return
+        if home and opts.get("stopOnRejection") is not False:
+            try:
+                stop = json.loads((home / "pirten-handoff" / "stopped.json").read_text(encoding="utf8"))
+                if stop.get("at", 0) > (opts.get("resumeAfterStop") or 0):
+                    providers = []
+            except FileNotFoundError:
+                pass
         return since, set(providers), (opts.get("reviewRepo") or "").strip()
 
 
@@ -805,7 +894,8 @@ def scan(home, folder, settings, cache, now, send, active):
     for tid, file in candidates(home, since):
         try:
             stamp = version(file)
-            if stamp == cache.get(tid) or now - stamp[1] // 1000000 < IDLE or now < cache.get(("retry", tid), 0):
+            delay = CHILD_IDLE if tid in children else IDLE
+            if stamp == cache.get(tid) or now - stamp[1] // 1000000 < delay or now < cache.get(("retry", tid), 0):
                 continue
             # A saved observation can never authorize a send. Verify the live
             # history with the latest successful provider, including reroutes.
@@ -817,11 +907,11 @@ def scan(home, folder, settings, cache, now, send, active):
             if not target:
                 # Magpie can append usage after the rollout has stopped changing.
                 continue
-            if (target.provider not in providers or target.finished < since
-                    or not target.needs_review or not target.direct):
+            if (target.provider not in providers or target.finished < since or not target.needs_review
+                    or (not target.direct and not re.fullmatch(r"/root(?:/[\w.-]+)+", target.agent_path or ""))):
                 cache[tid] = stamp
                 continue
-            if now - target.finished < IDLE:
+            if now - target.finished < delay:
                 continue
             if target.parent or tid in children:
                 child = children.get(tid, {})
@@ -838,24 +928,50 @@ def scan(home, folder, settings, cache, now, send, active):
                     updates[tid] = "invalid-repo"
                 continue
 
+            relay = None
+
             def current():
-                return (active() and file.is_file() and version(file) == stamp
-                        and (tid, file) in candidates(home, since))
+                if not active() or not file.is_file() or version(file) != stamp:
+                    return False
+                live = dict(candidates(home, since))
+                if relay and (live.get(target.session) != relay[0] or version(relay[0]) != relay[1]):
+                    return False
+                return live.get(tid) == file and active()
 
             def submit(t, prompt, claim):
-                return send(file, t, prompt, claim, current)
+                nonlocal relay
+                if t.direct:
+                    result = send(file, t, prompt, claim, current)
+                    if not t.parent or result != "owner-busy":
+                        return result
+                root_file = dict(candidates(home, since)).get(t.session)
+                if not root_file:
+                    return "owner-busy" if t.direct else "parent-waiting"
+                relay = root_file, version(root_file)
+                owner = summarize(records(root_file), t.session, index, home=home)
+                if (not owner or owner.parent or owner.finished < since or owner.provider not in providers
+                        or now - max(relay[1][1] // 1000000, owner.finished) < CHILD_IDLE):
+                    return "parent-waiting"
+                if not current():
+                    return "changed"
+                owner = replace(owner, cli=False, relay=f"pirten-review-{tid}-{target.turn}")
+                result = send(root_file, owner, relay_prompt(t, prompt), claim, current)
+                return "relayed" if result == "submitted" else result
 
             if not current():
                 continue
             status = assign(target, repo, ledger, current, submit)
             if target.parent:
                 updates[tid] = status
-            if status in ("submitted", "already-sent", "unconfirmed"):
+            dispatched = status in ("submitted", "relayed", "relay-queued", "unconfirmed")
+            if dispatched or status == "already-sent":
                 cache[tid] = stamp
+            elif target.parent:
+                cache["retry", tid] = now + CHILD_IDLE
             elif status in ("no-commit", "owner-required", "owner-busy", "queued-pending"):
                 cache["retry", tid] = now + RETRY
             log(tid, status)
-            sent += status in ("submitted", "unconfirmed")
+            sent += dispatched
             if sent >= PER_PASS:
                 break
         except (OSError, ImportError, EOFError, ValueError, KeyError, TypeError, AttributeError, queue.Empty,
@@ -882,13 +998,13 @@ def main():
     # independent scheduler behind. Re-read the saved switch before writing.
     for line in sys.stdin:
         try:
-            settings = config(folder)
+            settings = config(folder, home)
             if not settings or line.strip() != str(settings[0]):
                 print("stopped", flush=True)
                 return
             now = int(time.time() * 1000)
             if codex:
-                scan(home, folder, settings, cache, now, send, lambda: config(folder) == settings)
+                scan(home, folder, settings, cache, now, send, lambda: config(folder, home) == settings)
             else:
                 track_children(home, folder, settings, cache, now)
         except (OSError, ValueError, TypeError, KeyError, sqlite3.Error) as exc:

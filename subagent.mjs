@@ -1,6 +1,5 @@
-// Continue subagents that a supplier rejected. Codex accepts no input for a
-// subagent thread, so one visible message is queued on the root conversation,
-// or on the thread that continued it, and that agent starts new subagents.
+// A rejected child may have exhausted its context. Ask the root or its
+// successor to delegate the interrupted task to a fresh child.
 // No keyboard input. A plugin-owned background continuation may reopen its
 // own queue after its standalone server exits.
 import { createReadStream } from 'node:fs'
@@ -71,14 +70,16 @@ async function ownMeta(file) {
 // first and may be a parent's.
 async function scan(home, file) {
   const seen = {meta: await ownMeta(file), spawns: [], users: [], progress: [], files: new Set(), replies: 0}
+  const replies = new Set()
   for await (const line of threadLines(home, file)) {
     let record
     try { record = JSON.parse(line) } catch { continue }
     const item = record.payload
     const at = Date.parse(record.timestamp)
     if (record.type === 'turn_context') seen.turn = item
-    else if (record.type === 'token_usage_record') seen.replies++
-    else if (record.type === 'event_msg') {
+    else if (record.type === 'token_usage_record') {
+      if (item.thread_id === seen.meta?.id && item.response_id) replies.add(item.response_id)
+    } else if (record.type === 'event_msg') {
       if (item.type === 'thread_settings_applied' && item.thread_id === seen.meta?.id) seen.applied = item.thread_settings
       if (item.type === 'task_started') {
         seen.running = item.turn_id
@@ -123,6 +124,7 @@ async function scan(home, file) {
       }
     }
   }
+  seen.replies = replies.size
   return seen
 }
 
@@ -523,10 +525,15 @@ async function skip(home, record, root, all) {
   const child = await open(home, record.child)
   if (child && (child.running || child.end?.at !== record.stoppedAt)) return 'parent-handled'
   // Bound a chain of replacements that keep failing until the user speaks again.
-  const spoke = Math.max(0, ...root.users.filter(user => !childNotice.test(user.text)).map(user => user.at))
+  const spoke = Math.max(0, ...root.users.filter(user => !childNotice.test(user.text) &&
+    !user.text.startsWith('【Pirten 子代理补审】')).map(user => user.at))
   const sent = all.filter(other => other.root === record.root && other.notified > spoke)
   if (!sent.some(other => record.spawnedAt > other.notified)) return
-  if (record.replies < 3) return 'subagent-early-limit'
+  // Genuine limits after progress can recur on long tasks. Bound repeated
+  // immediate refusals even if the supplier labels them as a limit.
+  const limit = record.trigger === 'turn' || record.trigger === 'context'
+  if (limit && record.replies >= 3) return
+  if (!limit && record.replies < 3) return 'subagent-early-limit'
   if (new Set(sent.map(other => other.clientId)).size >= 3) return 'subagent-loop-guard'
 }
 
@@ -679,26 +686,41 @@ const opened = new Map()
 const looked = new Map()
 const sentAs = (home, record) => [home, record.clientId, record.notified].join(' ')
 
-// A standalone handoff server exits just after its turn. A child notice
-// queued a few seconds later would otherwise wait for a window forever.
-// Only wake our own unattended successor, for exactly the outstanding item.
-async function wakeSuccessor(home, thread, seen, list, options) {
+// A message added from another process can stay queued indefinitely on an
+// idle app-server. Start only the exact notice on the existing owner.
+async function wakeParent(home, thread, seen, list, options, commands) {
   const turn = seen.turn
-  if (!options.wake || seen.meta?.originator !== 'pirten_guard' || seen.meta.id !== thread ||
-      seen.running || seen.aborted || !seen.end || seen.end.error || seen.end.turn !== turn?.turn_id ||
-      turn?.approval_policy !== 'never' || !turn.cwd || !isModelRoute(turn.model) ||
-      !await threadSurface(home, seen.meta, thread, !!options.mac) || await writerLock(home, thread, options.mac) === 'held') return
-  const last = seen.users.at(-1)?.text
-  if (!handoffTag.test(last) && !childNotice.test(last) && !/^【Pirten (?:接续恢复|原会话补充)】/.test(last)) return
-  const beforeResume = async app => {
+  if (seen.meta?.id !== thread || seen.running || seen.aborted || !seen.end || seen.end.error ||
+      !turn?.turn_id || seen.end.turn !== turn.turn_id || !turn.cwd || !isModelRoute(turn.model) ||
+      !await threadSurface(home, seen.meta, thread, !!options.mac)) return
+  async function pendingNotice(app) {
     const entries = await queue(app, thread)
     if (entries.length !== 1 || entries[0].clientUserMessageId !== list[0].clientId ||
-        !list.every(record => about(entries[0], record))) return false
+        !list.every(record => about(entries[0], record))) return
     const reply = await app.call('thread/turns/list', {threadId: thread, limit: 1, sortDirection: 'desc'})
     const latest = reply.data[0]
-    return latest?.id === turn.turn_id && latest.status === 'completed' && !latest.error &&
-      !options.signal?.aborted && await options.allowed() && await writerLock(home, thread, options.mac) !== 'held'
+    if (latest?.id === turn.turn_id && latest.status === 'completed' && !latest.error &&
+        !options.signal?.aborted && await options.allowed()) return entries[0]
   }
+  if (await writerLock(home, thread, options.mac) === 'held') {
+    // Mac 由持锁客户端消费队列。只在 Windows 上尝试共享控制通道。
+    if (options.mac) return
+    const proxy = (command, env) => options.start(command, env, 10_000, true)
+    return server(commands, home, async app => {
+      const {thread: owner} = await app.call('thread/read', {threadId: thread})
+      if (owner?.id !== thread || owner.status?.type !== 'idle' || owner.canAcceptDirectInput !== true ||
+          owner.modelProvider !== 'magpie' || owner.model !== turn.model || owner.parentThreadId) return false
+      const entry = await pendingNotice(app)
+      if (!entry?.id) return false
+      await app.call('thread/queue/start', {threadId: thread, queuedSubmissionId: entry.id})
+      return true
+    }, proxy)
+  }
+  // Only reopen our own unattended successor when its writer has exited.
+  if (!options.wake || seen.meta.originator !== 'pirten_guard' || turn.approval_policy !== 'never') return
+  const last = seen.users.at(-1)?.text
+  if (!handoffTag.test(last) && !childNotice.test(last) && !/^【Pirten (?:接续恢复|原会话补充)】/.test(last)) return
+  const beforeResume = async app => Boolean(await pendingNotice(app)) && await writerLock(home, thread, options.mac) !== 'held'
   return options.wake(home, {thread, cwd: turn.cwd, turn: {...turn, applied: seen.applied}, beforeResume})
 }
 
@@ -729,7 +751,7 @@ async function follow(home, thread, list, options, justSent) {
   // Codex does not run its queue after a stopped turn, so there is nothing to
   // open until the user sends a message there.
   if (!await delivered() && !seen.aborted) {
-    if (await wakeSuccessor(home, thread, seen, waiting, options).catch(() => false)) {
+    if (await wakeParent(home, thread, seen, waiting, options, commands).catch(() => false)) {
       await poll(10)
     } else if (options.deliveryMode !== 'background' && surface === 'desktop' &&
         (justSent || await writerLock(home, thread, options.mac) !== 'held')) {

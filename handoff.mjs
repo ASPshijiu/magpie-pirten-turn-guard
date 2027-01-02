@@ -419,7 +419,7 @@ function clip(text, max) {
 // Codex can write settings bookkeeping right after the failed turn. It is not activity.
 const bookkeeping = new Set(['thread_settings_applied', 'token_count', 'thread_name_updated'])
 // The idle review this plugin sends is not a requirement of the user's.
-const idleReviewPrompt = /^review [0-9a-f]{40}(?:[0-9a-f]{24})?，仓库「/
+const idleReviewPrompt = /^(?:review [0-9a-f]{40}(?:[0-9a-f]{24})?，仓库「|【Pirten 子代理补审】)/
 // Windows paths compare without case.
 export const samePath = (a, b) => process.platform === 'win32'
   ? path.resolve(a || '').toLowerCase() === path.resolve(b || '').toLowerCase()
