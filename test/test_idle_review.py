@@ -364,7 +364,7 @@ class IdleReview(unittest.TestCase):
             t = analyze(tid, events, usage + usage)
             self.assertEqual((t.replies, t.questions, t.needs_review), counts)
         self.assertTrue(analyze(CHILD, *history(CHILD, 16, 2, False)).needs_review)
-        self.assertTrue(analyze(CHILD, *history(CHILD, 100, 1)).needs_review)
+        self.assertFalse(analyze(CHILD, *history(CHILD, 100, 1)).needs_review)
 
     def test_mismatches_and_incomplete_turns_never_dispatch(self):
         events, usage = history(CHILD)
@@ -604,14 +604,14 @@ class IdleReview(unittest.TestCase):
             review.direct_review(rpc, target, "review", Mock(), False, file)
 
     def test_shortfall_near_the_call_limit_is_not_reported_complete(self):
-        for model, cap in (("gpt-6.3-astra", 130), ("Gemini-3-pro", 140), (None, 130)):
-            for replies, questions, status in ((100, 1, "due"), (cap - 10, 1, "due"), (cap - 9, 1, "near-limit"),
+        for model, cap in (("gpt-6.3-astra", 130), ("Gemini-3-pro", 100), ("other-model", 100), (None, 100)):
+            for replies, questions, status in ((cap - 10, 1, "due"), (cap - 9, 1, "near-limit"),
                                                (cap - 1, 1, "near-limit"), (cap - 9, 2, "complete"), (cap, 1, "limit")):
                 events, usage = history(CHILD, replies, questions)
                 target = analyze(CHILD, events, [dict(row, model=model) for row in usage])
                 self.assertEqual(review.review_status(target, {"state": "completed"}, self.settings, TIME + review.IDLE),
                                  status, (model, replies))
-        self.add(CHILD, n=121)
+        self.add(CHILD, n=91)
         self.run_scan()
         self.assertEqual(self.tracked()[CHILD]["review"], "near-limit")
         self.assertFalse(self.sent)

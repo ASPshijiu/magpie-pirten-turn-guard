@@ -51,7 +51,7 @@ export function indexResponse(index, row) {
       !isLocalCodexUsage(row, {includeGuard: true}) || row.ep?.split(' → ')[0] !== '/v1/responses') return
   // A group route can hide the model. Use the served model when available.
   const model = row.req || row.provider + '/' + row.model
-  const replyLimit = /(?:^|[/._-])gemini(?:[\d._-]|$)/i.test(row.model || model) ? 140 : 130
+  const replyLimit = /(?:^|\/)gpt(?:[\d._-]|$)/i.test(row.model || model) ? 130 : 100
   const entry = {session: row.session, model, replyLimit,
     provider: row.provider, tools: Boolean(row.up_parts?.tools)}
   const id = row.response_id

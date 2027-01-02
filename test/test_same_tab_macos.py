@@ -344,7 +344,6 @@ class MacOSTerminalReplay(unittest.TestCase):
 
     def test_current_limit_messages(self):
         for message in ("当前会话已达 130 轮上限，建议整理交接摘要后在新会话中继续。",
-                        "当前会话已达 140 轮上限，请在新会话中继续。",
                         "本会话累计调用已达 140 次上限，跨日不清零，重发也可能计次。请新开会话继续",
                         "当前会话已达 140 次调用上限，请新开会话继续。",
                         "当前会话输入上下文已接近 400 k 上限，请直接新开一个会话继续。",
@@ -362,7 +361,8 @@ class MacOSTerminalReplay(unittest.TestCase):
             self.assertEqual(tab.composer_status(frame, MODEL, check_error=True), 0)
 
     def test_limit_requires_handoff_advice(self):
-        for message in ("当前会话已达 111 轮，建议在新会话中继续。", "当前会话已达 130 轮上限，请稍后重试",
+        for message in ("当前会话已达 140 轮上限，请在新会话中继续。",
+                        "当前会话已达 111 轮，建议在新会话中继续。", "当前会话已达 130 轮上限，请稍后重试",
                         "当前会话已达80轮上限，请稍后重试", "当前会话已达80轮上限，等待用户确认",
                         "建议整理交接摘要后在新会话中继续。"):
             frame = (2, [message, "", EMPTY], ["", MODEL, "  ? for shortcuts"])

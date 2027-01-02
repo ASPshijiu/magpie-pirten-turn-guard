@@ -429,7 +429,7 @@ test('Dec 30 23:05 loss of the writer diagnostic continues by id without typing 
 function sampleLabel(row) {
   const text = row.err || ''
   if (/敏感违规内容|脱敏代理用占位符/.test(text)) return 'explicit supplier stop'
-  if (/(?:(?:80|100|130|140)\s*轮|(?:95|100|140)\s*次(?:调用)?)\s*上限/.test(text)) return 'turn or call limit'
+  if (/(?:(?:80|100|130)\s*轮|(?:95|100|140)\s*次(?:调用)?)\s*上限/.test(text)) return 'turn or call limit'
   if (/(?:(?:250|400)\s*K|1\s*M)\s*上限/i.test(text)) return 'input limit'
   if (/历史上下文引用无效/.test(text)) return 'invalid history reference'
   return 'other upstream 400'

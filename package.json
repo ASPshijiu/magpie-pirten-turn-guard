@@ -1,6 +1,6 @@
 {
   "name": "magpie-pirten-turn-guard",
-  "version": "1.17.2",
+  "version": "1.17.3",
   "private": true,
   "license": "MIT",
   "type": "module",
@@ -61,8 +61,8 @@
   "magpie": {
     "name": "Pirten百轮守护",
     "summary": {
-      "zh": "GPT 实验上限 130 轮 / 140 次调用 / 400K 输入，Gemini 140 轮 / 140 次调用 / 1M 输入。上游返回 HTTP 400 且 Codex 同轮失败后自动接续。",
-      "en": "Continue after an upstream HTTP 400 ends a Codex turn. GPT (experimental) 130 replies / 140 calls / 400K input, Gemini 140 replies / 140 calls / 1M input."
+      "zh": "GPT 实验上限 130 轮 / 140 次调用 / 400K 输入。上游返回 HTTP 400 且 Codex 同轮失败后自动接续。",
+      "en": "Continue after an upstream HTTP 400 ends a Codex turn. GPT (experimental) 130 replies / 140 calls / 400K input."
     },
     "hooks": "./pirten.hooks.mjs",
     "middleware": "./privacy.middleware.mjs",
@@ -126,7 +126,7 @@
         "zh": "Pirten百轮守护",
         "zh-TW": "Pirten百輪守護"
       },
-      "file": "page/providers.html"
+      "file": "page/index.html"
     }
   },
   "scripts": {

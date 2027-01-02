@@ -164,7 +164,7 @@ test('a native review requires an idle writable thread and restores only that co
   assert.deepEqual(restored, {threadId:id, ...target.permissions})
 })
 
-for (const [upstream, cap] of [['gpt-6.3-astra',130], ['Gemini-3-pro',140], [undefined,130]])
+for (const [upstream, cap] of [['gpt-6.3-astra',130], ['Gemini-3-pro',100], ['other-model',100], [undefined,100]])
 test('idle review reserves ten replies for ' + (upstream || 'an unknown route'), async t => {
   const home = await repo(t)
   const pathRoot = path.join(home, 'sessions')
@@ -175,7 +175,7 @@ test('idle review reserves ten replies for ' + (upstream || 'an unknown route'),
   await writeFile(log, lines(Array.from({length:cap}, (_,i) => ({...usage(i+1),model:upstream}))))
   const lookup = async () => [{id, rollout_path:file, updated_at_ms:time, thread_source:'subagent', source:JSON.stringify(source)}]
   for (const [count, status] of [
-    [100,'due'],[cap-10,'due'],[cap-9,'near-limit'],[cap-1,'near-limit'],[cap,'limit']
+    [cap-10,'due'],[cap-9,'near-limit'],[cap-1,'near-limit'],[cap,'limit']
   ]) {
     await writeFile(file, lines([...events.slice(0,-1), ...Array.from({length:count-2}, (_,i) => token(i+3)), events.at(-1)]))
     await utimes(file, new Date(time), new Date(time))

@@ -168,7 +168,6 @@
             </div>
             <label>包含压缩失败<input id="includeCompaction" type="checkbox" role="switch" checked></label>
             <small>GPT 实验上限为 130 轮 / 140 次调用 / 400K 输入。</small>
-            <small>Gemini 上限为 140 轮 / 140 次调用 / 1M 输入。</small>
             <h3>交接摘要</h3>
             <div class="sizes">
               <label>主会话提问<input id="userMessages" type="number" min="1" max="100" value="24"></label>
@@ -232,7 +231,7 @@
         </div>
         <details>
           <summary>空闲审查什么时候停止？</summary>
-          <p>每个子代理单独检查 2 次有效提问和 15 次助手回复，还会检查工具定义和实际工具调用与返回。全部满足时停止补审。为审查预留 10 次回复，GPT 回复超过 120 次、Gemini 超过 130 次时也会停止补审。每轮最多分派 3 个审查。</p>
+          <p>每个子代理单独检查 2 次有效提问和 15 次助手回复，还会检查工具定义和实际工具调用与返回。全部满足时停止补审。GPT 回复超过 120 次、其他模型回复超过 90 次时也会停止补审。每轮最多分派 3 个审查。</p>
           <p>每条提交只派一次。每次审查正常完成后重新计时。</p>
         </details>
       </section>

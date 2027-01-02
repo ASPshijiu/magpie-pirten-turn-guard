@@ -54,10 +54,10 @@ async function fixture(t, model = request.model) {
   return {home, file, log, turn}
 }
 
-test('main and child errors recognize GPT, Gemini and legacy session limits', () => {
+test('main and child errors recognize GPT and legacy session limits', () => {
   for (const text of ['本会话累计调用已达 95 次上限', '单会话助手轮数已达 80 轮上限', '累计调用达到95次上限',
     '当前会话已达 100 轮上限', '本会话累计调用已达100次上限',
-    '当前会话已达 130 轮上限', '单会话助手轮数已达到130轮上限', '当前会话已达140轮上限',
+    '当前会话已达 130 轮上限', '单会话助手轮数已达到130轮上限',
     '本会话累计调用已达 140 次上限', '累计调用次数达到140次上限', '当前会话已达 140 次调用上限']) {
     const err = text + '，跨日不清零，重发也可能计次。请新开会话继续'
     assert.equal(limitType(err), 'turn')
@@ -82,7 +82,7 @@ test('main and child errors recognize GPT, Gemini and legacy session limits', ()
     assert.equal(childCandidate(warning, +time, 'pirten'), undefined)
   }
   for (const text of ['累计调用已达80次上限', '当前会话已达95轮上限', '95 次调用', 'HTTP 400',
-    '本会话累计调用已达 130 次上限', '当前会话已达 111 轮上限', '本会话累计调用已达 119 次上限',
+    '当前会话已达 140 轮上限，请在新会话中继续。', '本会话累计调用已达 130 次上限', '当前会话已达 111 轮上限', '本会话累计调用已达 119 次上限',
     '当前会话输入上下文已达 340K 上限', '当前会话已达 111 轮，接近 130 轮上限，请在新会话中继续。']) {
     assert.equal(limitType(text), undefined)
   }

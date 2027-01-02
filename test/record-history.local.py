@@ -65,7 +65,7 @@ def classify(status, error):
     ):
         if pattern in error:
             return label
-    if re.search(r"(?:(?:80|100|130|140)\s*轮|(?:95|100|140)\s*次(?:调用)?)\s*上限", error):
+    if re.search(r"(?:(?:80|100|130)\s*轮|(?:95|100|140)\s*次(?:调用)?)\s*上限", error):
         return "turn_limit"
     if re.search(r"(?:(?:250|400)\s*K|1\s*M)\s*上限", error, re.I):
         return "context_limit"

@@ -34,8 +34,8 @@ test('desktop archive is opt-in on both platforms', async () => {
 
 test('the desktop sidebar can still load either cached entry after a plugin upgrade', async () => {
   const pkg = JSON.parse(await read('package.json'))
-  // v1.17.1 used index.html. Change the entry URL to replace its cached frame.
-  assert.equal(pkg.magpie.page.file, 'page/providers.html')
+  // v1.17.2 used providers.html. Change the entry URL to replace its cached frame.
+  assert.equal(pkg.magpie.page.file, 'page/index.html')
   const html = await read(pkg.magpie.page.file)
   assert.equal(pkg.magpie.options.queueHandoff, undefined)
   assert.equal(pkg.magpie.options.askBranch, false)
@@ -45,12 +45,13 @@ test('the desktop sidebar can still load either cached entry after a plugin upgr
   assert.match(html, /自动接续主会话和子代理/)
   for (const text of [html, pkg.magpie.summary.zh, await read('README.md')]) {
     assert.match(text, /GPT.*130 轮.*140 次调用.*400K/)
-    assert.match(text, /Gemini.*140 轮.*140 次调用.*1M/)
+    assert.doesNotMatch(text, /Gemini|140 轮/i)
     assert.doesNotMatch(text, /预警|加分|凑轮|340K|111 轮|119 次调用/)
   }
-  assert.match(html, /GPT.*120 次.*Gemini.*130 次/)
-  assert.match(pkg.magpie.summary.en, /GPT.*130 replies.*140 calls.*400K.*Gemini.*140 replies.*140 calls.*1M/)
-  assert.doesNotMatch(html, /70 轮|100 轮|250K|超过 90 次/)
+  assert.match(html, /GPT.*120 次.*其他.*90 次/)
+  assert.match(pkg.magpie.summary.en, /GPT.*130 replies.*140 calls.*400K/)
+  assert.doesNotMatch(pkg.magpie.summary.en, /Gemini|140 replies/i)
+  assert.doesNotMatch(html, /70 轮|100 轮|250K/)
   assert.doesNotMatch(html, /preemptEnabled|preemptRounds|preemptCalls/)
   assert.ok(!pkg.files.includes('preempt.mjs'))
   assert.equal(pkg.magpie.options.preemptEnabled, undefined)

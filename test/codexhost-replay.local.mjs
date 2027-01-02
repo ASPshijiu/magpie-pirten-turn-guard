@@ -20,7 +20,7 @@ test('local CodexHost limit failures qualify only at the failed turn', async t =
     const refusal = r.kind === 'compact' && r.err?.includes('本站不支持上下文压缩，请直接新开一个会话继续')
     if (r.provider !== 'pirten' || r.agent !== 'codex' || r.status !== 400 ||
         r.ep !== '/backend-api/codex/responses' ||
-        (!refusal && (r.kind || !/(?:(?:80|100|130|140)\s*轮|(?:95|100|140)\s*次(?:调用)?|(?:250|400)\s*K|1\s*M)\s*上限/i.test(r.err)))) continue
+        (!refusal && (r.kind || !/(?:(?:80|100|130)\s*轮|(?:95|100|140)\s*次(?:调用)?|(?:250|400)\s*K|1\s*M)\s*上限/i.test(r.err)))) continue
     const ended = Date.parse(r.t)+r.ms
     const request = candidate(r,ended,'pirten','codexhost')
     assert.ok(request,'unrecognized usage event')
