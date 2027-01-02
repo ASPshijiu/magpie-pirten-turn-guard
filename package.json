@@ -60,13 +60,14 @@
     "page/history.js",
     "group.mjs",
     "monitor.mjs",
-    "orca.mjs"
+    "orca.mjs",
+    "windows-archive.mjs"
   ],
   "magpie": {
     "name": "Pirten百轮守护 · CodexHost",
     "summary": {
-      "zh": "支持 100 轮 / 100 次调用和上下文上限。上游拦截且同一轮失败后接续，Mac 另支持 Orca 聊天、CodexHost 群聊、归档和 Belay。",
-      "en": "Continue failed Codex turns after upstream HTTP 400 errors, including 100 replies or 100 calls. Supports Orca chats, CodexHost groups, archiving and Belay on Mac."
+      "zh": "GPT 实验上限 130 轮 / 140 次调用 / 400K 输入。上游返回 HTTP 400 且 Codex 同轮失败后自动接续。Mac 支持 CodexHost 群聊、Orca 和 Belay。",
+      "en": "Continue after an upstream HTTP 400 ends a Codex turn. GPT (experimental) 130 replies / 140 calls / 400K input."
     },
     "hooks": "./pirten.hooks.mjs",
     "middleware": "./privacy.middleware.mjs",
@@ -135,7 +136,7 @@
         "zh": "Pirten百轮守护 · CodexHost",
         "zh-TW": "Pirten百輪守護 · CodexHost"
       },
-      "file": "page/providers.html"
+      "file": "page/index.html"
     }
   },
   "scripts": {
@@ -150,7 +151,7 @@
     "test:idle-history": "python3 -B test/idle-history.local.py",
     "test:terminal:macos": "python3 -B test/test_same_tab_macos.py"
   },
-  "upstreamVersion": "1.16.1",
+  "upstreamVersion": "1.17.3",
   "license": "MIT",
   "bin": {
     "codex-guard": "./bin/codex-guard"

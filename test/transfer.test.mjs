@@ -9,6 +9,7 @@ import path from 'node:path'
 import { branchPrompt, candidate, cleanupReadBrief, handoffError, limitType, promptFor, readHandoff } from '../handoff.mjs'
 import { followUsage, handoffDelay, rescan } from '../pirten.hooks.mjs'
 import { childCandidate } from '../subagent.mjs'
+import { continuation } from '../config.mjs'
 import { isStopped } from '../stop.mjs'
 import { helperResult, launchHandoff, launchPending, recoverFocus, recoverWaiting, transfer, withdrawPending } from '../launch.mjs'
 
@@ -53,9 +54,11 @@ async function fixture(t, model = request.model) {
   return {home, file, log, turn}
 }
 
-test('100 replies and 100 calls are limits for main and child errors, including legacy 80/95 records', () => {
+test('main and child errors recognize GPT and legacy session limits', () => {
   for (const text of ['本会话累计调用已达 95 次上限', '单会话助手轮数已达 80 轮上限', '累计调用达到95次上限',
-    '当前会话已达 100 轮上限', '本会话累计调用已达100次上限']) {
+    '当前会话已达 100 轮上限', '本会话累计调用已达100次上限',
+    '当前会话已达 130 轮上限', '单会话助手轮数已达到130轮上限',
+    '本会话累计调用已达 140 次上限', '累计调用次数达到140次上限', '当前会话已达 140 次调用上限']) {
     const err = text + '，跨日不清零，重发也可能计次。请新开会话继续'
     assert.equal(limitType(err), 'turn')
     assert.equal(handoffError(err), true)
@@ -63,6 +66,10 @@ test('100 replies and 100 calls are limits for main and child errors, including 
     assert.equal(childCandidate({...row,kind:'collab_spawn',err}, +time, 'pirten').trigger, 'turn')
   }
   for (const err of ['当前会话上下文已接近 250K 上限，请直接新开一个会话继续',
+    '当前会话上下文已接近 400K 上限，请直接新开一个会话继续',
+    '当前会话上下文已达到或接近 250K 上限，请新开会话继续。',
+    '当前会话上下文已达到或接近 400K 上限，请新开会话继续。',
+    '单次输入上下文已达到 400 k 上限，建议整理交接摘要后在新会话中继续。',
     'Gemini 输入上下文已达到 1 M 上限，建议在新会话中继续。']) {
     assert.equal(limitType(err), 'context')
     assert.equal(handoffError(err), true)
@@ -70,11 +77,13 @@ test('100 replies and 100 calls are limits for main and child errors, including 
     assert.equal(childCandidate({...row,kind:'collab_spawn',err}, +time, 'pirten').trigger, 'context')
   }
   for (const kind of [undefined,'collab_spawn']) {
-    const warning = {...row,kind,status:200,upstream_status:200,err:'本会话累计调用已达 70 次，建议交接'}
+    const warning = {...row,kind,status:200,upstream_status:200,err:'已达 111 轮 / 119 次调用 / 340K 输入，建议交接'}
     assert.equal(candidate(warning, +time, 'pirten'), undefined)
     assert.equal(childCandidate(warning, +time, 'pirten'), undefined)
   }
-  for (const text of ['累计调用已达80次上限', '当前会话已达95轮上限', '95 次调用', 'HTTP 400']) {
+  for (const text of ['累计调用已达80次上限', '当前会话已达95轮上限', '95 次调用', 'HTTP 400',
+    '当前会话已达 140 轮上限，请在新会话中继续。', '本会话累计调用已达 130 次上限', '当前会话已达 111 轮上限', '本会话累计调用已达 119 次上限',
+    '当前会话输入上下文已达 340K 上限', '当前会话已达 111 轮，接近 130 轮上限，请在新会话中继续。']) {
     assert.equal(limitType(text), undefined)
   }
 })
@@ -415,7 +424,13 @@ test('Upgrading mid-chain removes copied references and injected rules even afte
   }), 'launched')
 })
 
-test('limits continue immediately while repeated ordinary errors stop an unattended chain', async t => {
+for (const [trigger, message] of [
+  ['turn', '当前会话已达 130 轮上限，请新开会话继续。'],
+  ['turn', '本会话累计调用已达 140 次上限，请新开会话继续。'],
+  ['context', '当前会话上下文已达到或接近 400K 上限，请新开会话继续。'],
+  ['context', '当前会话上下文已接近 1M 上限，请新开会话继续。']
+])
+test('only enabled limits continue immediately after handoff: ' + message, async t => {
   const {home, file, log} = await fixture(t)
   let saved
   await transfer(home, request, (turn, brief, path) => { saved = path })
@@ -430,8 +445,10 @@ test('limits continue immediately while repeated ordinary errors stop an unatten
   assert.equal(await transfer(home, {...incoming, stopOnRejection:false}, () => assert.fail('loop')), 'early-limit')
   assert.equal(await isStopped(home), false)
   await assert.rejects(readFile(path.join(home, 'pirten-handoff', reader, 'brief.json')), {code:'ENOENT'})
-  await writeFile(file.replace(id, reader), start + ended(limit))
-  assert.equal(await transfer(home, incoming, () => 'launched'), 'launched')
+  await writeFile(file.replace(id, reader), start + ended(message))
+  const filtered = triggers => ({...incoming, preferences:continuation({triggers})})
+  assert.equal(await transfer(home, filtered(['other']), () => assert.fail('wrong category')), 'out-of-scope')
+  assert.equal(await transfer(home, filtered([trigger]), () => 'launched'), 'launched')
 })
 
 test('a branch question without an automatic handoff remains a user requirement', async t => {

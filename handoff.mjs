@@ -1,4 +1,4 @@
-import { createReadStream } from 'node:fs'
+import { createReadStream, existsSync } from 'node:fs'
 import { createHash } from 'node:crypto'
 import { lstat, open as openFile, readFile, readdir, stat, unlink, writeFile } from 'node:fs/promises'
 import { createInterface } from 'node:readline'
@@ -10,11 +10,12 @@ import { continuation, defaultPrompt, renderTemplate } from './config.mjs'
 
 export const sessionId = /^[a-f0-9]{8}-[a-f0-9]{4}-7[a-f0-9]{3}-[a-f0-9]{4}-[a-f0-9]{12}$/i
 // Mac 客户端和终端还要核对新会话或交接提醒。仅有轮数、预警、重试提示均不足以切换。
-const sessionLimit = /(?:(?:(?:本|当前|单)会话)?累计调用(?:次数)?\s*(?:已达到?|达到)?\s*(?:95|100)\s*次|(?:本|当前|单)会话\s*(?:助手轮数)?\s*(?:已达到?|达到)?\s*(?:80|100)\s*轮|当前会话已达\s*(?:95|100)\s*次)\s*上限/
+// GPT 130 轮、140 次调用。保留此前的上限以兼容旧记录和实验回调。
+const sessionLimit = /(?:(?:累计调用(?:次数)?\s*(?:已达到?|达到)?|当前会话已达到?)\s*(?:95|100|140)\s*次(?:调用)?|(?:本|当前|单)会话\s*(?:助手轮数)?\s*(?:已达到?|达到)?\s*(?:80|100|130)\s*轮)\s*上限/
 const handoffAdvice = /(?:请|建议|可(?:以)?)\s*(?:直接)?(?:(?:整理|生成|保存|完成|使用)?交接(?:摘要|文档|模板)?(?:后|并)?[，,、]?\s*)?(?:新开|新建|在新|到新|开启新)(?:一个)?(?:会话|对话)(?:中|里)?(?:继续|接续|续接)/
 const callLimitError = new RegExp(sessionLimit.source +
   /[，,。.]\s*(?:跨日不清零[，,]\s*重发也可能计次[。.]\s*)?/.source + handoffAdvice.source)
-const contextLimit = /(?:输入)?上下文(?:已接近|已达到?|达到)\s*(?:250\s*K|1\s*M)\s*上限/i
+const contextLimit = /(?:输入)?上下文(?:已接近|已达到或接近|已达到?|达到)\s*(?:(?:250|400)\s*K|1\s*M)\s*上限/i
 const contextLimitError = new RegExp(contextLimit.source + /[，,。.]\s*/.source + handoffAdvice.source, 'i')
 const compactRefusal = /本站不支持上下文压缩[，,]\s*请直接新开一个会话继续/
 export const matchesMacLimit = text => callLimitError.test(text) || contextLimitError.test(text)
@@ -56,6 +57,7 @@ export function sessionSurface(meta, id, mac = false) {
   if (meta.originator === 'pirten_guard') return 'successor'
 }
 
+export const archiveDirectory = home => path.join(home, 'pirten-handoff', 'windows-archives')
 export const surfaceFile = (home, thread) => path.join(home, 'pirten-handoff', 'successors', thread + '.json')
 
 export async function threadSurface(home, meta, id, mac = false) {
@@ -301,11 +303,19 @@ export async function* threadLines(home, file) {
   for (const segment of await historyChain(home, file) || [{file}]) yield* linesOf(segment)
 }
 
-// Read archived or compressed histories only for the human viewer. These
-// records must never become candidates for an active handoff.
-export async function dialogue(home, id) {
+// The read-only viewer and offline tests can follow archived or compressed
+// histories. Never use this lookup to select an active handoff.
+export async function historyFile(home, id, {base = false} = {}) {
   if (!sessionId.test(id)) throw new Error('invalid-thread')
-  const file = await findRollout(home, id) || await findBase(home, id)
+  if (!base) {
+    const current = await findRollout(home, id)
+    if (current) return current
+  }
+  return findBase(home, id)
+}
+
+export async function dialogue(home, id) {
+  const file = await historyFile(home, id)
   if (!file) return {messages: [], status: 'missing'}
   const meta = await sessionMeta({file})
   if (!sessionSurface(meta, id, true) && !matchesSession(meta, id, 'codexhost') && !matchesSession(meta, id, 'belay')) {
@@ -565,7 +575,13 @@ export async function cleanupReadBrief(home, reader, target, onReceipt, orcaWith
         }
         if (brief.groupHandoff && (target!=='codexhost' || prompt!==briefPrompt(brief,saved) || !turn || turn!==promptTurn ||
             p?.turn_id!==turn || p.thread_id!==reader)) return 'waiting'
+        // A desktop archive ticket also binds the exact prompt (including custom
+        // templates) to a reply after the complete read, in the receiving turn.
+        const confirmed = !target && meta.originator === 'pirten_guard' && turn && turn === promptTurn &&
+          p?.turn_id === turn && p.thread_id === reader && !brief.goalHandoff && !brief.pendingQuestions?.length &&
+          existsSync(path.join(archiveDirectory(home), reader + '.json'))
         await writeFile(lock, JSON.stringify({reader, digest: fingerprint, ...(brief.groupHandoff && {groupTurn:turn}),
+          ...(confirmed && {readerTurn:turn,promptDigest:digest(prompt),verifiedAt:Date.now()}),
           ...(target==='orca' && {surface:'orca',readerTurn:turn})}))
         await unlink(saved)
       } catch (error) {
@@ -754,7 +770,8 @@ export async function readHandoff(home, file, request) {
   const version = await stat(file)
   const chain = await historyChain(home, file)
   const mac = request.target === 'codexhost' || request.target === 'belay'
-  const hash = mac ? createHash('sha256') : null
+  const archive = !mac && request.archiveOriginal === true
+  const hash = mac || archive ? createHash('sha256') : undefined
   const pendingQuestions = new Set()
   const goal = { triggered: false, updated: false }
   // A Host may still list unanswered async questions from earlier turns.
@@ -837,7 +854,11 @@ export async function readHandoff(home, file, request) {
       if (!raw.trim()) continue
       let record
       // Codex may still be writing the last line.
-      try { record = JSON.parse(raw) } catch { if (mac) return; continue }
+      try { record = JSON.parse(raw) } catch {
+        if (mac) return
+        if (archive) pendingQuestions.add('unreadable')
+        continue
+      }
       const p = record.payload
       ordinal = record.ordinal ?? ordinal
       // Correlate the gateway error with its own completed turn. A later message
@@ -976,7 +997,7 @@ export async function readHandoff(home, file, request) {
       if ((!mac || surface === 'desktop' || surface === 'cli' || surface === 'orca') && record.type === 'event_msg' && bookkeeping.has(p.type)) continue
       end = record.type === 'event_msg' && p.type === 'task_complete' ? record : undefined
       if (record.type !== 'response_item') continue
-      if (mac && own && p.type === 'message' && p.role === 'developer') {
+      if (own && (mac || archive && surface === 'desktop') && p.type === 'message' && p.role === 'developer') {
         for (const part of p.content || []) {
           if (!part.text?.startsWith('<command_sessions>')) continue
           runningCommands = commandSessions(part.text)
@@ -1005,7 +1026,7 @@ export async function readHandoff(home, file, request) {
           }
         }
         if (text) idleReview = idleReviewPrompt.test(text)
-        if (own && (surface === 'desktop' || surface === 'cli' || surface === 'orca') && text.startsWith('<send_user_message_question_reply>')) {
+        if (own && (mac || archive) && (surface === 'desktop' || surface === 'cli' || surface === 'orca') && text.startsWith('<send_user_message_question_reply>')) {
           try {
             const replies=JSON.parse(text.slice(text.indexOf('>')+1,text.lastIndexOf('</')))
             for (const answer of replies) {
@@ -1053,10 +1074,10 @@ export async function readHandoff(home, file, request) {
         progress.push({ line, text: clip(messageText(p), 2000) })
       }
       if (['custom_tool_call', 'function_call'].includes(p.type)) {
-        if (own && request.target === 'codexhost' && p.name === 'request_user_input_async') {
+        if (own && (request.target === 'codexhost' || archive && surface === 'desktop') && p.name === 'request_user_input_async') {
           if (surface === 'desktop' || surface === 'cli' || surface === 'orca') pendingQuestions.add(p.call_id)
           if (typeof p.call_id === 'string' && p.call_id) questionCalls.push(p.call_id)
-          continue
+          if (mac) continue
         }
         lastTool = { name: p.name, line, resultLine: null, id: p.call_id }
         // Older logs may have patch text but no structured FileChange events.
@@ -1172,7 +1193,17 @@ export async function readHandoff(home, file, request) {
       !['never', 'on-request'].includes(turn.approval_policy))) return
   const earlier = [...commandOwners].filter(([,owner])=>owner!==started)
   const trigger = request.trigger || limitType(error) || 'other'
-  if (!mac) return { brief, turn, version, surface, earlyLimit, advanced, trigger }
+  if (!mac) {
+    const result = {brief, turn, version, surface, earlyLimit, advanced, trigger}
+    if (archive && surface === 'desktop' && !advanced && !goal.triggered && !goal.updated &&
+        !pendingQuestions.size && !prior?.pendingQuestions?.length && [...runningCommands].every(id => /^\d+$/.test(id))) {
+      result.archive = {sourceBytes: version.size, sourceMtime: version.mtimeMs, sourceDigest: hash.digest('hex'),
+        runningCommands: [...runningCommands], commandTurns: Object.fromEntries(commandOwners),
+        desktop: {sourceFile: file, originator: meta.originator, modelProvider: meta.model_provider,
+          model: turn.model, kind: 'other400'}}
+    }
+    return result
+  }
   if (request.kind==='other400' && (goal.triggered || goal.updated || earlyLimit && !compactRefusal.test(error))) return
   return { brief, turn, version, surface, trigger, goal, runningCommands: [...runningCommands], sourceDigest: hash?.digest('hex'),
     ...(groupSeen && {group:!privateGroup && matchesMacLimit(error) && group || {blocked:true}}),

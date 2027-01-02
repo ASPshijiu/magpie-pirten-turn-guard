@@ -22,6 +22,7 @@ import { findDesktopCodex, resumeThread, threadId } from './successor.mjs'
 import { clearNotice, notify, startStatus } from './runtime.mjs'
 import { continueSubagents, recoverSubagents, withdrawSubagents } from './subagent.mjs'
 import { observeChild } from './threads.mjs'
+import { pollDesktopArchives } from './windows-archive.mjs'
 import { continuation, inScope, installedPlugin } from './config.mjs'
 import { historyPanel } from './history.mjs'
 export { installedPlugin } from './config.mjs'
@@ -330,7 +331,7 @@ function schedule(request) {
     running.set(key, job)
     let retry = false, reason
     // A retry long after the failure must not repeat what the user has done since.
-    const attempt = {...request, preferences: settings.preferences}
+    const attempt = {...request, preferences: settings.preferences, archiveOriginal: settings.archiveOriginal}
     if (Date.now() - request.ended > staleAfter && request.retry) attempt.late = true
     // A retired host hears no more requests: watch the saved switch itself.
     const watch = setInterval(() => { if (!savedOn(request.provider, job.scope)) job.controller.abort() }, 1000)
@@ -492,6 +493,7 @@ function configure(options) {
   settings = {
     providers, preferences, scope,
     historyViewer: options?.historyViewer === true,
+    archiveOriginal: options?.archiveOriginal === true,
     deliveryMode: deliveryMode(options),
     delaySeconds: options?.delaySeconds,
     enabled: options?.enabled !== false,
@@ -525,6 +527,24 @@ function configure(options) {
       })) refreshStatus?.()
     } catch (error) { logError(error) }
     finally { following = false }
+  }
+  let archiving = false
+  async function archive() {
+    if (archiving || watcher !== read) return
+    archiving = true
+    try {
+      await pollDesktopArchives(home, {
+        active: job => {
+          if (watcher !== read || !settings.archiveOriginal || !selected(job.provider, job)) return false
+          const {plugins} = JSON.parse(readFileSync(config, 'utf8').replace(/^\uFEFF/, ''))
+          return installedOptions(plugins, folder)?.archiveOriginal === true && savedSwitch(plugins, folder)(job.provider, job)
+        },
+        stopped: async () => settings.stopOnRejection && await isStopped(home, settings.resumeAfterStop),
+        cleanup: scheduleCleanup,
+        report: (id, result) => console.info('[pirten-handoff]', id.slice(0, 8), result)
+      })
+    } catch (error) { logError(error) }
+    finally { archiving = false }
   }
   // React to local appends without holding a gateway request open. Directory
   // notifications survive log replacement. Polling also covers missed events.
@@ -562,7 +582,10 @@ function configure(options) {
       if (watcher !== read) return
       cursorTask = read(Date.now(), settings.providers, Number(settings.resumeAfterStop) || 0)
       await cursorTask
-      if (!changed && ticks++ % 5 === 0) void follow()
+      if (!changed && ticks++ % 5 === 0) {
+        void follow()
+        void archive()
+      }
       if (!changed && !events) listen()
     } catch (error) { logError(error) }
     finally {

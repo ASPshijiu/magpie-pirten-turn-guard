@@ -21,11 +21,11 @@ test('Mac goal continuation is independent of archiving and opt-in',async()=>{
   assert.match(js,/continueGoal\.disabled = !enabled.checked/)
 })
 
-test('automatic archive is a separate, opt-in Mac setting', async () => {
+test('desktop archive is opt-in on both platforms', async () => {
   const pkg = JSON.parse(await read('package.json'))
   assert.equal(pkg.magpie.options.archiveOriginal,false)
   const page = await read('page/index.html')
-  assert.match(page,/<label class="mac">\s*<span>接续成功后自动归档原对话<\/span>\s*<input id="archiveOriginal" type="checkbox" role="switch">/)
+  assert.match(page,/<label>\s*<span>接续成功后自动归档原对话<\/span>\s*<input id="archiveOriginal" type="checkbox" role="switch" aria-describedby="archive-note">/)
   const js = await read('page/settings.js')
   assert.match(js,/archiveOriginal\.checked = options\.archiveOriginal === true/)
   assert.match(js,/archiveOriginal: archiveOriginal\.checked/)
@@ -34,8 +34,8 @@ test('automatic archive is a separate, opt-in Mac setting', async () => {
 
 test('the desktop sidebar can still load either cached entry after a plugin upgrade', async () => {
   const pkg = JSON.parse(await read('package.json'))
-  // v1.16.0 used index.html. Change the entry URL to replace its cached frame.
-  assert.equal(pkg.magpie.page.file, 'page/providers.html')
+  // v1.17.2 used providers.html. Change the entry URL to replace its cached frame.
+  assert.equal(pkg.magpie.page.file, 'page/index.html')
   const html = await read(pkg.magpie.page.file)
   assert.equal(pkg.magpie.options.queueHandoff, undefined)
   assert.equal(pkg.magpie.options.askBranch, false)
@@ -43,9 +43,15 @@ test('the desktop sidebar can still load either cached entry after a plugin upgr
   assert.match(html, /<label class="mac">\s*<span>接续前多发.*\s*<input id="askBranch"/)
   assert.equal(pkg.magpie.options.stopOnRejection, true)
   assert.match(html, /自动接续主会话和子代理/)
-  assert.match(html, /100 轮 \/ 100 次调用上限/)
-  assert.match(html, /GPT 250K \/ Gemini 1M/)
-  assert.match(html, /70 轮或 70 次调用是上游预警/)
+  for (const text of [html, pkg.magpie.summary.zh, await read('README.md')]) {
+    assert.match(text, /GPT.*130 轮.*140 次调用.*400K/)
+    assert.doesNotMatch(text, /Gemini|140 轮/i)
+    assert.doesNotMatch(text, /预警|加分|凑轮|340K|111 轮|119 次调用/)
+  }
+  assert.match(html, /GPT.*120 次.*其他.*90 次/)
+  assert.match(pkg.magpie.summary.en, /GPT.*130 replies.*140 calls.*400K/)
+  assert.doesNotMatch(pkg.magpie.summary.en, /Gemini|140 replies/i)
+  assert.doesNotMatch(html, /70 轮|100 轮|250K/)
   assert.doesNotMatch(html, /preemptEnabled|preemptRounds|preemptCalls/)
   assert.ok(!pkg.files.includes('preempt.mjs'))
   assert.equal(pkg.magpie.options.preemptEnabled, undefined)
@@ -326,6 +332,19 @@ test('Mac 手动接续选择明确失败轮次，避免自动选中、重复提�
   assert.equal(select.disabled,true)
 })
 
+test('Windows 自动归档开关可独立保存，停用守护时不能修改', async () => {
+  const page = await settingsPage({enabled:true, providers:['pirten','p2']}, [])
+  const toggle = page.element('#archiveOriginal')
+  assert.equal(toggle.checked,false)
+  toggle.checked = true
+  page.element('fieldset').handlers.change()
+  assert.equal(page.saved.at(-1).archiveOriginal,true)
+  assert.deepEqual(page.saved.at(-1).providers,['pirten','p2'])
+  const loaded = await settingsPage({...page.saved.at(-1),enabled:false}, [])
+  assert.equal(loaded.element('#archiveOriginal').checked,true)
+  assert.equal(loaded.element('#archiveOriginal').disabled,true)
+})
+
 test('Mac 桌面端单独开启，保留原有 Belay 空闲时间、供应商和目标开关',async()=>{
   const initial={providers:['pirten','2'],enabled:true,delaySeconds:5,askBranch:true,continueGoal:false,
     archiveOriginal:true,belay:true,deleteBelayOriginal:true,archiveClosedBelay:true,belayIdleMinutes:5}
@@ -559,6 +578,8 @@ test('Mac 面板显示 100 轮预警、上下文峰值和静默分钟数，关�
   assert.match(cells[1].textContent,/78.*100.*186\.2K/)
   assert.match(cells[2].textContent,/5 分钟/)
   assert.match(cells[1].textContent,/250K/)
+  page.update(await css({watching:true,meters:[{...readings[0],roundLimit:130,contextLimit:400000}]}))
+  assert.match(page.element('#meter-rows').children[0].children[1].textContent,/78.*130.*186\.2K.*400K/)
   page.update(await css({watching:true,meters:[{...readings[0],contextLimit:1000000}]}))
   assert.match(page.element('#meter-rows').children[0].children[1].textContent,/1M/)
   assert.equal(page.element('#usageMonitor').checked,true)

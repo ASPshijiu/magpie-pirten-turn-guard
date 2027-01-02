@@ -173,8 +173,8 @@ function renderMeters(live, ids) {
     const row=document.createElement('div'),name=document.createElement('strong')
     const usage=document.createElement('span'),note=document.createElement('small')
     name.textContent=(m.member && options.groupHandoff?'@'+m.member:clients[m.surface][0])+' · '+m.suffix+' · '+m.provider
-    const limit=m.contextLimit===1000000?'1M':'250K'
-    usage.textContent=m.rounds+' / 100 轮 · 峰值 '+Number((m.peak/1000).toFixed(1))+'K / '+limit
+    const limit=m.contextLimit===1000000?'1M':m.contextLimit===400000?'400K':'250K'
+    usage.textContent=m.rounds+' / '+(m.roundLimit===130?130:100)+' 轮 · 输入峰值 '+Number((m.peak/1000).toFixed(1))+'K / '+limit
     const messages=[]
     if (m.level==='limit') messages.push('估算已达上限')
     else if (m.level==='warning') messages.push('接近上限')
@@ -546,10 +546,12 @@ fields.addEventListener('change', event => {
   if (event?.target === manualSource) return
   if (editor && customPanel.contains(event.target)) return
   const next = { ...options, enabled: enabled.checked,
+    ...(onMac || archiveOriginal.checked || options.archiveOriginal !== undefined
+      ? {archiveOriginal: archiveOriginal.checked} : {}),
     protectTools: protectTools ? protectTools.checked : options.protectTools !== false,
     ...(onMac ? {askBranch:askBranch.checked, continueSubagents:continueSubagents.checked,
       usageMonitor: usageMonitor.checked,
-      followCodexHost: followCodexHost.checked, groupHandoff: groupHandoff.checked, orca: orca.checked, desktop: desktop.checked, archiveOriginal: archiveOriginal.checked, continueGoal: continueGoal.checked,
+      followCodexHost: followCodexHost.checked, groupHandoff: groupHandoff.checked, orca: orca.checked, desktop: desktop.checked, continueGoal: continueGoal.checked,
       belay: belay.checked, deleteBelayOriginal: belay.checked && deleteBelayOriginal.checked,
       archiveClosedBelay: belay.checked && archiveClosedBelay.checked,
       belayIdleMinutes: belay.checked && deleteBelayOriginal.checked ? Number(belayIdleMinutes.value) : 0} : {}),

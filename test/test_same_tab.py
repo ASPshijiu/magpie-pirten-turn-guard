@@ -680,6 +680,9 @@ class TerminalReplay(unittest.TestCase):
 
     def test_classic_layout_full_handoff(self):
         limits = ([ERROR], ["■ 当前会话已达 100 轮上限，", "请新开会话继续"],
+                  ["■ 当前会话已达 130 轮上限，", "请新开会话继续"],
+                  ["■ 本会话累计调用已达 140 次上限，", "请新开会话继续"],
+                  ["■ 当前会话输入上下文已接近 400K 上限，", "请直接新开一个会话继续"],
                   ["■ 当前会话上下文已接近 250K 上限，", "请直接新开一个会话继续"])
         menus = ([], ["› /new  start a new chat during a conversation", ""],
                  ["› /new  start a new chat", ""])

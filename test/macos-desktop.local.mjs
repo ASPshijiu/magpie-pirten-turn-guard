@@ -21,7 +21,7 @@ const manual=process.argv.includes('--manual')
 const onlyBackground=process.argv.includes('--background-only')
 const background=onlyBackground || process.argv.includes('--background')
 let opens=0
-const model=orca?'pirten/gpt-6.3-astra':'gpt-6.3-astra', failure='pirten: 当前会话已达 '+(manual?80:100)+' 轮上限，请新开会话继续'
+const model=orca?'pirten/gpt-6.3-astra':'gpt-6.3-astra', failure='pirten: 当前会话已达 '+(manual?80:130)+' 轮上限，请新开会话继续'
 let source,reader,guard,original,successor
 const requests=[],pictures=[]
 const image='data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='
@@ -183,7 +183,7 @@ try {
   assert.deepEqual(await queue.awaiting(),[])
   assert.equal((await lookupThread(home,reader)).archived,0)
   assert.equal(requests.length,orca?3:4)
-  console.info('Mac 本机 Codex 验证通过，'+(orca?'Orca 隔离接续':onlyBackground?'仅后台接续和自定义文案':background?'链接未打开时后台接续':manual?'手动补接 80 轮错误':'自动接续 100 轮错误')+'，重载后交接仅执行一次，释放写入锁后原对话已归档。')
+  console.info('Mac 本机 Codex 验证通过，'+(orca?'Orca 隔离接续':onlyBackground?'仅后台接续和自定义文案':background?'链接未打开时后台接续':manual?'手动补接 80 轮错误':'自动接续 130 轮错误')+'，重载后交接仅执行一次，释放写入锁后原对话已归档。')
 } finally {
   guard?.dispose()
   await Promise.allSettled([original?.close(),successor?.close()])

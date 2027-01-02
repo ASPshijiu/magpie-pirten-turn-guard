@@ -161,7 +161,7 @@ export async function openMacTerminal(turn, brief, file, askBranch = false, opti
   if (!codex) throw new Error('cli-missing')
   const python = findPython()
   // Wrap fallback tabs in our stdlib PTY guard so the next
-  // 100-turn limit in that tab can stay in the same tab via /new.
+  // session limit in that tab can stay in the same tab via /new.
   const wrapPty = Boolean(python)
   const argv = macLaunchArgv(turn, brief, file, codex, {
     askBranch: askBranch === true,

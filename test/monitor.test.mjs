@@ -32,7 +32,7 @@ test('轮数按同一会话和供应商的响应去重，预警不依赖本地�
   await appendFile(usage,Array.from({length:69},(_,i)=>sample(i+1)).join('')+sample(76,{kind:'compact'})+
     sample(77,{provider:'other'})+sample(78,{status:503})+sample(79,{client_ip:'192.0.2.1'})+sample(80,{out:0})+
     sample(81,{thread_id:id.slice(0,-1)+'e'})+sample(82,{stop:'failed'})+sample(83,{err_type:'canceled'}))
-  const [normal]=await read();assert.equal(normal.rounds,69);assert.equal(normal.peak,9900);assert.equal(normal.level,'normal')
+  const [normal]=await read();assert.equal(normal.rounds,69);assert.equal(normal.peak,9700);assert.equal(normal.level,'normal')
   await appendFile(usage,sample(70).trimEnd());assert.equal((await read())[0].rounds,69)
   await appendFile(usage,'\n');assert.equal((await read())[0].level,'warning')
   await appendFile(usage,Array.from({length:30},(_,i)=>sample(i+71)).join(''))
@@ -43,16 +43,16 @@ test('轮数按同一会话和供应商的响应去重，预警不依赖本地�
 
 test('上下文按每次真实用量取峰值，日志轮转和供应商隔离正确',async t=>{
   const {usage,read}=await fixture(t)
-  await appendFile(usage,sample(2,{cache_read:179100})+sample(3,{cache_read:130000}))
+  await appendFile(usage,sample(2,{cache_read:179300})+sample(3,{cache_read:130000}))
   const [first]=await read();assert.equal(first.peak,180000);assert.equal(first.level,'warning')
-  await writeFile(usage,sample(4,{in:240800,cache_read:9000})+sample(5,{provider:'other'}))
+  await writeFile(usage,sample(4,{in:241000,cache_read:9000})+sample(5,{provider:'other'}))
   const [second]=await read();assert.equal(second.peak,250000);assert.equal(second.rounds,1);assert.equal(second.level,'limit')
-  assert.equal((await read(at,{providers:new Set(['other'])}))[0].peak,9900)
+  assert.equal((await read(at,{providers:new Set(['other'])}))[0].peak,9700)
 })
 
 test('连接重试和重复用量不算进展，工具返回清除静默提示，结束后移出',async t=>{
   const {file,read}=await fixture(t)
-  await appendFile(file,event(280000,'warning',{message:'reconnecting'})+event(299000,'token_count'))
+  await appendFile(file,event(280000,'warning',{message:'reconnecting'})+event(297000,'token_count'))
   assert.equal((await read(at+300001))[0].quiet,5)
   await appendFile(file,event(310000,'item_completed',{item:{type:'CommandExecution',exit_code:0}}))
   assert.equal((await read(at+315000))[0].quiet,0)
@@ -79,12 +79,26 @@ test('两个同名席位只显示当前绑定的角色，跨群或停用后隐�
 
 test('Gemini 按 1M 估算，切换模型族保留轮数且不混用上下文峰值',async t=>{
   const {usage,read}=await fixture(t)
-  const entry=(i,peak)=>sample(i,{req:'pirten/gemini-3-pro',in:peak-200,cache_read:0})
+  const entry=(i,peak)=>sample(i,{req:'pirten/gemini-3-pro',in:peak,cache_read:0})
   await appendFile(usage,entry(2,250000))
   const [low]=await read();assert.equal(low.contextLimit,1000000);assert.equal(low.level,'normal')
   await appendFile(usage,entry(3,720000));assert.equal((await read())[0].level,'warning')
   await appendFile(usage,entry(4,1000000));assert.equal((await read())[0].level,'limit')
   await appendFile(usage,sample(5,{model:'gpt-6.3-astra'}))
-  const [gpt]=await read();assert.equal(gpt.rounds,5);assert.equal(gpt.contextLimit,250000)
-  assert.equal(gpt.peak,9900);assert.equal(gpt.level,'normal')
+  const [gpt]=await read();assert.equal(gpt.rounds,5);assert.equal(gpt.contextLimit,400000)
+  assert.equal(gpt.peak,9700);assert.equal(gpt.level,'normal')
+})
+
+test('GPT 按 130 轮和 400K 单次输入提醒，输出不计入输入，未知模型不放宽',async t=>{
+  const {usage,read}=await fixture(t)
+  const gpt=(i,extra={})=>sample(i,{req:'pirten/gpt-6.3-astra',cache_read:1000,cache_write:2000,in:284999,out:12000,...extra})
+  await writeFile(usage,Array.from({length:90},(_,i)=>gpt(i+1)).join(''))
+  const [before]=await read();assert.equal(before.peak,287999);assert.equal(before.roundLimit,130);assert.equal(before.level,'normal')
+  await appendFile(usage,gpt(91));assert.equal((await read())[0].level,'warning')
+  await appendFile(usage,Array.from({length:38},(_,i)=>gpt(i+92)).join(''));assert.equal((await read())[0].level,'warning')
+  await appendFile(usage,gpt(130));assert.equal((await read())[0].level,'limit')
+  await writeFile(usage,gpt(1,{in:285000}));assert.equal((await read())[0].level,'warning')
+  await appendFile(usage,gpt(2,{in:397000}));assert.equal((await read())[0].level,'limit')
+  await appendFile(usage,gpt(3,{model:'unrelated-gpt',in:10}));const [other]=await read()
+  assert.equal(other.contextLimit,250000);assert.equal(other.roundLimit,100);assert.equal(other.level,'normal')
 })

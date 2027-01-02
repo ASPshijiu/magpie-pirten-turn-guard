@@ -15,6 +15,7 @@ import { archiveChannel, launchCodexHost, sourceGoal } from './codexhost.mjs'
 import { launchBelay } from './belay.mjs'
 import { findCodex as findMacCli, openMacResume, openMacTerminal, switchMacTab } from './mac-terminal.mjs'
 import { createMacDesktop, macCodex } from './desktop.mjs'
+import { queueDesktopArchive } from './windows-archive.mjs'
 
 import { branchPrompt, briefPrompt, configuredPrompt, digest, childNotice, findRollout, handoffFolder, handoffTag, isModelRoute, promptFor, readHandoff,
   surfaceFile, turnKey, userText, isLimitError } from './handoff.mjs'
@@ -1114,7 +1115,8 @@ export async function transfer(home, request, launch, prepare,
       await writeFile(tmp, JSON.stringify(brief, null, 2), {mode: 0o600})
       await rename(tmp, saved)
     }
-    if (!queued || !existsSync(saved)) await saveBrief()
+    const freshBrief = !queued || !existsSync(saved)
+    if (freshBrief) await saveBrief()
     async function refresh() {
       if (request.active && !request.active()) return false
       const latest = await readHandoff(home, file, request)
@@ -1227,6 +1229,16 @@ export async function transfer(home, request, launch, prepare,
         }
         return status
       }
+    }
+    // Only a freshly prepared Windows desktop handoff can opt in. A stale
+    // brief, forwarded message or later settings change cannot enrol history.
+    if (result.archive && freshBrief && key && successor && !successor.started && !successor.confirming) {
+      try {
+        const briefDigest = digest(JSON.stringify(brief, null, 2))
+        await queueDesktopArchive(home, {source: brief.source, reader: successor.thread, sourceTurn: turn.turn_id,
+          cwd: brief.cwd, key, provider: request.provider, surface, trigger: result.trigger, compact: request.compact,
+          ...result.archive, desktop: {...result.archive.desktop, briefDigest}, promptDigest: digest(input.prompt)})
+      } catch { console.warn('[pirten-handoff]', brief.source.slice(0, 8), 'desktop-archive-not-queued') }
     }
     if (successor?.started) {
       await clearNotice(home, brief.source, ['needs-open', 'resume-unconfirmed', 'app-server-failed'])

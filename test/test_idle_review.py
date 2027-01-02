@@ -604,11 +604,13 @@ class IdleReview(unittest.TestCase):
             review.direct_review(rpc, target, "review", Mock(), False, file)
 
     def test_shortfall_near_the_call_limit_is_not_reported_complete(self):
-        for replies, questions, status in ((90, 1, "due"), (91, 1, "near-limit"), (99, 1, "near-limit"),
-                                           (91, 2, "complete"), (100, 1, "limit")):
-            target = analyze(CHILD, *history(CHILD, replies, questions))
-            self.assertEqual(review.review_status(target, {"state": "completed"}, self.settings, TIME + review.IDLE),
-                             status)
+        for model, cap in (("gpt-6.3-astra", 130), ("Gemini-3-pro", 100), ("other-model", 100), (None, 100)):
+            for replies, questions, status in ((cap - 10, 1, "due"), (cap - 9, 1, "near-limit"),
+                                               (cap - 1, 1, "near-limit"), (cap - 9, 2, "complete"), (cap, 1, "limit")):
+                events, usage = history(CHILD, replies, questions)
+                target = analyze(CHILD, events, [dict(row, model=model) for row in usage])
+                self.assertEqual(review.review_status(target, {"state": "completed"}, self.settings, TIME + review.IDLE),
+                                 status, (model, replies))
         self.add(CHILD, n=91)
         self.run_scan()
         self.assertEqual(self.tracked()[CHILD]["review"], "near-limit")

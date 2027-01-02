@@ -36,7 +36,8 @@ async function fixture(t,patch={}){
 }
 
 test('仅 Mac 开启 Orca 时接手同一轮失败的原生 Codex 聊天，区分压缩和普通错误',async t=>{
-  for(const patch of [{},{err:compact,compact:true},{err:'HTTP 400, invalid request'}]){
+  for(const patch of [{},{err:'当前会话已达 130 轮上限'},{err:'本会话累计调用已达 140 次上限'},
+    {err:'当前会话上下文已达到或接近 400K 上限，请新开会话继续。'},{err:compact,compact:true},{err:'HTTP 400, invalid request'}]){
     const {home,file,request}=await fixture(t,patch)
     const result=await readHandoff(home,file,request)
     assert.equal(result?.surface,'orca');assert.equal(result.turn.effort,effort)
