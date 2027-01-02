@@ -707,6 +707,47 @@ function hostEffortOnly(record,source,key) {
     p.thread_id===source && hostSettingsKey(p.thread_settings)===key
 }
 
+// 手动补接只能沿用一次成功的分支查询。后续正式消息、回退或换模型均不复用。
+export async function hostBranchTurn(home,reader,cwd,model) {
+  const file=await findRollout(home,reader)
+  if (!file) return
+  const info=await lstat(file)
+  if (!info.isFile() || info.size>4*1024*1024) return
+  let meta,started,turn,asked,done,settings
+  for await (const line of linesOf({file})) {
+    if (!line.trim()) continue
+    const record=JSON.parse(line),p=record.payload
+    if (record.type==='session_meta') {
+      if (meta || !matchesSession(p,reader,'codexhost') || p.cwd!==cwd || p.history_base || p.forked_from_id) return
+      meta=p
+    } else if (!meta) return
+    else if (record.type==='event_msg' && p.type==='thread_settings_applied') {
+      const value=p.thread_settings,key=hostSettingsKey(value)
+      if (!key || done && !settings || p.thread_id!==reader || value.model!==model || value.cwd!==cwd || value.approval_policy!=='never' ||
+          settings && settings!==key) return
+      settings=key
+    } else if (done || record.type==='event_msg' && ['turn_aborted','thread_goal_updated'].includes(p.type)) return
+    else if (record.type==='event_msg' && p.type==='task_started') {
+      if (started || !p.turn_id || p.turn_attribution?.turn_trigger==='goal') return
+      started=p.turn_id
+    } else if (record.type==='turn_context') {
+      if (!started || p.turn_id!==started || p.model!==model || p.cwd!==cwd ||
+          p.sandbox_policy?.type!=='danger-full-access' || p.approval_policy!=='never') return
+      turn=p.turn_id
+    } else if (record.type==='response_item' && p.type==='message' && p.role==='user') {
+      const input=hostInput(userText(p))
+      if (p.content.some(part=>part.type==='input_image')) return
+      if (!input) continue
+      if (!turn || asked || input!==branchPrompt) return
+      asked=true
+    } else if (record.type==='event_msg' && p.type==='task_complete') {
+      if (p.error || !asked || p.turn_id!==turn) return
+      done=true
+    }
+  }
+  if (done) return {turnId:turn,file,size:info.size,mtime:info.mtimeMs}
+}
+
 // 仅在文件变化时检查新增记录。所有命令结束后再核对交接时的原始字节。
 export async function commandExitState(file, ticket, info, includePending=false) {
   const {sourceBytes, sourceMtime, sourceDigest, runningCommands, belayAgents, hostSettingsDigest}=ticket

@@ -265,7 +265,8 @@ function renderManual(current, paused) {
       const option = document.createElement('option')
       const time = new Date(item.ended).toLocaleString('zh-CN', {hour12:false, hour:'2-digit', minute:'2-digit'})
       option.value = item.key
-      option.textContent = [time, clients[item.client][0], decodeURIComponent(item.project), item.suffix].join(' · ')
+      option.textContent = [time, clients[item.client][0], decodeURIComponent(item.project), item.suffix].join(' · ') +
+        (item.reuse ? ' · 复用分支查询对话' : '')
       manualSource.append(option)
     }
     manualSource.value = choices.some(item => item.key === before) ? before : ''

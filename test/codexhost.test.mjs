@@ -429,6 +429,54 @@ test('CodexHost 在交接消息确认后才跳转，导航故障不重复发送�
   }
 })
 
+test('手动补接复用只查分支的唯一 Host 会话，核实双方后只发送一次',async t=>{
+  const {manualCandidates}=await import('../manual.mjs')
+  const {notify}=await import('../runtime.mjs')
+  for(const mode of ['ok','uncertain','duplicate','new-work','queue','goal','multiple','takeover','wrong-model','sent','group','no-meta','later-input']) {
+    const data=await hostFixture(t,{result:{status:'failed'}})
+    const {home,file,saved,meta,cwd,dir,turn}=data
+    assert.equal(await data.invoke(true),'codexhost-branch-stopped')
+    await notify(home,id,mode==='sent'?'handoff-unconfirmed':'handoff-stopped',{surface:'codexhost',event:+date})
+    const receiver=path.join(dir,'rollout-demo-'+child+'.jsonl'),usage=path.join(home,'usage.jsonl')
+    await writeFile(usage,JSON.stringify({...row,err:limit})+'\n')
+    await writeFile(receiver,(mode==='no-meta'?'':event('session_meta',{...meta,id:child}))+event('event_msg',{type:'task_started',turn_id:'t2'})+
+      event('turn_context',{...turn,model:mode==='wrong-model'?'pirten/other':model,turn_id:'t2'})+msg(branchPrompt)+
+      event('event_msg',{type:'task_complete',turn_id:'t2'})+(mode==='later-input'?msg('我自己处理'):''))
+    const refs=['codex://threads/'+id],title='Pirten 接续 · '+path.basename(cwd)+' · '+id.slice(-6)
+    const target={threadId:child,harnessId:'codex',cwd,title,refs,status:'completed',turn:{turnId:'t2',status:'completed'},pendingQuestions:[]}
+    const calls=[],tickets=[]
+    const run=async args=>{
+      if(args[0]==='group')return {rooms:mode==='group'&&args.at(-1)===child?[{}]:[]}
+      if(args[1]==='list')return {threads:mode==='multiple'?[target,target]:[target],nextCursor:null}
+      if(args[1]==='read')return args[2]===id?{...target,threadId:id,status:'failed',turn:{turnId:'t1',status:'failed'}}:target
+      if(args[1]==='wait')return {...target,totalTurns:mode==='takeover'?2:1,turns:[{turnNumber:1,turnId:'t2',status:'completed',
+        messages:[{role:'user',text:branchPrompt},{role:'agent',text:'main'}]}]}
+      calls.push(args)
+      if(mode==='uncertain')throw Error('no response')
+      return {threadId:child,harnessId:'codex',turnId:'sent'}
+    }
+    const settings={enabled:true,providers:new Set(['pirten']),askBranch:true}
+    const candidates=()=>manualCandidates(home,usage,settings,+date+3600000,run)
+    const [match]=await candidates()
+    if(['sent','multiple','wrong-model','no-meta','later-input'].includes(mode)){assert.equal(match,undefined,mode);continue}
+    assert.equal(match?.choice.reuse,true,mode)
+    const connect=async()=>({queueEmpty:async key=>key!==child||mode!=='queue',getGoal:async key=>key===child&&mode==='goal'?{status:'active'}:null})
+    const invoke=()=>transfer(home,{...match.request,askBranch:true,onHandoff:r=>tickets.push(r)},undefined,connect,undefined,undefined,{runHost:run})
+    if(mode==='new-work')await appendFile(file,msg('我已接手'))
+    const results=await Promise.all(mode==='duplicate'?[invoke(),invoke()]:[invoke()])
+    const sent=['ok','uncertain','duplicate'].includes(mode)
+    assert.equal(calls.length,sent?1:0,mode)
+    if(!sent)continue
+    assert.deepEqual(calls[0].slice(0,3),['thread','send',child])
+    assert.equal(flag(calls[0],'--message'),promptFor(id,saved))
+    assert.equal(tickets.length,mode==='uncertain'?0:1)
+    if(tickets.length)assert.equal(tickets[0].readerTurn,'sent')
+    assert.ok(results.includes(mode==='uncertain'?'codexhost-unconfirmed':'codexhost-started'))
+    assert.deepEqual(await candidates(),[])
+    await invoke();assert.equal(calls.length,1)
+  }
+})
+
 test('CodexHost 手动接续核实同轮、无排队、无目标、无问题且没有其他接手会话',async t=>{
   for(const mode of ['different','queue','goal','question','reference','offline','ok']) {
     const {invoke,calls}=await hostFixture(t,{

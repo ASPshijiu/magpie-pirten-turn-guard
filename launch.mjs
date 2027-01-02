@@ -11,7 +11,7 @@ import { isStopped } from './stop.mjs'
 import { defaultPrompt, inScope } from './config.mjs'
 import { createOrca } from './orca.mjs'
 import { rememberGroup } from './group.mjs'
-import { archiveChannel, launchCodexHost, sourceGoal } from './codexhost.mjs'
+import { archiveChannel, launchCodexHost, sourceGoal, stoppedHostBranch } from './codexhost.mjs'
 import { launchBelay } from './belay.mjs'
 import { findCodex as findMacCli, openMacResume, openMacTerminal, switchMacTab } from './mac-terminal.mjs'
 import { createMacDesktop, macCodex } from './desktop.mjs'
@@ -1727,6 +1727,7 @@ async function transferMac(home, request, launch, adapter, desktop, pause, tools
   if (result.group && (request.groupHandoff!==true || result.group.blocked)) return 'group-check-needed'
   if (!active()) return 'continued'
   const { turn, brief, surface } = result
+  if (request.manualBranch && (!request.manualTurn || surface!=='codexhost' || request.askBranch!==true)) return 'session-changed'
   if (!inScope(request.preferences, {surface, trigger:result.trigger, compact:request.compact})) return 'out-of-scope'
   const orca = surface==='orca'
   const macDesktop = desktopEnabled && surface === 'desktop'
@@ -1755,12 +1756,15 @@ async function transferMac(home, request, launch, adapter, desktop, pause, tools
     : null
   if (goal === false) return 'codexhost-goal-stopped'
   if (goal) brief.goalHandoff = true
+  const resumeBranch=request.manualBranch && await stoppedHostBranch(home,result,request.ended,tools.runHost)
+  if (request.manualBranch && (!resumeBranch || resumeBranch.key!==request.manualBranch || goal)) return 'session-changed'
   const folder = path.join(home, 'pirten-handoff', brief.source)
   await mkdir(folder, { recursive: true, mode: 0o700 })
   const saved = path.join(folder, 'brief.json')
   const lock = path.join(folder, 'launch.lock')
   const owner = String(process.pid)
   async function release(rejected = false, keepBrief = false) {
+    if (resumeBranch) return
     // cleanupReadBrief may already have replaced the PID with the receipt
     // for a reader that took over while this attempt was waiting.
     if (await readFile(lock, 'utf8') !== owner) return
@@ -1770,8 +1774,10 @@ async function transferMac(home, request, launch, adapter, desktop, pause, tools
     await unlink(lock)
   }
   try {
-    await writeFile(lock, owner, { flag: 'wx', mode: 0o600 })
-    await writeFile(unsentMarker(saved), '', { mode: 0o600 })
+    if (!resumeBranch) {
+      await writeFile(lock, owner, { flag: 'wx', mode: 0o600 })
+      await writeFile(unsentMarker(saved), '', { mode: 0o600 })
+    }
   } catch (error) {
     if (error.code !== 'EEXIST') throw error
     // A recovered wait must never recreate a consumed first-key marker.
@@ -1799,7 +1805,16 @@ async function transferMac(home, request, launch, adapter, desktop, pause, tools
       if (belay || macDesktop || orca || brief.groupHandoff) briefDigest = digest(body)
       await writeFile(saved, body, { mode: 0o600 })
     }
-    await saveBrief()
+    if (!resumeBranch) await saveBrief()
+    async function claimBranch() {
+      // 单独抢占一次补发权，不删除或重建首次启动锁。回执丢失时也不能重发。
+      const latest=await stoppedHostBranch(home,result,request.ended,tools.runHost)
+      if (!latest || latest.key!==resumeBranch.key || !await current()) return false
+      try { await createExclusive(path.join(folder,'branch-dispatch.claim'),resumeBranch.threadId) }
+      catch (error) { if (error.code==='EEXIST') return false; throw error }
+      await saveBrief()
+      return current()
+    }
     async function includeCommands(ids) {
       const merged = new Set([...runningCommands,...ids])
       if (merged.size === runningCommands.length) return
@@ -1826,6 +1841,8 @@ async function transferMac(home, request, launch, adapter, desktop, pause, tools
       if (belay && await findRollout(home, request.id, 'belay') !== file) return false
       if ((macDesktop || orca || cli) && await findRollout(home,request.id)!==file) return false
       const info = await stat(file)
+      if (resumeBranch) return active() && info.size===version.size && info.mtimeMs===version.mtimeMs &&
+        await findRollout(home,request.id)===file
       if (info.size > version.size) return refresh()
       return info.size === version.size && info.mtimeMs === version.mtimeMs &&
         active()
@@ -1898,12 +1915,12 @@ async function transferMac(home, request, launch, adapter, desktop, pause, tools
         ...(!goal && result.hostSettingsDigest && {hostSettingsDigest:result.hostSettingsDigest}),
         reader, readerTurn, ...(goal ? { goal } : {}) })
     }
-    launch ??= belay ? launchBelay : launchCodexHost
+    launch ??= belay ? launchBelay : (...args)=>launchCodexHost(...args,tools.runHost)
     const status = await launch(turn, brief, saved, { provider: request.provider, tabMode: request.tabMode, askBranch: request.askBranch === true,
       ...(belay ? {belayConnect:request.belayConnect,kind:request.kind,
         includeCommands:request.deleteBelayOriginal ? includeCommands : undefined} : {}),
       current, refresh, claimed: () => !existsSync(unsentMarker(saved)), claimTab, onHandoff, saveBrief,
-      home,groupWake:result.group,groupHandoff:request.groupHandoff,
+      home,groupWake:result.group,groupHandoff:request.groupHandoff,resumeBranch,claimBranch,
       followHost:request.followHost,manual:!!request.manualTurn,questionTurns: result.questionTurns, connect: () => connect(home) })
     const rejected = request.target === 'codexhost' && /^codexhost-start-rejected-/.test(status)
     if (belay || rejected || status === 'group-check-needed' || status === 'session-changed' || status === 'codexhost-unavailable' || status === 'codexhost-question-pending') {

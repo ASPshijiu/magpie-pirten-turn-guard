@@ -1,12 +1,12 @@
 import { execFile } from 'node:child_process'
-import { constants } from 'node:fs'
+import { constants, existsSync } from 'node:fs'
 import { lstat, open, readdir, readFile } from 'node:fs/promises'
 import { request } from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import { promisify } from 'node:util'
 import { localGroupList, membership, planGroup } from './group.mjs'
-import { branchPrompt, commandExited, commandSessions, findRollout, threadLines, commandExitState, confirmedGoalTurn, sourceSnapshot, isModelRoute, briefPrompt, sessionId } from './handoff.mjs'
+import { branchPrompt, commandExited, commandSessions, findRollout, threadLines, commandExitState, confirmedGoalTurn, sourceSnapshot, isModelRoute, briefPrompt, sessionId, hostBranchTurn, digest } from './handoff.mjs'
 
 const execute = promisify(execFile)
 const binary = '/Applications/codexhost.app/Contents/MacOS/codexhost'
@@ -77,6 +77,38 @@ function hostError(stage, error) {
   return 'codexhost-' + stage + (rejected ? '-rejected-' : '-unconfirmed-') + code
 }
 
+const handoffTitle=(cwd,source)=>'Pirten 接续 · ' + (path.basename(cwd) || 'Codex').slice(0,70) + ' · ' + source.slice(-6)
+
+// 只有已明确停止在分支查询的普通会话才可手动补发。发送结果不明时保留原锁。
+export async function stoppedHostBranch(home,result,ended,run=runHost) {
+  const {brief,turn,group,surface,goal}=result
+  if (surface!=='codexhost' || group || goal.triggered || goal.updated || goal.status || brief.pendingQuestions?.length) return
+  const {source,cwd}=brief,root=path.join(home,'pirten-handoff'),folder=path.join(root,source)
+  const ref='codex://threads/'+source
+  try {
+    if (['launch.unsent','branch-dispatch.claim','successor.json'].some(name=>existsSync(path.join(folder,name))) ||
+        ['.reader-wait.json','.archive-wait.json'].some(suffix=>existsSync(path.join(root,source+suffix)))) return
+    const notice=JSON.parse(await readFile(path.join(root,'notices',source+'.json'),'utf8'))
+    if (notice.status!=='handoff-stopped' || notice.surface!=='codexhost' || notice.source!==source ||
+        notice.thread!==source || notice.event!==ended || !(await lstat(folder)).isDirectory()) return
+    const lock=path.join(folder,'launch.lock'),saved=path.join(folder,'brief.json')
+    if (!(await lstat(lock)).isFile() || !(await lstat(saved)).isFile()) return
+    const owner=await readFile(lock,'utf8'),body=await readFile(saved,'utf8'),prior=JSON.parse(body)
+    if (!/^\d+$/.test(owner) || prior.source!==source || prior.cwd!==cwd || prior.stoppedAt!==brief.stoppedAt ||
+        prior.goalHandoff || prior.pendingQuestions || prior.groupHandoff || prior.orca ||
+        JSON.stringify(prior.user)!==JSON.stringify(brief.user)) return
+    const refs=await run(['thread','list','--ref',ref])
+    if (refs.nextCursor || refs.threads?.length!==1) return
+    const entry=refs.threads[0],reader=entry.threadId
+    if (!sessionId.test(reader) || reader===source || entry.cwd!==cwd || entry.harnessId!=='codex' ||
+        entry.status!=='completed' || entry.title!==handoffTitle(cwd,source) || entry.refs?.length!==1 || entry.refs[0]!==ref) return
+    const snapshot=await hostBranchTurn(home,reader,cwd,turn.model)
+    if (!snapshot) return
+    const key=digest(JSON.stringify([source,turn.turn_id,result.sourceDigest,owner,digest(body),reader,snapshot]))
+    return {key,threadId:reader,harnessId:'codex',cwd,...snapshot}
+  } catch { return }
+}
+
 async function branchReady(started, current, run) {
   const deadline = Date.now() + 300000
   while (Date.now() < deadline && await current()) {
@@ -96,6 +128,8 @@ async function branchReady(started, current, run) {
 
 export async function launchCodexHost(turn, brief, saved, options, run = runHost) {
   const { source, cwd } = brief
+  const resume=options.resumeBranch
+  if (resume && (!options.manual || !options.askBranch || options.groupWake || brief.goalHandoff)) return 'session-changed'
   if (!sessionId.test(source) || !isModelRoute(turn.model) || !path.isAbsolute(cwd) ||
       (turn.effort && !/^[a-z-]+$/.test(turn.effort))) return 'session-changed'
   let state
@@ -119,7 +153,7 @@ export async function launchCodexHost(turn, brief, saved, options, run = runHost
     delete brief.variables
     brief.groupHandoff={roomId:group.roomId,memberId:group.memberId,role:group.role,sequences:group.seqs}
     await options.saveBrief()
-  } else if (run===runHost || options.groupHandoff) {
+  } else if (run===runHost || options.groupHandoff || resume) {
     // 缺少原生消息封装的群成员不能作为独立任务派发。
     try { if (await membership(run,source)!==null) return 'group-check-needed' }
     catch { return 'codexhost-unavailable' }
@@ -129,7 +163,9 @@ export async function launchCodexHost(turn, brief, saved, options, run = runHost
       const client=await options.connect()
       if (pending || !await client.queueEmpty(source) || await client.getGoal(source)!==null) return 'session-changed'
       const refs=await run(['thread','list','--ref','codex://threads/'+source])
-      if (refs.threads?.length!==0 || refs.nextCursor) return 'duplicate'
+      if (refs.nextCursor || refs.threads?.length!==(resume?1:0)) return 'duplicate'
+      if (resume && (refs.threads[0].threadId!==resume.threadId || await membership(run,resume.threadId)!==null ||
+          !await client.queueEmpty(resume.threadId) || await client.getGoal(resume.threadId)!==null)) return 'session-changed'
     } catch { return 'codexhost-unavailable' }
   }
   if (pending) {
@@ -145,14 +181,14 @@ export async function launchCodexHost(turn, brief, saved, options, run = runHost
     ...(group?.role ? ['--role',group.role] : []),
     ...(turn.effort ? ['--thinking', turn.effort] : []),
     '--ref', 'codex://threads/' + source, '--request-id', 'pirten-' + source, '--watch', 'false',
-    '--task-name', 'Pirten 接续 · ' + (path.basename(cwd) || 'Codex').slice(0, 70) + ' · ' + source.slice(-6),
+    '--task-name', handoffTitle(cwd,source),
     '--task', options.askBranch && !group ? branchPrompt : message]
   if (!await options.current()) return 'session-changed'
-  if (!options.claimTab()) return 'duplicate'
+  if (!resume && !options.claimTab()) return 'duplicate'
   // Retain the lock if the Host might have accepted a submission.
   let stage = 'start'
   try {
-    const started = await run(args)
+    const started = resume || await run(args)
     if (started?.harnessId !== 'codex' || !sessionId.test(started.threadId) || started.threadId === source ||
         started.cwd !== cwd || (started.parentThreadId && started.parentThreadId !== 'client:local-cli') ||
         !started.turnId) return 'codexhost-unconfirmed'
@@ -171,6 +207,7 @@ export async function launchCodexHost(turn, brief, saved, options, run = runHost
             !await earlierQuestions(latest, options) || !await options.current()) return 'codexhost-branch-stopped'
       }
       stage = 'send'
+      if (resume && !await options.claimBranch()) return 'duplicate'
       const sent = await run(['thread', 'send', started.threadId, '--watch', 'false', '--message', message])
       if (sent?.threadId !== started.threadId || !sent.turnId || sent.turnId === started.turnId ||
           sent.harnessId !== 'codex') return 'codexhost-unconfirmed'

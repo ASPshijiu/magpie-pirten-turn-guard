@@ -530,7 +530,7 @@ export function createGuard({ home, usage, platform, launch, finish = finishHand
           onHandoff: ticket => {
             job.reader=ticket.reader
             // Orca 有时先完成首次回复，稍后才向 CLI 公布新线程绑定。
-            if (clientOf(ticket)==='orca') checked.delete(ticket.reader)
+            if (clientOf(ticket)==='orca' || request.manualBranch) checked.delete(ticket.reader)
             const archive = job.archive && settings.archiveOriginal
             const wanted = belay ? ticket.belay && job.deleteBelayOriginal && settings.deleteBelayOriginal :
               ticket.goal ? job.goal && settings.continueGoal : archive

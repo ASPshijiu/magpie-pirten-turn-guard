@@ -317,11 +317,11 @@ test('runtime updates need neither environment scans nor interaction history', a
 test('Mac 手动接续选择明确失败轮次，避免自动选中、重复提交或覆盖其他选项',async t=>{
   const {css}=await statusFiles(t)
   const initial={enabled:true,providers:['pirten'],archiveOriginal:true,belay:true,belayIdleMinutes:5}
-  const item={key:'a'.repeat(64),provider:'pirten',ended:Date.now()-80000,project:'19X',suffix:'abcd01',client:'codexhost'}
+  const item={key:'a'.repeat(64),provider:'pirten',ended:Date.now()-80000,project:'19X',suffix:'abcd01',client:'codexhost',reuse:true}
   const page=await settingsPage(initial,[{id:'pirten'}],await css({watching:true,manual:{choices:[item]}}),'MacIntel')
   const select=page.element('#manual-source'),button=page.element('#manual-resume')
   assert.equal(button.disabled,true);assert.equal(select.childElementCount,2)
-  assert.match(select.children[1].textContent,/19X.*abcd01/)
+  assert.match(select.children[1].textContent,/19X.*abcd01.*复用分支查询对话/)
   select.value=item.key;select.handlers.change({stopPropagation(){}});assert.equal(button.disabled,false)
   await button.handlers.click();await button.handlers.click()
   assert.equal(page.saved.length,1);const {manualHandoff,...rest}=page.saved[0]
