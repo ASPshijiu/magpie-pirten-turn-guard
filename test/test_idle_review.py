@@ -81,6 +81,50 @@ def lines(records):
     return "".join(json.dumps(row) + "\n" for row in records)
 
 
+class UsageReplay(unittest.TestCase):
+    def test_incremental_usage_preserves_conflicts_and_limits_until_rotation(self):
+        root = TemporaryDirectory()
+        self.addCleanup(root.cleanup)
+        self.home = Path(root.name)
+        reader = review.UsageReader()
+        self.addCleanup(reader.close)
+        self.cache = {'reader': reader}
+        file = self.home / 'usage.jsonl'
+        _, rows = history(CHILD, n=10)
+        limit = dict(rows[1], status=400, upstream_status=400, err='本会话累计调用已达 140 次上限')
+
+        def check():
+            return review.child_usage(self.home, self.cache, review.usage_version(self.home))
+
+        file.write_bytes(lines(rows[:1]).encode())
+        index = check()
+        with file.open('ab') as stream:
+            stream.write(lines([limit, rows[2], dict(rows[2], session=OTHER)]).encode())
+        self.assertIs(check(), index)
+        self.assertIsNone(index[rows[2]['response_id']])
+        self.assertEqual(self.cache['exhausted'], {(ROOT, 'pirten')})
+        tail = lines([rows[3]]).encode()
+        with file.open('ab') as stream:
+            stream.write(tail[:-1])
+        self.assertNotIn(rows[3]['response_id'], check())
+        with file.open('ab') as stream:
+            stream.write(tail[-1:] + lines([dict(rows[0], session=OTHER)]).encode())
+        self.assertEqual(check(), review.usage_index(review.gateway_rows(file)))
+        file.write_bytes(lines(rows).encode())
+        self.assertEqual(check(), review.usage_index(rows))
+        self.assertFalse(self.cache['exhausted'])
+        file.write_bytes(lines(rows[:1]).encode())
+        self.assertEqual(check(), review.usage_index(rows[:1]))
+        archive = self.home / 'usage-archive'
+        archive.mkdir()
+        file.rename(archive / 'usage-1.jsonl')
+        file.write_bytes(lines([dict(rows[0], session=OTHER), rows[1]]).encode())
+        self.assertEqual(check(), review.usage_index([rows[0], dict(rows[0], session=OTHER), rows[1]]))
+        file.unlink()
+        self.assertEqual(check(), review.usage_index(rows[:1]))
+        self.assertIsNone(reader.stream)
+
+
 class IdleReview(unittest.TestCase):
     def test_incomplete_stream_cannot_supply_the_fifteenth_reply(self):
         _, usage = history(CHILD, n=15)
@@ -236,6 +280,7 @@ class IdleReview(unittest.TestCase):
         with patch.dict(os.environ, {"CODEX_HOME": str(self.home), "XDG_CONFIG_HOME": str(folder.parent)}), \
                 patch.object(Path, "home", return_value=self.home), \
                 patch.object(sys, "argv", ["idle_review.py"]), \
+                patch.object(review, "shared_reader", os.open), \
                 patch.object(sys, "stdin", io.StringIO(str(TIME-1) + "\n")), \
                 patch.object(review, "deliver", side_effect=AssertionError("unexpected send")):
             review.main()

@@ -3,7 +3,7 @@
 // responses can authorize a review.
 import { execFile } from 'node:child_process'
 import { createReadStream, existsSync } from 'node:fs'
-import { mkdir, readFile, readdir, realpath, rename, rm, stat, writeFile } from 'node:fs/promises'
+import { mkdir, open, readFile, readdir, realpath, rename, rm, stat, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { createInterface } from 'node:readline'
 import { setTimeout as sleep } from 'node:timers/promises'
@@ -12,6 +12,7 @@ import * as zlib from 'node:zlib'
 import { desktopOrigins, isLocalCodexUsage, isModelRoute, isResponsesEndpoint, sessionSurface, samePath,
   sharedCallLimit, supportedModelProvider, threadSurface } from './handoff.mjs'
 import { scanLog, usageArchives } from './logs.mjs'
+import { readMeterRows } from './usage.mjs'
 import { sandboxFor, threadId, withServer, writerHeld } from './successor.mjs'
 import { indexedThreads, parentOf } from './threads.mjs'
 
@@ -28,7 +29,7 @@ const context = /^(?:Sent by Codex from task |<(?:environment_context|turn_abort
 const report = (id, status) => console.info('[pirten-review]', id.slice(-8), status)
 const stamp = async file => {
   const info = await stat(file)
-  return {size: info.size, mtime: info.mtimeMs}
+  return {size: info.size, mtime: info.mtimeMs, ino: info.ino, dev: info.dev}
 }
 
 async function* events(file) {
@@ -68,13 +69,19 @@ export function indexResponse(index, row, exhausted) {
   const model = row.req || row.provider + '/' + row.model
   const entry = {session: row.session, model, replyLimit,
     provider: row.provider, tools: Boolean(row.up_parts?.tools)}
-  const id = row.response_id
+  mergeResponse(index, row.response_id, entry)
+}
+
+function mergeResponse(index, id, entry) {
   index.set(id, index.has(id) && !equal(index.get(id), entry) ? null : entry)
 }
 
-async function responseIndex(file, cache) {
+export async function responseIndex(file, cache) {
   const archives = await usageArchives(file)
-  const versions = await Promise.all(archives.map(stamp))
+  const [live, ...versions] = await Promise.all([stamp(file).catch(error => {
+    if (error.code !== 'ENOENT') throw error
+    return null
+  }), ...archives.map(stamp)])
   if (!equal(cache.archives, {archives, versions})) {
     const past = new Map(), exhausted = new Set()
     for (const name of archives) {
@@ -86,15 +93,44 @@ async function responseIndex(file, cache) {
     cache.archives = {archives, versions}
     cache.live = undefined
   }
-  const live = existsSync(file) ? await stamp(file) : null
-  if (!equal(cache.live, live)) {
-    const index = new Map(cache.past)
-    const exhausted = new Set(cache.pastExhausted)
-    if (live) await scanLog(file, row => indexResponse(index, row, exhausted))
-    cache.exhausted = exhausted
-    cache.index = index
-    cache.live = live
+  if (equal(cache.live, live)) return cache.index
+  // Stage the new rows until the entire read succeeds. Rotation or a
+  // rewritten boundary discards all live counts, including old 400s.
+  let rebuild = !cache.live || !live || live.size <= cache.live.size
+  const added = new Map(), limits = new Set()
+  if (cache.reader && (!live || cache.live?.ino !== live.ino || cache.live.dev !== live.dev)) {
+    await cache.reader.close()
+    cache.reader = undefined
   }
+  let cursor
+  if (live) {
+    // The dedicated worker keeps one shared read handle until rotation/stop.
+    if (cache.keepOpen) cache.reader ??= await open(file, 'r')
+    try {
+      cursor = await readMeterRows(file, rebuild ? undefined : cache.cursor,
+        () => { rebuild = true }, row => indexResponse(added, row, limits),
+        {maxBytes: Infinity, reader: cache.reader, parse: line => JSON.parse(line.replace(/^\0+/, ''))})
+      // Windows path stat can report dev=0 even when fstat has a volume ID.
+      if (live.ino !== cursor.ino || live.size > cursor.size ||
+          (live.size === cursor.size && live.mtime !== cursor.mtimeMs)) {
+        throw new Error('usage-changed')
+      }
+      live.size = cursor.size
+      live.mtime = cursor.mtimeMs
+    } catch (error) {
+      await cache.reader?.close()
+      cache.reader = undefined
+      throw error
+    }
+  }
+  if (rebuild) {
+    cache.index = new Map(cache.past)
+    cache.exhausted = new Set(cache.pastExhausted)
+  }
+  for (const [id, entry] of added) mergeResponse(cache.index, id, entry)
+  for (const key of limits) cache.exhausted.add(key)
+  cache.live = live
+  cache.cursor = cursor
   return cache.index
 }
 
@@ -207,7 +243,7 @@ export async function summarize(records, id, index, observation = {}, home) {
             ['multi_agent.subagent_notification'])) continue
       complete = undefined
       if (item.type === 'message' && item.role === 'user') {
-        const input = userInput(item.content)
+        const input = observation.worker && item.inputEvidence || userInput(item.content)
         pendingRules ||= input.rules
         if (!agentPath) asked ||= input.task
       } else if (agentPath && item.type === 'agent_message' && item.recipient === agentPath &&
@@ -601,10 +637,10 @@ async function saveTracking(file, settings, now, threads) {
 }
 
 export function reviewScanner(home, usage, {lookup = indexedThreads, send = deliver, now = Date.now,
-    output = path.join(home, 'pirten-handoff')} = {}) {
+    output = path.join(home, 'pirten-handoff'), cache = {}} = {}) {
   const ledger = path.join(output, 'reviews')
   const tracking = path.join(output, 'subagents.json')
-  const cache = {}, known = new Map()
+  const known = new Map()
   let children, previous, dirty = false
   return async (settings, commands, active) => {
     if (!existsSync(path.join(home, 'state_5.sqlite'))) throw new Error('missing-index')

@@ -1,10 +1,11 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { mkdir, mkdtemp, readFile, readdir, realpath, rm, utimes, writeFile } from 'node:fs/promises'
+import { appendFile, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, utimes, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
-import { assignReview, deliver, directReview, finishReviews, indexResponse, reviewScanner, summarize } from '../review.mjs'
+import { assignReview, deliver, directReview, finishReviews, indexResponse, responseIndex, reviewScanner, summarize } from '../review.mjs'
+import { scanLog, usageArchives } from '../logs.mjs'
 
 const uuid = n => '01a22222-aaaa-7000-8000-' + String(n).padStart(12, '0')
 const root = uuid(1), id = uuid(2), turn = uuid(3)
@@ -44,6 +45,49 @@ async function repo(t) {
   git('commit', '--allow-empty', '--no-gpg-sign', '-m', 'offline')
   return home
 }
+
+test('live review index matches full replay across appends, conflicts, partial writes and rotation', async t => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'review-log-'))
+  t.after(() => rm(dir, {recursive:true, force:true}))
+  const file = path.join(dir, 'usage.jsonl'), cache = {keepOpen: true}
+  t.after(() => cache.reader?.close())
+  async function check() {
+    const expected = new Map(), limits = new Set()
+    for (const name of [...await usageArchives(file), file]) {
+      await scanLog(name, row => indexResponse(expected, row, limits))
+    }
+    const actual = await responseIndex(file, cache)
+    assert.deepEqual(actual, expected)
+    assert.deepEqual(cache.exhausted, limits)
+    return actual
+  }
+  await writeFile(file, '\0' + lines([usage(1)]))
+  const first = await check()
+  const limit = {...usage(2), status:400, upstream_status:400, err:'本会话累计调用已达 140 次上限'}
+  const tail = Buffer.from(lines([{...usage(4), note:'中文'}]))
+  await appendFile(file, lines([limit, usage(3), {...usage(3), session:id}]))
+  await appendFile(file, tail.subarray(0,-4))
+  assert.equal(await check(), first)
+  assert.equal(first.get('reply-3'), null)
+  assert.equal(cache.exhausted.size, 1)
+  assert.equal(first.has('reply-4'), false)
+  await appendFile(file, tail.subarray(-4))
+  await appendFile(file, lines([{...usage(1), req:'pirten/other'}]))
+  assert.equal(await check(), first)
+  assert.equal(first.get('reply-1'), null)
+  await writeFile(file, lines(Array.from({length:10}, (_,i) => usage(i+10))))
+  await check()
+  assert.equal(cache.exhausted.size, 0)
+  await writeFile(file, lines([usage(8)]))
+  await check()
+  const archive = path.join(dir, 'usage-archive')
+  await mkdir(archive)
+  await rename(file, path.join(archive, 'usage-1.jsonl'))
+  await writeFile(file, lines([{...usage(8), session:id}, usage(9)]))
+  assert.equal((await check()).get('reply-8'), null)
+  await rm(file)
+  assert.deepEqual([...(await responseIndex(file, cache)).keys()], ['reply-8'])
+})
 
 test('Windows review counts a desktop openai child only with matched Magpie responses', async () => {
   const history = structuredClone(events)

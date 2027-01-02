@@ -198,6 +198,9 @@ export class Workers {
         if (this.bound.get(thread) === route) await this.event(id, 'turn/completed', {threadId:thread, turn})
       })
     })
+    // Each binding lives for one worker turn. Keep its scan state in memory
+    // only, so a restart can replay from the original job cursor.
+    route.metrics = {}
     this.bound.set(thread, route)
   }
 
@@ -276,8 +279,9 @@ export class Workers {
   }
 
   async count(job) {
-    job.firstRequest ??= this.bound.get(job.thread)?.first
-    const info = await this.metrics(this.home, this.usage, job).catch(() => undefined)
+    const route = this.bound.get(job.thread)
+    job.firstRequest ??= route?.first
+    const info = await this.metrics(this.home, this.usage, job, route?.metrics).catch(() => undefined)
     if (info?.counts) job.counts = info.counts
     else if (job.counts) job.counts = {...job.counts, confirmed:false, met:false}
     return info
@@ -291,7 +295,9 @@ export class Workers {
     job.issue = job.state === 'failed' ? 'Codex 本轮失败' : undefined
     job.measured = undefined
     let info = await this.count(job)
-    this.bound.get(job.thread)?.close()
+    const route = this.bound.get(job.thread)
+    route?.close()
+    if (route) route.metrics = undefined
     const answer = job.reviewTask ? job.reviewResult : job.result
     if (!stopping && !job.pending && job.state === 'completed' && answer?.trimStart().startsWith(questionPrefix)) {
       const question = answer.trimStart().slice(questionPrefix.length).trim()

@@ -6,6 +6,7 @@ import { finishReviews, reviewScanner } from './review.mjs'
 import { isStopped } from './stop.mjs'
 
 let scan, current, stopped = false
+const cache = {keepOpen: true}
 
 async function settings({home, config, folder, since}) {
   if (stopped) return
@@ -23,6 +24,7 @@ self.onmessage = async ({data}) => {
   if (data.stop) {
     stopped = true
     await current?.catch(() => {})
+    await cache.reader?.close()
     await finishReviews()
     // Bun releases the worker when the last message listener is removed.
     self.onmessage = null
@@ -31,7 +33,7 @@ self.onmessage = async ({data}) => {
   try {
     const options = await settings(data)
     if (!options) return self.postMessage({stopped: true})
-    scan ||= reviewScanner(data.home, data.usage)
+    scan ||= reviewScanner(data.home, data.usage, {cache})
     current = scan(options, data.commands, async () => isDeepStrictEqual(options, await settings(data)))
     await current
     self.postMessage({available: data.commands.length > 0})

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import ctypes as ct
 import gzip
+import hashlib
 import json
 import os
 import queue
@@ -14,7 +15,7 @@ import tempfile
 import threading
 import time
 import zlib
-from contextlib import closing
+from contextlib import closing, nullcontext
 from dataclasses import dataclass, replace
 from datetime import datetime
 from functools import lru_cache
@@ -437,24 +438,89 @@ def indexed_parent(tid, source):
 
 
 def gateway_rows(file):
-    # A partial write at EOF or an old damaged line must not hide other agents.
     with (gzip.open if file.suffix == ".gz" else open)(file, "rb") as stream:
-        for line in stream:
-            if b'response_id' not in line and b'400' not in line:
-                continue
-            try:
-                row = json.loads(line.lstrip(b"\0"))
-            except (UnicodeError, ValueError):
-                continue
-            if isinstance(row, dict):
-                yield row
+        yield from gateway_records(stream)
+
+
+def gateway_records(lines):
+    # A partial write at EOF or an old damaged line must not hide other agents.
+    for line in lines:
+        if b'response_id' not in line and b'400' not in line:
+            continue
+        try:
+            row = json.loads(line.lstrip(b"\0"))
+        except (UnicodeError, ValueError):
+            continue
+        if isinstance(row, dict):
+            yield row
+
+
+def shared_reader(file, flags):
+    if sys.platform != 'win32':
+        return os.open(file, flags)
+    import msvcrt
+    # Keep rotation possible while the scheduler is idle. Python open() on
+    # Windows normally shares reads and writes but denies rename/delete.
+    read, share_read_write_delete, open_existing = 0x80000000, 7, 3
+    handle = same_tab.checked('usage', same_tab.kernel.CreateFileW, file, read, share_read_write_delete,
+                              None, open_existing, 0, None)
+    try:
+        return msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
+    except OSError:
+        same_tab.kernel.CloseHandle(ct.c_void_p(handle))
+        raise
+
+
+class UsageReader:
+    stream = None
+
+    def close(self):
+        if self.stream:
+            self.stream.close()
+            self.stream = None
+
+    def open(self, file, identity):
+        if not self.stream or self.identity != identity:
+            self.close()
+            self.stream = open(file, 'rb', opener=shared_reader)
+            self.identity = identity
+        # Discard any buffered bytes from a previous snapshot before seeking.
+        self.stream.seek(0, os.SEEK_END)
+        return self.stream
+
+
+def complete_lines(stream, start, end):
+    stream.seek(start)
+    while start < end:
+        line = stream.readline(end - start)
+        if not line:
+            raise OSError("usage truncated during indexing")
+        if not line.endswith(b"\n"):
+            stream.seek(start)
+            break
+        start += len(line)
+        yield line
+
+
+def usage_file_version(file):
+    info = file.stat()
+    return info.st_size, info.st_mtime_ns, info.st_dev, info.st_ino
 
 
 def usage_version(folder):
     file = folder / "usage.jsonl"
     archives = sorted((folder / "usage-archive").glob("*.jsonl*"))
-    return (version(file) if file.exists() else None,
-            tuple((p, version(p)) for p in archives if p.is_file()))
+    return (usage_file_version(file) if file.exists() else None,
+            tuple((p, usage_file_version(p)) for p in archives if p.is_file()))
+
+
+def usage_boundary(stream, offset):
+    length = min(offset, 256)
+    stream.seek(offset - length)
+    tail = stream.read(length)
+    if len(tail) != length:
+        raise OSError("usage truncated during indexing")
+    return hashlib.sha256(tail).digest()
 
 
 def child_usage(folder, cache, stamp):
@@ -474,11 +540,33 @@ def child_usage(folder, cache, stamp):
         cache["past"] = usage_index(retired(), exhausted=cache["past_exhausted"])
         cache["archives"] = archives
     file = folder / "usage.jsonl"
-    exhausted = cache["past_exhausted"].copy()
-    current = usage_index(gateway_rows(file), exhausted=exhausted) if current_stamp else {}
-    for rid, row in cache["past"].items():
+    prior, prior_archives = cache.get("usageStamp", (None, None))
+    reader = cache.get("reader")
+    append = False
+    limits = set()
+    added, boundary, offset = {}, None, 0
+    if current_stamp:
+        with nullcontext(reader.open(file, current_stamp[2:])) if reader else file.open('rb') as stream:
+            append = (prior and archives == prior_archives and current_stamp[2:] == prior[2:]
+                      and current_stamp[0] > prior[0] and usage_boundary(stream, cache['offset']) == cache['boundary'])
+            lines = complete_lines(stream, cache['offset'] if append else 0, current_stamp[0])
+            added = usage_index(gateway_records(lines), exhausted=limits)
+            offset = stream.tell()
+            boundary = usage_boundary(stream, offset)
+        # Later appends belong to the next tick. A rotation invalidates this one.
+        after = usage_file_version(file)
+        if after[2:] != current_stamp[2:] or (after[0] <= current_stamp[0] and after != current_stamp):
+            if reader:
+                reader.close()
+            raise OSError("usage changed during indexing")
+    elif reader:
+        reader.close()
+    current = cache["index"] if append else cache["past"].copy()
+    exhausted = cache["exhausted"] if append else cache["past_exhausted"].copy()
+    for rid, row in added.items():
         current[rid] = row if current.get(rid, row) == row else None
-    cache.update(usageStamp=stamp, index=current, exhausted=exhausted)
+    exhausted.update(limits)
+    cache.update(usageStamp=stamp, index=current, exhausted=exhausted, boundary=boundary, offset=offset)
     return current
 
 
@@ -529,8 +617,9 @@ def track_children(home, folder, settings, cache, now):
     """Observe every child, including busy and unselected threads. Never dispatch from saved data."""
     since, _, _ = settings
     if settings != cache.get("settings"):
+        reader = cache.get("reader")
         cache.clear()
-        cache.update(settings=settings, dirty=True)
+        cache.update(settings=settings, dirty=True, reader=reader)
     file = home / "pirten-handoff" / "subagents.json"
     if "children" not in cache:
         try:
@@ -1159,10 +1248,15 @@ def scan(home, folder, settings, cache, now, send, active):
 
 
 def main():
+    with closing(UsageReader()) as reader:
+        run_scheduler(reader)
+
+
+def run_scheduler(reader):
     home = Path(os.getenv("CODEX_HOME") or Path.home() / ".codex").resolve()
     folder = Path(os.getenv("XDG_CONFIG_HOME") or (Path.home() / ".config")) / "magpie"
     codex = sys.argv[1:]
-    cache = {}
+    cache = {"reader": reader}
 
     def send(*args):
         return deliver(home, codex, *args)

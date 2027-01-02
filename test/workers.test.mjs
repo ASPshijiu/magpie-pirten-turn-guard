@@ -2,12 +2,12 @@ import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { existsSync } from 'node:fs'
-import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises'
+import { appendFile, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
 import { Workers } from '../workers.mjs'
-import { measure } from '../worker-session.mjs'
+import { logPosition, measure } from '../worker-session.mjs'
 import { workerRequest, workerResponse } from '../worker-gateway.mjs'
 import { recordStop } from '../stop.mjs'
 
@@ -605,6 +605,63 @@ test('closing, cancelling, new instructions or deselecting a provider prevents a
   assert.equal(calls('turn/steer').length,0)
 })
 
+test('live worker polls rejoin late replies, reject a partial turn and follow a rewind', async t => {
+  const {home, usage} = await setup(t)
+  const thread = uuid(2), turn = uuid(3), started = Date.now()-1000
+  const folder = path.join(home,'sessions','2027','01','02')
+  await mkdir(folder,{recursive:true})
+  const file = path.join(folder,'rollout-2027-01-02T12-00-00-'+thread+'.jsonl')
+  const event = (type,payload) => ({type,payload,timestamp:new Date().toISOString()})
+  const token = response_id => event('token_usage_record',{thread_id:thread,session_id:thread,turn_id:turn,model,response_id})
+  const row = {session:thread,provider:'pirten',agent:'pirten_guard',kind:'pirten_worker',req:model,
+    ep:'/v1/responses',status:200,upstream_status:200,stop:'completed',out:17,up_parts:{tools:1},
+    response_id:'a',t:new Date().toISOString(),ms:10}
+  await writeFile(usage,lines([{...row, req:'pirten/old'}]))
+  const job = {thread,turn,model,started,cursor:await logPosition(usage)}
+  const initial = [event('session_meta',{id:thread,session_id:thread,originator:'pirten_guard',
+    thread_source:'pirten_worker',source:'vscode',model_provider:'magpie'}),
+    event('event_msg',{type:'task_started',turn_id:turn}),
+    event('response_item',{type:'message',role:'user',content:'project task body'}),
+    event('response_item',{type:'function_call',call_id:'call',arguments:'command body'}),token('a')]
+  await writeFile(file,lines(initial))
+  await appendFile(usage,lines([row]))
+  const cache = {}
+  async function check() {
+    const result = await measure(home,usage,job,cache)
+    assert.deepEqual(result,await measure(home,usage,job))
+    return result
+  }
+  const first = await check()
+  assert.equal(first.counts.replies,1)
+  first.counts.replies = 99
+  assert.equal((await check()).counts.replies,1)
+  const offset = cache.log.cursor.offset
+  await appendFile(file,lines([event('response_item',{type:'function_call_output',call_id:'call',output:'private output'}),token('b')]))
+  const reply = lines([{...row,response_id:'b'}])
+  await appendFile(usage,reply.slice(0,-2))
+  assert.equal((await check()).counts.confirmed,false)
+  assert.equal(cache.log.cursor.offset,offset)
+  await appendFile(usage,reply.slice(-2))
+  const updated = await check()
+  assert.equal(updated.counts.replies,2)
+  assert.equal(updated.counts.pair,true)
+  assert.ok(cache.log.cursor.offset > offset)
+  assert.doesNotMatch(JSON.stringify(cache.history),/project task body|command body|private output/)
+  const end = lines([event('event_msg',{type:'task_complete',turn_id:turn})])
+  await appendFile(file,end.slice(0,-3))
+  await assert.rejects(measure(home,usage,job,cache),/incomplete-record/)
+  await appendFile(file,end.slice(-3))
+  assert.equal((await check()).review.replies,2)
+  const branch = file.slice(0,-6)+'_'+uuid(20)+'.jsonl'
+  await writeFile(branch,lines(initial)+end)
+  assert.equal((await check()).counts.replies,1)
+  await appendFile(usage,lines([{...row,req:'pirten/other'}]))
+  assert.equal((await check()).counts,undefined)
+  assert.equal((await check()).review,undefined)
+  await writeFile(usage,'')
+  assert.equal((await check()).counts,undefined)
+})
+
 test('own response IDs count task, AGENTS once, 15 replies and complete tool exchange; a 404 or another turn never continues',async t => {
   const {home,usage} = await setup(t)
   const thread = uuid(2), turn = uuid(3), started = Date.now()-3000
@@ -677,10 +734,15 @@ test('own response IDs count task, AGENTS once, 15 replies and complete tool exc
   const end = event('event_msg',{type:'task_complete',turn_id:turn})
   await writeFile(file,lines([...own,end]))
   await writeFile(usage,lines(tagged))
-  const stats = await measure(home,usage,fork)
+  const cache = {}
+  const stats = await measure(home,usage,fork,cache)
   assert.equal(stats.counts.met,true)
   assert.equal(stats.counts.questions,2)
   assert.equal(stats.review.thread,thread)
+  await writeFile(manager,prefix)
+  assert.equal((await measure(home,usage,fork,cache)).counts.met,false)
+  await writeFile(manager,prefix+lines([rules]))
+  assert.equal((await measure(home,usage,fork,cache)).counts.met,true)
   assert.equal((await measure(home,usage,{...fork,parent:uuid(8)})).counts.met,false)
   // A WebSocket may return HTTP 200 and an ID without a completed Codex reply.
   // The gateway saw 15 IDs, but only 14 reached the worker.
@@ -696,5 +758,8 @@ test('own response IDs count task, AGENTS once, 15 replies and complete tool exc
   await writeFile(usage,lines([...tagged,{...failure,kind:'pirten_worker'}]))
   end.payload.error = {message:failure.err}
   await writeFile(file,lines([...own,end]))
-  assert.equal((await measure(home,usage,fork)).limit,true)
+  assert.equal((await measure(home,usage,fork,cache)).limit,true)
+  const expired = Date.now() + 61000
+  t.mock.method(Date,'now',() => expired)
+  assert.equal((await measure(home,usage,fork,cache)).limit,false)
 })

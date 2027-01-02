@@ -1,10 +1,9 @@
-import { createReadStream } from 'node:fs'
 import { stat } from 'node:fs/promises'
-import { createInterface } from 'node:readline'
 import { appServer, threadId } from './successor.mjs'
 import { codexBinaries, macBinaries } from './launch.mjs'
-import { candidate, findRollout, handoffError, samePath, threadLines, unsafeFailure } from './handoff.mjs'
-import { indexResponse, summarize } from './review.mjs'
+import { candidate, findRollout, handoffError, historyChain, linesOf, samePath, unsafeFailure } from './handoff.mjs'
+import { indexResponse, summarize, userInput } from './review.mjs'
+import { readMeterRows } from './usage.mjs'
 
 export async function connect(home, binaries = process.platform === 'darwin' ? macBinaries : codexBinaries) {
   const env = {...process.env, CODEX_HOME: home}
@@ -110,45 +109,109 @@ export async function logPosition(file) {
   }
 }
 
-async function* records(file, start = 0) {
-  const stream = createReadStream(file, {start})
+async function workerUsage(file, job, previous) {
+  let index = new Map(previous?.index), last = previous?.last
+  const reset = () => {
+    index.clear()
+    last = undefined
+  }
+  function visit(record) {
+    if (record.session !== job.thread || record.agent !== 'pirten_guard') return
+    const row = record.kind === 'pirten_worker' ? {...record, kind:undefined} : record
+    if (row.kind && row.kind !== 'compact') return
+    if (row.provider !== 'pirten' || row.stop === 'completed') indexResponse(index, row)
+    if (Date.parse(row.t) >= job.started) last = row
+  }
   try {
-    for await (const line of createInterface({input:stream, crlfDelay:Infinity})) {
-      try { yield JSON.parse(line) } catch { /* Codex may still be appending a record. */ }
+    const cursor = await readMeterRows(file, previous?.cursor, reset, visit, {from:job.cursor, maxBytes:Infinity})
+    return {cursor, index, last}
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error
+    return {index:new Map()}
+  }
+}
+
+// Keep the evidence needed to rejoin late gateway rows, never message bodies,
+// tool arguments or tool output. Every response_item still clears completion.
+function evidence({type, payload, timestamp}) {
+  if (type === 'session_meta') {
+    const {id, session_id, originator, thread_source, model_provider, source, forked_from_id, history_base} = payload
+    return {type, payload:{id, session_id, originator, thread_source, model_provider, source, forked_from_id, history_base}}
+  }
+  if (type === 'response_item') {
+    const item = {type:payload.type, role:payload.role, call_id:payload.call_id}
+    if (item.type === 'message' && item.role === 'user') item.inputEvidence = userInput(payload.content)
+    if (item.type === 'additional_tools' && Array.isArray(payload.tools)) {
+      item.tools = payload.tools.map(tool => ({name:tool?.name}))
     }
-  } finally { stream.destroy() }
+    return {type, payload:item}
+  }
+  if (type === 'token_usage_record') {
+    const {thread_id, session_id, turn_id, response_id, model} = payload
+    return {type, payload:{thread_id, session_id, turn_id, response_id, model}}
+  }
+  if (type === 'event_msg' && ['task_started','task_complete','turn_aborted'].includes(payload.type)) {
+    const {type:event, turn_id, error} = payload
+    return {type, timestamp, payload:{type:event, turn_id, error}}
+  }
+}
+
+async function unchanged(versions) {
+  const matches = await Promise.all(Array.from(versions, async ([file, before]) => {
+    const now = await stat(file).catch(() => undefined)
+    return now && now.ino === before.ino && now.mtimeMs === before.mtimeMs && now.size === before.size &&
+      (before.ctimeMs == null || now.ctimeMs === before.ctimeMs)
+  }))
+  return matches.every(Boolean)
+}
+
+async function workerHistory(home, file, previous) {
+  let reuse = previous?.file === file && await unchanged(previous.bases)
+  const added = []
+  const cursor = await readMeterRows(file, reuse ? previous.cursor : undefined, () => { reuse = false }, event => {
+    const record = evidence(event)
+    if (record) added.push(record)
+  }, {maxBytes:Infinity, strict:true})
+  if (reuse) return {...previous, cursor, records:previous.records.concat(added)}
+
+  const records = [], bases = new Map()
+  const chain = await historyChain(home, file)
+  for (const segment of chain?.slice(0, -1) || []) {
+    bases.set(segment.file, await stat(segment.file))
+    for await (const line of linesOf(segment)) {
+      if (!line.trim()) continue
+      const record = evidence(JSON.parse(line))
+      if (record) records.push(record)
+    }
+  }
+  // An unavailable manager can become readable on the following poll.
+  return {file:chain && file, cursor, bases, records:records.concat(added)}
 }
 
 // Count only this worker's confirmed Responses calls. Missing/rotated data is never approval to retry.
-export async function measure(home, usage, job) {
-  const file = await findRollout(home, job.thread)
+export async function measure(home, usage, job, cache) {
+  const key = JSON.stringify([home, usage, job.thread, job.parent, job.turn, job.started, job.model,
+    job.cursor, job.firstRequest])
+  const sameTurn = cache?.key === key
+  // A new dated directory or rewind branch also invalidates the snapshot.
+  // Never cache a failure decision: its 60-second window must be rechecked.
+  if (sameTurn && cache.result && await unchanged(cache.versions)) return structuredClone(cache.result)
+  const versions = cache && new Map()
+  const file = await findRollout(home, job.thread, undefined, versions)
   if (!file) return
-  const index = new Map(), observation = {worker:true, firstRequest:job.firstRequest}
-  const cursor = await logPosition(usage)
-  const start = job.cursor?.ino === cursor.ino && job.cursor?.size <= cursor.size ? job.cursor.size : 0
+  const [log, history] = await Promise.all([
+    workerUsage(usage, job, sameTurn ? cache.log : undefined),
+    workerHistory(home, file, sameTurn ? cache.history : undefined)
+  ])
+  const {index, last} = log
+  const observation = {worker:true, firstRequest:job.firstRequest}
   const provider = job.model.split('/')[0]
-  let last
-  if (cursor.size > start) {
-    for await (const record of records(usage, start)) {
-      if (record?.session !== job.thread || record.agent !== 'pirten_guard') continue
-      // Magpie tags a custom thread source as its request kind. Treat it as
-      // the primary request only inside this worker's own session.
-      const row = record.kind === 'pirten_worker' ? {...record, kind:undefined} : record
-      if (row.kind && row.kind !== 'compact') continue
-      // Workers were introduced after the gateway began logging stop and
-      // output usage. Never apply the legacy log fallback to their streams.
-      if (row.provider !== 'pirten' || row.stop === 'completed') indexResponse(index, row)
-      if (Date.parse(row.t) >= job.started) last = row
-    }
-  }
   let own = false, failed = false, finished
   async function* events() {
     // Codex stores a fork's initial AGENTS.md in its blank manager. Follow only
     // the referenced prefix, never the manager's subsequent messages or usage.
     let manager = false, preamble, definitions
-    for await (const line of threadLines(home, file)) {
-      if (!line.trim()) continue
-      const event = JSON.parse(line)
+    for (const event of history.records) {
       const item = event.payload
       if (event.type === 'session_meta') {
         manager = item?.id === job.parent && item.session_id === job.parent &&
@@ -189,7 +252,15 @@ export async function measure(home, usage, job) {
     latest?.provider === provider && latest.model === job.model && Number.isFinite(finished)
     ? {thread:job.thread, parent:job.parent, turn:job.turn, provider, finished, direct:true,
         replyLimit:latest.replyLimit, ...stats} : undefined
-  return {review, limit:Boolean(limit), trigger:request?.trigger, compact:request?.compact,
+  const result = {review, limit:Boolean(limit), trigger:request?.trigger, compact:request?.compact,
     counts:stats && {...stats, confirmed,
       met:confirmed && !stats.missingQuestions && !stats.missingReplies && stats.tools && stats.pair}}
+  if (cache) {
+    versions.set(file, history.cursor)
+    for (const [name, version] of history.bases) versions.set(name, version)
+    if (log.cursor) versions.set(usage, log.cursor)
+    Object.assign(cache, {key, log, history, versions, result:undefined})
+    if (history.file && log.cursor && !failed && last?.status === 200) cache.result = structuredClone(result)
+  }
+  return result
 }

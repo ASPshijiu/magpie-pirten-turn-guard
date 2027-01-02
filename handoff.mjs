@@ -196,8 +196,11 @@ export function candidate(row, now, provider, target, desktop = false, options =
     ...(compact ? { kind: 'compact' } : {}) }
 }
 
-async function entries(folder) {
-  try { return await readdir(folder) } catch (error) {
+async function entries(folder, versions) {
+  try {
+    if (versions) versions.set(folder, await stat(folder))
+    return await readdir(folder)
+  } catch (error) {
     if (error.code === 'ENOENT' || error.code === 'ENOTDIR') return []
     throw error
   }
@@ -205,18 +208,18 @@ async function entries(folder) {
 
 // Codex CLI uses the local date at thread creation, also encoded in its UUIDv7.
 // sessions/YYYY/MM/DD folders from the day before that, in case the time zone moved.
-async function* dayFolders(home, id) {
+async function* dayFolders(home, id, versions) {
   const made = new Date(parseInt(id.replaceAll('-', '').slice(0, 12), 16) - 86_400_000)
   const [y, m, d] = [made.getFullYear(), made.getMonth() + 1, made.getDate()].map(n => String(n).padStart(2, '0'))
   const root = path.join(home, 'sessions')
-  for (const year of await entries(root)) {
+  for (const year of await entries(root, versions)) {
     if (year < y) continue
-    for (const month of await entries(path.join(root, year))) {
+    for (const month of await entries(path.join(root, year), versions)) {
       if (year + month < y + m) continue
-      for (const day of await entries(path.join(root, year, month))) {
+      for (const day of await entries(path.join(root, year, month), versions)) {
         if (year + month + day < y + m + d) continue
         const folder = path.join(root, year, month, day)
-        yield [folder, await entries(folder)]
+        yield [folder, await entries(folder, versions)]
       }
     }
   }
@@ -224,10 +227,10 @@ async function* dayFolders(home, id) {
 
 // A thread's current record. A rewind or revert continues the same thread in
 // rollout-<time>-<thread>_<branch>.jsonl, dated when it happened.
-export async function findRollout(home, id, target) {
+export async function findRollout(home, id, target, versions) {
   if (!sessionId.test(id)) return
   let original, branch, newest = ''
-  for await (const [folder, names] of dayFolders(home, id)) {
+  for await (const [folder, names] of dayFolders(home, id, versions)) {
     for (const name of names) {
       if (!name.startsWith('rollout-') || !name.endsWith('.jsonl')) continue
       const stem = name.slice(0, -6)
@@ -259,7 +262,7 @@ async function findBase(home, ref) {
 }
 
 // The lines of a record, or of its first `end` bytes.
-async function* linesOf(segment, hash) {
+export async function* linesOf(segment, hash) {
   if (segment.text) return yield* segment.text
   if (segment.file.endsWith('.zst')) {
     const decompress = zlib.zstdDecompressSync || globalThis.Bun?.zstdDecompressSync
@@ -300,7 +303,7 @@ async function baseSegment(file, end) {
 // session_meta.history_base names the record holding them and how much of it.
 // Returns the parts oldest first and the thread's own file last, or nothing
 // when a part cannot be read.
-async function historyChain(home, file) {
+export async function historyChain(home, file) {
   const chain = [{file}], seen = new Set()
   let base
   try { base = (await sessionMeta(chain[0]))?.history_base } catch (error) {
