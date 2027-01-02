@@ -567,15 +567,16 @@ export async function threadProgress(home, thread, source, expected) {
 
 async function readProgress(file, source, expected) {
   const progress = {delivered: false, open: false}
-  let turn
+  let turn, model
   await rolloutRecords(file, ({type, timestamp, payload: p}) => {
+    if (type === 'turn_context') model = p.model
     if (type === 'event_msg' && p.type === 'task_started') {
       turn = p.turn_id
       Object.assign(progress, {open: true, aborted: false, turn})
     } else if (type === 'event_msg' && (p.type === 'task_complete' || p.type === 'turn_aborted') &&
         (!p.turn_id || p.turn_id === turn)) {
       Object.assign(progress, {open: false, aborted: p.type === 'turn_aborted', failed: Boolean(p.error),
-        limited: Boolean(p.error) && isLimitError(p.error.message), endedAt: Date.parse(timestamp)})
+        limited: Boolean(p.error) && isLimitError(p.error.message, model), endedAt: Date.parse(timestamp)})
     } else if (type === 'response_item' && p.type === 'message' && p.role === 'user') {
       const text = userText(p)
       if (expected ? messageText(p).includes(expected) : text.match(handoffTag)?.[1] === source) progress.delivered = true
@@ -1966,8 +1967,9 @@ function typed(p) {
 async function sourceAfter(home, source, turnId, strict = false) {
   const file = await findRollout(home, source)
   if (!file) return
-  let passed = false, turn, open = false, spoke = false, answered = false, limited = false, stopped = false
+  let passed = false, turn, model, open = false, spoke = false, answered = false, limited = false, stopped = false
   await rolloutRecords(file, ({type, payload: p}) => {
+    if (type === 'turn_context') model = p.model
     if (type === 'response_item' && typed(p)) spoke = true
     if (type !== 'event_msg') return
     if (p.type === 'task_started') {
@@ -1978,7 +1980,7 @@ async function sourceAfter(home, source, turnId, strict = false) {
       if (passed && (p.turn_id ?? turn) !== turnId) {
         if (p.type === 'turn_aborted') stopped ||= strict || spoke
         else if (!p.error) answered ||= spoke
-        else if (isLimitError(p.error.message)) limited = true
+        else if (isLimitError(p.error.message, model)) limited = true
       }
       if (p.turn_id === turnId) passed = true
       open = false

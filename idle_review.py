@@ -109,7 +109,7 @@ def usage_index(rows, providers=None):
         if not response:
             continue
         model = row.get("req") or row["provider"] + "/" + row.get("model", "")
-        reply_limit = 130 if re.search(r"(?:^|/)gpt(?:[\d._-]|$)", row.get("model") or model, re.I) else 100
+        reply_limit = 140 if re.search(r"(?:^|/)gemini(?:[\d._-]|$)", row.get("model") or model, re.I) else 100
         item = (row.get("session"), row["provider"], model, bool((row.get("up_parts") or {}).get("tools")), reply_limit)
         index[response] = item if index.get(response, item) == item else None
     return index

@@ -44,14 +44,14 @@ test('the desktop sidebar can still load either cached entry after a plugin upgr
   assert.equal(pkg.magpie.options.stopOnRejection, true)
   assert.match(html, /自动接续主会话和子代理/)
   for (const text of [html, pkg.magpie.summary.zh, await read('README.md')]) {
-    assert.match(text, /GPT.*130 轮.*140 次调用.*400K/)
-    assert.doesNotMatch(text, /Gemini|140 轮/i)
-    assert.doesNotMatch(text, /预警|加分|凑轮|340K|111 轮|119 次调用/)
+    assert.match(text, /GPT.*100 轮.*100 次调用.*250K/)
+    assert.match(text, /Gemini.*140 轮.*140 次调用.*1M/i)
+    assert.doesNotMatch(text, /130 轮|400K|340K|111 轮/)
   }
-  assert.match(html, /GPT.*120 次.*其他.*90 次/)
-  assert.match(pkg.magpie.summary.en, /GPT.*130 replies.*140 calls.*400K/)
-  assert.doesNotMatch(pkg.magpie.summary.en, /Gemini|140 replies/i)
-  assert.doesNotMatch(html, /70 轮|100 轮|250K/)
+  assert.match(html, /GPT.*90 次.*Gemini.*130 次/)
+  assert.match(pkg.magpie.summary.en, /GPT.*100 replies.*100 calls.*250K/)
+  assert.match(pkg.magpie.summary.en, /Gemini.*140 replies.*140 calls.*1M/i)
+  assert.match(html, /85 轮.*85 次调用.*212[.]5K/)
   assert.doesNotMatch(html, /preemptEnabled|preemptRounds|preemptCalls/)
   assert.ok(!pkg.files.includes('preempt.mjs'))
   assert.equal(pkg.magpie.options.preemptEnabled, undefined)
@@ -564,7 +564,7 @@ test('Mac 逐条区分接续、等待删除与同步归档，隐藏通知不修�
 
 test('Mac 面板显示 100 轮预警、上下文峰值和静默分钟数，关闭后保留群聊接续',async t=>{
   const {css}=await statusFiles(t)
-  const readings=[{surface:'codexhost',provider:'pirten',member:'reviewer',suffix:'abc123',rounds:78,peak:186200,
+  const readings=[{surface:'codexhost',provider:'pirten',member:'reviewer',suffix:'abc123',rounds:78,calls:85,peak:186200,
     level:'warning',quiet:5,closed:false,text:'不应写入状态页'},
     {surface:'codexhost',provider:'other',suffix:'aabbcc',rounds:2,peak:150,level:'normal',quiet:0}]
   const value=await css({watching:true,meters:readings})
@@ -575,11 +575,11 @@ test('Mac 面板显示 100 轮预警、上下文峰值和静默分钟数，关�
   assert.equal(page.element('#meter-rows').children.length,1)
   const cells=page.element('#meter-rows').children[0].children
   assert.match(cells[0].textContent,/@reviewer.*abc123/)
-  assert.match(cells[1].textContent,/78.*100.*186\.2K/)
+  assert.match(cells[1].textContent,/78.*100.*85.*100.*186\.2K/)
   assert.match(cells[2].textContent,/5 分钟/)
   assert.match(cells[1].textContent,/250K/)
-  page.update(await css({watching:true,meters:[{...readings[0],roundLimit:130,contextLimit:400000}]}))
-  assert.match(page.element('#meter-rows').children[0].children[1].textContent,/78.*130.*186\.2K.*400K/)
+  page.update(await css({watching:true,meters:[{...readings[0],roundLimit:140,contextLimit:1000000}]}))
+  assert.match(page.element('#meter-rows').children[0].children[1].textContent,/78.*140.*85.*140.*186\.2K.*1M/)
   page.update(await css({watching:true,meters:[{...readings[0],contextLimit:1000000}]}))
   assert.match(page.element('#meter-rows').children[0].children[1].textContent,/1M/)
   assert.equal(page.element('#usageMonitor').checked,true)

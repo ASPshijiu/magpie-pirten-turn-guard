@@ -54,6 +54,15 @@ async function fixture(t, model = request.model) {
   return {home, file, log, turn}
 }
 
+test('只有 Gemini 会把明确的 140 轮拦截识别为轮数上限，85% 提醒不触发',()=>{
+  const model='pirten/gemini-3-pro',err='当前会话已达 140 轮上限，请在新会话中继续。'
+  assert.equal(handoffError(err,undefined,model),true)
+  assert.equal(handoffError(err,undefined,'pirten/gpt-6.3-astra'),false)
+  assert.equal(candidate({...row,model,req:model,err},+time,'pirten').trigger,'turn')
+  assert.equal(childCandidate({...row,model,req:model,kind:'collab_spawn',err},+time,'pirten').trigger,'turn')
+  assert.equal(limitType('交接提醒 85 轮 / 85 次调用 / 212.5K 输入','pirten/gpt-6.3-astra'),undefined)
+})
+
 test('main and child errors recognize GPT and legacy session limits', () => {
   for (const text of ['本会话累计调用已达 95 次上限', '单会话助手轮数已达 80 轮上限', '累计调用达到95次上限',
     '当前会话已达 100 轮上限', '本会话累计调用已达100次上限',

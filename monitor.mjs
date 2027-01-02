@@ -4,7 +4,7 @@ import {open} from 'node:fs/promises'
 import path from 'node:path'
 import os from 'node:os'
 import {memberHandles} from './group.mjs'
-import {findRollout,isLocalCodexUsage,threadSurface} from './handoff.mjs'
+import {findRollout,isLocalCodexUsage,threadSurface,pirtenLimits,usageLevel} from './handoff.mjs'
 import {readMeterRows} from './usage.mjs'
 
 const minute=60_000
@@ -14,24 +14,29 @@ const progressEvents=new Set(['agent_message','agent_reasoning','user_message','
 
 function observe(sessions,row,settings,now){
   const target=row.agent==='belay'?'belay':'codexhost'
-  if (!settings.providers.has(row.provider) || row.kind || row.status!==200 || row.upstream_status!==200 ||
-      row.err_type || row.stop && row.stop!=='completed' || row.thread_id && row.thread_id!==row.session ||
-      !count(row.out) || !endpoints.has(row.ep?.split(' → ')[0]) || target==='belay' && !settings.belay ||
+  if (!settings.providers.has(row.provider) || row.kind || row.thread_id && row.thread_id!==row.session ||
+      !endpoints.has(row.ep?.split(' → ')[0]) || target==='belay' && !settings.belay ||
       !isLocalCodexUsage(row,target,true)) return
+  const completed=row.status===200 && row.upstream_status===200 && !row.err_type &&
+    (!row.stop || row.stop==='completed') && count(row.out)>0
   const response=row.response_id || row.rid
+  // 工具往返和重发按独立的上游请求计数。同一请求的重复记录只计一次。
+  const call=row.rid || (completed && response)
   const at=Date.parse(row.t)+Number(row.ms)
-  if (typeof response!=='string' || !response || response.length>256 || !Number.isFinite(at) || at>now+60_000) return
+  if (typeof call!=='string' || !call || call.length>256 || !Number.isInteger(row.upstream_status) ||
+      row.upstream_status<200 || row.upstream_status>599 || !Number.isFinite(at) || at>now+60_000) return
   const key=[row.session,row.provider,target].join('/')
-  const item=sessions.get(key) || {id:row.session,target,provider:row.provider,seen:new Set(),at:0,peak:0}
-  if (item.seen.has(response)) return
-  item.seen.add(response)
-  // 轮数跟随会话。不同模型的上下文窗口不可直接比较。
-  const model=row.model || row.req
-  const contextLimit=model ? (/(?:^|\/)gpt(?:[\d._-]|$)/i.test(model) ? 400_000 :
-    /gemini/i.test(model) ? 1_000_000 : 250_000) : item.contextLimit || 250_000
-  if (item.contextLimit!==contextLimit) {item.contextLimit=contextLimit;item.peak=0}
-  item.peak=Math.max(item.peak,count(row.in)+count(row.cache_read)+count(row.cache_write))
-  item.at=Math.max(at,item.at)
+  const item=sessions.get(key) || {id:row.session,target,provider:row.provider,seen:new Set(),requests:new Set(),at:0,peak:0}
+  item.requests.add(call)
+  if (completed && typeof response==='string' && response.length<=256 && !item.seen.has(response)) {
+    item.seen.add(response)
+    // 重试本身不表示有进展。切换模型窗口后只重新统计输入峰值。
+    const model=row.model || row.req
+    const limits=model || !item.limits ? pirtenLimits(model) : item.limits
+    if (item.limits!==limits) {item.limits=limits;item.peak=0}
+    item.peak=Math.max(item.peak,count(row.in)+count(row.cache_read)+count(row.cache_write))
+    item.at=Math.max(at,item.at)
+  }
   sessions.delete(key)
   if (sessions.size>=256) sessions.delete(sessions.keys().next().value)
   sessions.set(key,item)
@@ -105,19 +110,17 @@ export function createMonitor(home,usage,store=path.join(os.homedir(),'.codexhos
       if (error.code==='ENOENT') return []
       throw error
     }
-    const recent=[...sessions.values()].filter(item=>now-item.at<=30*minute).sort((a,b)=>b.at-a.at)
+    const recent=[...sessions.values()].filter(item=>item.seen.size && now-item.at<=30*minute).sort((a,b)=>b.at-a.at)
     const found=[]
     const handles=settings.groupHandoff && recent.length ?
       await memberHandles(store,new Set(recent.slice(0,12).map(r=>r.id))).catch(()=>undefined) : undefined
     for(const item of recent.slice(0,12)) {
       const state=await activity(home,item,settings,now).catch(()=>undefined)
       if (!state) continue
-      const rounds=item.seen.size,{peak,contextLimit}=item
-      const roundLimit=contextLimit===400_000?130:100
-      const level=rounds>=roundLimit || peak>=contextLimit?'limit':
-        rounds*100>=roundLimit*70 || peak>=contextLimit*0.72?'warning':'normal'
+      const amounts={rounds:item.seen.size,calls:item.requests.size,peak:item.peak,...item.limits}
+      const level=usageLevel(amounts)
       const risk=state.quiet?3:level==='limit'?2:level==='warning'?1:0
-      const view={suffix:item.id.slice(-6),provider:item.provider,rounds,roundLimit,peak,contextLimit,level,...state}
+      const view={suffix:item.id.slice(-6),provider:item.provider,...amounts,level,...state}
       if (state.surface==='codexhost' && handles?.get(item.id)) view.member=handles.get(item.id)
       found.push({risk,view})
     }

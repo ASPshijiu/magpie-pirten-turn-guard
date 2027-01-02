@@ -29,13 +29,13 @@ async function fixture(t){
 
 test('轮数按同一会话和供应商的响应去重，预警不依赖本地轮数触发接续',async t=>{
   const {usage,read}=await fixture(t)
-  await appendFile(usage,Array.from({length:69},(_,i)=>sample(i+1)).join('')+sample(76,{kind:'compact'})+
+  await appendFile(usage,Array.from({length:84},(_,i)=>sample(i+1)).join('')+sample(76,{kind:'compact'})+
     sample(77,{provider:'other'})+sample(78,{status:503})+sample(79,{client_ip:'192.0.2.1'})+sample(80,{out:0})+
     sample(81,{thread_id:id.slice(0,-1)+'e'})+sample(82,{stop:'failed'})+sample(83,{err_type:'canceled'}))
-  const [normal]=await read();assert.equal(normal.rounds,69);assert.equal(normal.peak,9700);assert.equal(normal.level,'normal')
-  await appendFile(usage,sample(70).trimEnd());assert.equal((await read())[0].rounds,69)
+  const [normal]=await read();assert.equal(normal.rounds,84);assert.equal(normal.peak,9700);assert.equal(normal.level,'normal')
+  await appendFile(usage,sample(85).trimEnd());assert.equal((await read())[0].rounds,84)
   await appendFile(usage,'\n');assert.equal((await read())[0].level,'warning')
-  await appendFile(usage,Array.from({length:30},(_,i)=>sample(i+71)).join(''))
+  await appendFile(usage,Array.from({length:15},(_,i)=>sample(i+86)).join(''))
   const [limit]=await read();assert.equal(limit.rounds,100);assert.equal(limit.level,'limit')
   assert.doesNotMatch(JSON.stringify(limit),/resp-|never-display|project|7000-8000/)
   assert.deepEqual(await read(at,{providers:new Set()}),[])
@@ -43,8 +43,8 @@ test('轮数按同一会话和供应商的响应去重，预警不依赖本地�
 
 test('上下文按每次真实用量取峰值，日志轮转和供应商隔离正确',async t=>{
   const {usage,read}=await fixture(t)
-  await appendFile(usage,sample(2,{cache_read:179300})+sample(3,{cache_read:130000}))
-  const [first]=await read();assert.equal(first.peak,180000);assert.equal(first.level,'warning')
+  await appendFile(usage,sample(2,{cache_read:211800})+sample(3,{cache_read:130000}))
+  const [first]=await read();assert.equal(first.peak,212500);assert.equal(first.level,'warning')
   await writeFile(usage,sample(4,{in:241000,cache_read:9000})+sample(5,{provider:'other'}))
   const [second]=await read();assert.equal(second.peak,250000);assert.equal(second.rounds,1);assert.equal(second.level,'limit')
   assert.equal((await read(at,{providers:new Set(['other'])}))[0].peak,9700)
@@ -82,23 +82,40 @@ test('Gemini 按 1M 估算，切换模型族保留轮数且不混用上下文峰
   const entry=(i,peak)=>sample(i,{req:'pirten/gemini-3-pro',in:peak,cache_read:0})
   await appendFile(usage,entry(2,250000))
   const [low]=await read();assert.equal(low.contextLimit,1000000);assert.equal(low.level,'normal')
-  await appendFile(usage,entry(3,720000));assert.equal((await read())[0].level,'warning')
+  await appendFile(usage,entry(3,850000));assert.equal((await read())[0].level,'warning')
   await appendFile(usage,entry(4,1000000));assert.equal((await read())[0].level,'limit')
   await appendFile(usage,sample(5,{model:'gpt-6.3-astra'}))
-  const [gpt]=await read();assert.equal(gpt.rounds,5);assert.equal(gpt.contextLimit,400000)
+  const [gpt]=await read();assert.equal(gpt.rounds,5);assert.equal(gpt.contextLimit,250000)
   assert.equal(gpt.peak,9700);assert.equal(gpt.level,'normal')
 })
 
-test('GPT 按 130 轮和 400K 单次输入提醒，输出不计入输入，未知模型不放宽',async t=>{
+test('GPT 的 85 轮和 212.5K 输入各自独立提醒，100 轮或 250K 达到上限',async t=>{
   const {usage,read}=await fixture(t)
-  const gpt=(i,extra={})=>sample(i,{req:'pirten/gpt-6.3-astra',cache_read:1000,cache_write:2000,in:284999,out:12000,...extra})
-  await writeFile(usage,Array.from({length:90},(_,i)=>gpt(i+1)).join(''))
-  const [before]=await read();assert.equal(before.peak,287999);assert.equal(before.roundLimit,130);assert.equal(before.level,'normal')
-  await appendFile(usage,gpt(91));assert.equal((await read())[0].level,'warning')
-  await appendFile(usage,Array.from({length:38},(_,i)=>gpt(i+92)).join(''));assert.equal((await read())[0].level,'warning')
-  await appendFile(usage,gpt(130));assert.equal((await read())[0].level,'limit')
-  await writeFile(usage,gpt(1,{in:285000}));assert.equal((await read())[0].level,'warning')
-  await appendFile(usage,gpt(2,{in:397000}));assert.equal((await read())[0].level,'limit')
-  await appendFile(usage,gpt(3,{model:'unrelated-gpt',in:10}));const [other]=await read()
-  assert.equal(other.contextLimit,250000);assert.equal(other.roundLimit,100);assert.equal(other.level,'normal')
+  const gpt=(i,extra={})=>sample(i,{req:'pirten/gpt-6.3-astra',cache_read:1000,cache_write:2000,in:209499,out:12000,...extra})
+  await writeFile(usage,Array.from({length:84},(_,i)=>gpt(i+1)).join(''))
+  const [before]=await read();assert.equal(before.peak,212499);assert.equal(before.roundLimit,100);assert.equal(before.level,'normal')
+  await appendFile(usage,gpt(85));assert.equal((await read())[0].level,'warning')
+  await appendFile(usage,Array.from({length:14},(_,i)=>gpt(i+86)).join(''));assert.equal((await read())[0].level,'warning')
+  await appendFile(usage,gpt(100));assert.equal((await read())[0].level,'limit')
+  await writeFile(usage,gpt(1,{in:209500}));assert.equal((await read())[0].level,'warning')
+  await appendFile(usage,gpt(2,{in:247000}));assert.equal((await read())[0].level,'limit')
+})
+
+test('调用按网关请求编号去重，重发不增加轮数，独立达到 85 或 100 次',async t=>{
+  const {usage,read}=await fixture(t)
+  const attempt=i=>sample(1,{rid:'req-'+i,model:'gpt-6.3-astra',...(i>1&&{upstream_status:503,status:503,out:0})})
+  await writeFile(usage,Array.from({length:84},(_,i)=>attempt(i+1)).join('')+attempt(84)+sample(2,{rid:'internal',kind:'composer_predictions'}))
+  const [low]=await read();assert.deepEqual([low.calls,low.rounds,low.level],[84,1,'normal'])
+  await appendFile(usage,attempt(85));const [warning]=await read();assert.deepEqual([warning.calls,warning.rounds,warning.level],[85,1,'warning'])
+  await appendFile(usage,Array.from({length:15},(_,i)=>attempt(i+86)).join(''))
+  const [limit]=await read();assert.deepEqual([limit.calls,limit.rounds,limit.level],[100,1,'limit'])
+  assert.doesNotMatch(JSON.stringify(limit),/req-|resp-/)
+})
+
+test('Gemini 独立使用 140 轮和 140 次调用，原线路别名按实际模型判断',async t=>{
+  const {usage,read}=await fixture(t)
+  const entry=i=>sample(i,{model:'Gemini-3-pro',req:'pirten/gpt-alias'})
+  await writeFile(usage,Array.from({length:139},(_,i)=>entry(i+1)).join(''))
+  const [before]=await read();assert.deepEqual([before.roundLimit,before.contextLimit,before.level],[140,1000000,'warning'])
+  await appendFile(usage,entry(140));assert.equal((await read())[0].level,'limit')
 })

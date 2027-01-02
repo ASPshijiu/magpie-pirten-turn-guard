@@ -164,7 +164,7 @@ test('a native review requires an idle writable thread and restores only that co
   assert.deepEqual(restored, {threadId:id, ...target.permissions})
 })
 
-for (const [upstream, cap] of [['gpt-6.3-astra',130], ['Gemini-3-pro',100], ['other-model',100], [undefined,100]])
+for (const [upstream, cap] of [['gpt-6.3-astra',100], ['Gemini-3-pro',140], ['other-model',100], [undefined,100]])
 test('after two child turns the tool-only shortfall reserves ten replies for ' + (upstream || 'an unknown route'), async t => {
   const home = await repo(t)
   const pathRoot = path.join(home, 'sessions')

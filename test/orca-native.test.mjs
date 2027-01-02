@@ -6,7 +6,7 @@ import path from 'node:path'
 import {createRelay,openChats,readSignals} from '../orca-plugin/src/relay.mjs'
 import {briefPrompt} from '../handoff.mjs'
 import {prepare,source,reader,event,model,date,compact,message,response} from './orca-fixture.mjs'
-const error='unexpected status 400 Bad Request: pirten: 当前会话已达 130 轮上限，请新开会话继续'
+const error='unexpected status 400 Bad Request: pirten: 当前会话已达 100 轮上限，请新开会话继续'
 async function setup(t,options={}) {
   const f=await prepare(t,{err:error,...options}),mem=new Map(),archives=[]
   let clock=+date+10000
@@ -26,8 +26,23 @@ test('独立面板按本机主线程响应去重，不把缓存和输出重复�
   const stat=await readSignals(f.file,source);assert.equal(stat.rounds,1);assert.equal(stat.peak,291000);assert.equal(stat.failure.turn,'old')
   await appendFile(f.file,'{"type":');assert.equal((await readSignals(f.file,source)).failure,undefined)
 })
+test('Orca 独立守护区分 GPT 与 Gemini，在 85% 时只提醒',async t=>{
+  for(const [route,cap,tokens] of [['pirten/gpt-6.3-astra',100,250000],['pirten/gemini-3-pro',140,1000000]]){
+    const f=await setup(t,{turn:{model:route}});f.entry.model=route
+    const rows=[f.meta(source),f.turn('old')]
+    const token=(i,n)=>event('token_usage_record',{thread_id:source,turn_id:'old',response_id:'resp-'+i,usage:{input_tokens:n}})
+    await writeFile(f.file,rows.join('')+token(1,tokens*0.85-1))
+    const g=f.boot();await g.init();const first=(await g.configure({auto:true})).rows[0]
+    assert.deepEqual([first.roundLimit,first.contextLimit,first.label],[cap,tokens,'监听中'])
+    await appendFile(f.file,token(2,tokens*0.85));assert.equal((await g.poll()).rows[0].label,'接近上限')
+    await appendFile(f.file,token(3,tokens));assert.equal((await g.poll()).rows[0].label,'估算已达上限')
+    assert.equal(f.launches(),0);g.dispose()
+  }
+})
+
 test('首次启用不重放，手动补接须重验票据，重载后凭接手回执归档一次',async t=>{
   const f=await setup(t),g=f.boot();await g.init();const s=await g.configure({auto:true});assert.equal(s.rows.length,1)
+  assert.deepEqual([s.rows[0].roundLimit,s.rows[0].contextLimit],[100,250000])
   assert.doesNotMatch(JSON.stringify(s),/继续本地验证|7000-8000|Desktop|pirten\/gpt/)
   assert.equal(f.launches(),0);await g.resume('forged');assert.equal(f.launches(),0)
   await Promise.all([g.resume(s.rows[0].key),g.resume(s.rows[0].key)])

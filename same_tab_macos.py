@@ -40,7 +40,7 @@ NOT_EMPTY = 22
 NO_LIMIT = 23
 SESSION_LIMIT = re.compile(
     r"(?:(?:累计调用(?:次数)?(?:已达到?|达到)?|当前会话已达到?)(?:95|100|140)次(?:调用)?"
-    r"|(?:本|单|当前)会话(?:助手轮数)?(?:已达到?|达到)?(?:80|100|130)轮"
+    r"|(?:本|单|当前)会话(?:助手轮数)?(?:已达到?|达到)?(?:80|100|130|(?P<gemini>140))轮"
     r"|上下文(?:已接近|已达到或接近|已达到?|达到)(?:250K|400K|1M))上限[,。.]"
     r"(?:请|建议|可(?:以)?)(?:直接)?(?:(?:整理|生成|保存|完成|使用)?交接(?:摘要|文档|模板)?(?:后|并)?[,、]?)?"
     r"(?:新开|新建|在新|到新|开启新)(?:一个)?(?:会话|对话)(?:中|里)?(?:继续|接续|续接)"
@@ -1499,7 +1499,8 @@ def composer_status(frame, model, expected=None, check_error=False):
                 end -= 1
             history = "".join("".join(rows[max(0, end - 18):end]).split()).replace("，", ",").upper()
             history = history.replace("跨日不清零,重发也可能计次。", "").replace("跨日不清零,重发也可能计次.", "")
-            if not SESSION_LIMIT.search(history):
+            gemini = re.search(r"(?:^|/)gemini(?:[\d._-]|$)", model, re.I)
+            if not any(gemini or not hit['gemini'] for hit in SESSION_LIMIT.finditer(history)):
                 return NO_LIMIT
         return 0
     if expected == "/new":

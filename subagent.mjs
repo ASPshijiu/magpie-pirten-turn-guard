@@ -39,7 +39,7 @@ export function childCandidate(row, now, provider, maxAge = 60_000, includeGuard
   const ended = startedAt + Number(row.ms)
   if (!Number.isFinite(ended) || ended < startedAt || Math.abs(now - ended) > maxAge) return
   // The usage row only names the root conversation, not the subagent thread.
-  const trigger = limitType(row.err)
+  const trigger = limitType(row.err,row.model || model)
   return {id: row.session, provider, model, startedAt, ended, child: true, ...(trigger && {trigger}),
     ...(mac ? {target:mac.target,desktopOnly:!isModelRoute(model) || row.agent==='pirten_guard'} : {})}
 }
@@ -92,7 +92,7 @@ async function scan(home, file) {
       if (item.type === 'task_complete') {
         seen.running = undefined
         seen.aborted = false
-        seen.end = {at, error: Boolean(item.error), turn: item.turn_id, trigger: limitType(item.error?.message), unsafe: unsafeFailure(item.error?.message)}
+        seen.end = {at, error: Boolean(item.error), turn: item.turn_id, trigger: limitType(item.error?.message,seen.turn?.model), unsafe: unsafeFailure(item.error?.message)}
       }
       const done = item.type === 'item_completed' && item.item
       if (done?.type === 'CollabAgentToolCall' && done.tool === 'spawn_agent') {

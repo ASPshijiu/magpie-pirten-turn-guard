@@ -10,7 +10,7 @@ import {promisify} from 'node:util'
 import {createOrca} from '../../orca.mjs'
 import {createMacDesktop,macCodex} from '../../desktop.mjs'
 import {continuation} from '../../config.mjs'
-import {cleanupReadBrief,digest,findRollout,handoffError,isModelRoute,limitType,readHandoff,sessionId,sessionSurface,unsafeFailure} from '../../handoff.mjs'
+import {cleanupReadBrief,digest,findRollout,handoffError,isModelRoute,limitType,readHandoff,sessionId,sessionSurface,unsafeFailure,pirtenLimits,usageLevel} from '../../handoff.mjs'
 import {transfer} from '../../launch.mjs'
 import {isStopped} from '../../stop.mjs'
 
@@ -51,7 +51,7 @@ async function companion(home){
   return {active,delay:Math.min(30,Math.max(1,Number(opts.delaySeconds)||5)),paused:await isStopped(home,opts.resumeAfterStop)}
 }
 
-function failureOf(record) {
+function failureOf(record,model) {
   const p=record.payload,err=p?.error?.message
   const at=Date.parse(record.timestamp)
   if(typeof err!=='string'||!p.turn_id||!Number.isFinite(at)||unsafeFailure(err))return
@@ -65,9 +65,9 @@ function failureOf(record) {
     message=detail.message
   }
   const compact=handoffError(message,'compact')
-  if(!compact && !limitType(message))return
-  const short=!compact && !handoffError(message)
-  return {turn:p.turn_id,at,compact,short,reason:compact?'压缩被拒绝':limitType(message)==='context'?'输入达到上限':
+  if(!compact && !limitType(message,model))return
+  const short=!compact && !handoffError(message,undefined,model)
+  return {turn:p.turn_id,at,compact,short,reason:compact?'压缩被拒绝':limitType(message,model)==='context'?'输入达到上限':
     /(?:调用|次上限)/.test(message)?'调用达到上限':'轮数达到上限'}
 }
 
@@ -93,12 +93,15 @@ export async function readSignals(file,id,cache=new Map()) {
       if(!state.verified){
         if(record.type!=='session_meta' || sessionSurface(p,id,true)!=='orca')return {}
         state.verified=true
+      } else if(record.type==='turn_context'){
+        if(state.model && p.model && pirtenLimits(state.model)!==pirtenLimits(p.model))state.peak=0
+        state.model=p.model || state.model
       } else if(record.type==='token_usage_record' && p.thread_id===id && p.response_id && !state.seen.has(p.response_id)) {
         state.seen.add(p.response_id)
         const tokens=p.usage?.input_tokens
         if(Number.isSafeInteger(tokens))state.peak=Math.max(state.peak,tokens)
       } else if(record.type==='event_msg' && p.type==='task_complete') {
-        state.failure=failureOf(record)
+        state.failure=failureOf(record,state.model)
       } else if(record.type==='event_msg' && ['task_started','turn_aborted','user_message'].includes(p.type) ||
           record.type==='response_item' && p.role==='user')state.failure=undefined
     }
@@ -147,9 +150,9 @@ export function createRelay({home=path.join(homedir(),'.codex'),storage,list=ope
     if(!file)return
     const info=await readSignals(file,id,cache)
     if(info.rounds===undefined)return
-    const gpt=/(?:^|\/)gpt(?:[\d._-]|$)/i.test(model)
-    const item={suffix:id.slice(-6),rounds:info.rounds,peak:info.peak,roundLimit:gpt?130:100,
-      contextLimit:gpt?400000:/gemini/i.test(model)?1000000:250000,label:'监听中'}
+    const item={suffix:id.slice(-6),rounds:info.rounds,peak:info.peak,...pirtenLimits(model),label:'监听中'}
+    const level=usageLevel(item)
+    if(level!=='normal')item.label=level==='limit'?'估算已达上限':'接近上限'
     const failed=info.failure
     if(!failed || failed.at>now() || now()-failed.at>day)return {item}
     const {turn,at:ended,compact}=failed

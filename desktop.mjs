@@ -74,7 +74,7 @@ export function createDesktop(home,{codex=macCodex(),server=withServer,open=open
     const {thread}=await rpc.call('thread/read',{threadId:id,includeTurns:false})
     if (!await identity(thread,id,cwd,proof) || !await sameLocation(thread.path,proof.sourceFile) || thread.status?.type==='active') return
     const last=(await rpc.call('thread/turns/list',{threadId:id,limit:1,sortDirection:'desc',itemsView:'notLoaded'})).data?.[0]
-    if (last?.id!==turn || last.status!=='failed' || !handoffError(last.error?.message,proof.kind)) return
+    if (last?.id!==turn || last.status!=='failed' || !handoffError(last.error?.message,proof.kind,proof.model)) return
     const queue=await rpc.call('thread/queue/list',{threadId:id,limit:1})
     if (queue.data?.length!==0 || queue.nextCursor || (await rpc.call('thread/goal/get',{threadId:id})).goal!==null) return
     return thread

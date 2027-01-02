@@ -142,7 +142,7 @@ function taskProcess(session,entries,task,turn) {
 
 async function failedTurn(client,ws,session,turn,kind,includeCommands) {
   if (!eligible(session,turn) || session.status!=='error' || session.last_turn?.status!=='failed' ||
-      !handoffError(session.last_turn.fault?.text,kind)) return false
+      !handoffError(session.last_turn.fault?.text,kind,turn.model)) return false
   const entries=await client.entries(ws,session.id)
   const last=entries.at(-1)
   const user=entries.findLast(e=>e.body?.type==='user')
@@ -270,7 +270,7 @@ async function readerAccepted(home,client,ticket) {
           last.body.type==='turn' && last.body.status==='completed')) return child
       const fault=child.last_turn?.fault?.text
       if (child.status!=='error' || child.last_turn?.status!=='failed' || last.body?.type!=='turn' || last.body.status!=='failed' ||
-          user!==sent || sent.turn!==last.turn || !(handoffError(fault) || handoffError(fault,'compact'))) return
+          user!==sent || sent.turn!==last.turn || !(handoffError(fault,undefined,child.settings?.model) || handoffError(fault,'compact'))) return
     }
     if (!follow) return
     parent=current

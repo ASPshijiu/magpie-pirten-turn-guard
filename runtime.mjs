@@ -79,8 +79,8 @@ export async function publish({watching, stop, client, delivery, reviewAvailable
     history, at = Date.now()}, folder = page) {
   const shown = notices?.length ? notices.slice(0, 8)
     .map(({status, thread, surface, done, at}) => ({status, thread, surface, done, at})) : undefined
-  const readings=meters?.slice(0,6).map(({suffix,provider,member,surface,rounds,roundLimit,peak,contextLimit,quiet,closed,level})=>
-    ({suffix,provider,member,surface,rounds,roundLimit,peak,contextLimit,quiet,closed,level}))
+  const readings=meters?.slice(0,6).map(({suffix,provider,member,surface,rounds,calls,roundLimit,peak,contextLimit,quiet,closed,level})=>
+    ({suffix,provider,member,surface,rounds,calls,roundLimit,peak,contextLimit,quiet,closed,level}))
   const data = Buffer.from(JSON.stringify({at, watching, stop, client, delivery, reviewAvailable, manual, notices: shown, meters:readings,
     requestAt, responseAt, history}))
     .toString('base64')

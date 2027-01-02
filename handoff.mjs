@@ -10,7 +10,19 @@ import { continuation, defaultPrompt, renderTemplate } from './config.mjs'
 
 export const sessionId = /^[a-f0-9]{8}-[a-f0-9]{4}-7[a-f0-9]{3}-[a-f0-9]{4}-[a-f0-9]{12}$/i
 // Mac 客户端和终端还要核对新会话或交接提醒。仅有轮数、预警、重试提示均不足以切换。
-// GPT 130 轮、140 次调用。保留此前的上限以兼容旧记录和实验回调。
+// 轮数和调用上限相同，但分别计数。只将明确的 Gemini 路由识别为大窗口。
+const gemini = /(?:^|\/)gemini(?:[\d._-]|$)/i
+const standardLimits = Object.freeze({roundLimit:100,contextLimit:250_000})
+const geminiLimits = Object.freeze({roundLimit:140,contextLimit:1_000_000})
+export const pirtenLimits = model => gemini.test(model) ? geminiLimits : standardLimits
+export function usageLevel({rounds,calls=0,peak,roundLimit,contextLimit}) {
+  const used=Math.max(rounds,calls)
+  if (used>=roundLimit || peak>=contextLimit) return 'limit'
+  return used*100>=roundLimit*85 || peak*100>=contextLimit*85 ? 'warning':'normal'
+}
+
+// 旧记录仍可按明确的供应商拦截回放。140 轮只适用于 Gemini。
+const geminiRounds=/(?:本|当前|单)会话\s*(?:助手轮数)?\s*(?:已达到?|达到)?\s*140\s*轮\s*上限/
 const sessionLimit = /(?:(?:累计调用(?:次数)?\s*(?:已达到?|达到)?|当前会话已达到?)\s*(?:95|100|140)\s*次(?:调用)?|(?:本|当前|单)会话\s*(?:助手轮数)?\s*(?:已达到?|达到)?\s*(?:80|100|130)\s*轮)\s*上限/
 const handoffAdvice = /(?:请|建议|可(?:以)?)\s*(?:直接)?(?:(?:整理|生成|保存|完成|使用)?交接(?:摘要|文档|模板)?(?:后|并)?[，,、]?\s*)?(?:新开|新建|在新|到新|开启新)(?:一个)?(?:会话|对话)(?:中|里)?(?:继续|接续|续接)/
 const callLimitError = new RegExp(sessionLimit.source +
@@ -18,7 +30,9 @@ const callLimitError = new RegExp(sessionLimit.source +
 const contextLimit = /(?:输入)?上下文(?:已接近|已达到或接近|已达到?|达到)\s*(?:(?:250|400)\s*K|1\s*M)\s*上限/i
 const contextLimitError = new RegExp(contextLimit.source + /[，,。.]\s*/.source + handoffAdvice.source, 'i')
 const compactRefusal = /本站不支持上下文压缩[，,]\s*请直接新开一个会话继续/
-export const matchesMacLimit = text => callLimitError.test(text) || contextLimitError.test(text)
+const geminiRoundError=new RegExp(geminiRounds.source + /[，,。.]\s*/.source + handoffAdvice.source)
+export const matchesMacLimit = (text,model) => callLimitError.test(text) || contextLimitError.test(text) ||
+  gemini.test(model) && geminiRoundError.test(text)
 export const handoffTag = /^【Pirten 自动接续 ([0-9a-f-]+)】/
 // Also recognize this optional opening question in older handoff chains.
 export const branchPrompt = '查询当前git分支'
@@ -105,18 +119,18 @@ export function isModelRoute(model) {
   return typeof model === 'string' && /^[\w.-]+(?:\/[\w.-]+)+$/.test(model)
 }
 
-export function handoffError(message, kind) {
+export function handoffError(message, kind, model) {
   if (kind === 'other400') return !unsafeFailure(message)
   return typeof message === 'string' && (kind === 'compact' ? compactRefusal.test(message) :
-    matchesMacLimit(message))
+    matchesMacLimit(message,model))
 }
 
-export function limitType(text) {
-  if (sessionLimit.test(text || '')) return 'turn'
+export function limitType(text,model) {
+  if (sessionLimit.test(text || '') || gemini.test(model) && geminiRounds.test(text)) return 'turn'
   if (contextLimit.test(text || '')) return 'context'
 }
 
-export const isLimitError = text => Boolean(limitType(text))
+export const isLimitError = (text,model) => Boolean(limitType(text,model))
 
 // Match the supplier that served the request and keep the model Codex asked for.
 function upstreamCandidate(row, now, provider, includeGuard = false, unread = false) {
@@ -128,7 +142,7 @@ function upstreamCandidate(row, now, provider, includeGuard = false, unread = fa
   const ended = startedAt + Number(row.ms)
   if (!Number.isFinite(ended) || ended < startedAt || ended > now + 60 * seconds) return
   if (!unread && now - ended > 60 * seconds) return
-  const trigger = limitType(row.err)
+  const trigger = limitType(row.err,row.model || model)
   return { id: row.session, provider, model, startedAt, ended, limit: Boolean(trigger), ...(trigger && {trigger}),
     ...(row.kind === 'compact' && {compact: true}), ...(row.agent === 'pirten_guard' && {background: true}) }
 }
@@ -146,7 +160,7 @@ export function candidate(row, now, provider, target, desktop = false, options =
   const mac = target === 'codexhost' || target === 'belay'
   const extended = mac && options.extended
   if (extended && unsafeFailure([row.err,row.err_type,row.err_code].join(' '))) return
-  if (!extended && target === 'belay' && !handoffError(row.err,row.kind)) return
+  if (!extended && target === 'belay' && !handoffError(row.err,row.kind,row.model || row.req)) return
   // CodexHost tags automatic compaction separately, even when it ends the
   // user's current turn. Other background work and generic 400s stay excluded.
   const compact = mac && row.kind === 'compact' &&
@@ -160,8 +174,8 @@ export function candidate(row, now, provider, target, desktop = false, options =
   const ended = Date.parse(row.t) + Number(row.ms)
   if (!Number.isFinite(ended) || Number(row.ms)<0 || ended>now+60000 || (!options.unread && now-ended>60000)) return
   return { id: row.session, provider, model, ended, ...(mac ? { target } : {}),
-    ...(extended ? {startedAt:Date.parse(row.t), compact:row.kind==='compact', limit:isLimitError(row.err),
-      ...(!compact && !matchesMacLimit(row.err) ? {kind:'other400'} : {})} : {}),
+    ...(extended ? {startedAt:Date.parse(row.t), compact:row.kind==='compact', limit:isLimitError(row.err,row.model || model),
+      ...(!compact && !matchesMacLimit(row.err,row.model || model) ? {kind:'other400'} : {})} : {}),
     ...(bare || row.agent==='pirten_guard' ? {desktopOnly:true} : {}),
     ...(compact ? { kind: 'compact' } : {}) }
 }
@@ -1011,7 +1025,7 @@ export async function readHandoff(home, file, request) {
           if (!p.turn_id || p.turn_id === started) started = undefined
         }
         if (p.type === 'task_complete') {
-          previousGroup = group?.seqs && matchesMacLimit(p.error?.message) ? group : undefined
+          previousGroup = group?.seqs && matchesMacLimit(p.error?.message,request.model) ? group : undefined
           contextAt = undefined
           appliedAtEnd = applied
           if (p.turn_id && p.turn_id === turn?.turn_id) completedLine = line
@@ -1169,7 +1183,7 @@ export async function readHandoff(home, file, request) {
   if (mac && inherited()) turn = {...latestChoice(), turn_id: started}
   if (mac && request.kind==='other400' && (!end?.payload.error || !Number.isFinite(request.startedAt) ||
       !(turnStart<=request.ended) || Date.parse(end.timestamp)<request.startedAt || unsafeFailure(error))) return
-  const expectedError = (mac || request.kind !== 'compact') && handoffError(error,request.kind)
+  const expectedError = (mac || request.kind !== 'compact') && handoffError(error,request.kind,request.model)
   // Belay 使用本机默认模型时，Magpie 可能只在请求日志里补上供应商前缀。
   const bareModel = (request.target === 'belay' || surface==='desktop') && /^[\w.-]+$/.test(turn?.model || '') &&
     request.model === request.provider + '/' + turn.model
@@ -1191,7 +1205,7 @@ export async function readHandoff(home, file, request) {
   }
   // Only count replies after the handoff. The optional branch check precedes
   // it, and an automatic review is not a user taking over this chain.
-  const limit = request.limit || isLimitError(error)
+  const limit = request.limit || isLimitError(error,request.model)
   const earlyLimit = Boolean(parent) && !user.length && replies < 3 && !limit
   // A sub-agent notice the failed work never finished with is part of it.
   user.push(...notices.map(({turn, ...notice}) => notice))
@@ -1256,7 +1270,7 @@ export async function readHandoff(home, file, request) {
   if (macCli && (!['read-only', 'workspace-write', 'danger-full-access'].includes(turn.sandbox_policy?.type) ||
       !['never', 'on-request'].includes(turn.approval_policy))) return
   const earlier = [...commandOwners].filter(([,owner])=>owner!==started)
-  const trigger = request.trigger || limitType(error) || 'other'
+  const trigger = request.trigger || limitType(error,request.model) || 'other'
   if (!mac) {
     const result = {brief, turn, version, surface, earlyLimit, advanced, trigger}
     if (archive && surface === 'desktop' && !advanced && !goal.triggered && !goal.updated &&
@@ -1271,7 +1285,7 @@ export async function readHandoff(home, file, request) {
   if (request.kind==='other400' && (goal.triggered || goal.updated || earlyLimit && !compactRefusal.test(error))) return
   return { brief, turn, version, surface, trigger, goal, runningCommands: [...runningCommands], sourceDigest: hash?.digest('hex'),
     ...(hostSettingsDigest && !groupSeen && !goal.triggered && !goal.updated && {hostSettingsDigest}),
-    ...(groupSeen && {group:!privateGroup && matchesMacLimit(error) && group || {blocked:true}}),
+    ...(groupSeen && {group:!privateGroup && matchesMacLimit(error,request.model) && group || {blocked:true}}),
     ...(['desktop','orca'].includes(surface) ? {modelProvider:meta.model_provider,originator:meta.originator} : {}),
     ...(earlier.length ? {commandTurns:Object.fromEntries(earlier)} : {}),
     ...(belayAgents.length ? {belayAgents} : {}),

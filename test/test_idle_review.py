@@ -632,7 +632,7 @@ class IdleReview(unittest.TestCase):
             review.direct_review(rpc, target, "review", Mock(), False, file)
 
     def test_shortfall_near_the_call_limit_is_not_reported_complete(self):
-        for model, cap in (("gpt-6.3-astra", 130), ("Gemini-3-pro", 100), ("other-model", 100), (None, 100)):
+        for model, cap in (("gpt-6.3-astra", 100), ("Gemini-3-pro", 140), ("other-model", 100), (None, 100)):
             for replies, questions, status in ((cap - 10, 1, "due"), (cap - 9, 1, "near-limit"),
                                                (cap - 1, 1, "near-limit"), (cap - 9, 2, "complete"), (cap, 1, "limit")):
                 events, usage = history(ROOT, replies, questions)

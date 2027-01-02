@@ -66,8 +66,8 @@
   "magpie": {
     "name": "Pirten百轮守护 · CodexHost",
     "summary": {
-      "zh": "GPT 实验上限 130 轮 / 140 次调用 / 400K 输入。上游返回 HTTP 400 且 Codex 同轮失败后自动接续。Mac 支持 CodexHost 群聊、Orca 和 Belay。",
-      "en": "Continue after an upstream HTTP 400 ends a Codex turn. GPT (experimental) 130 replies / 140 calls / 400K input."
+      "zh": "GPT 上限 100 轮 / 100 次调用 / 250K 输入。Gemini 上限 140 轮 / 140 次调用 / 1M 输入。上游返回 HTTP 400 且 Codex 同轮失败后自动接续。Mac 支持 CodexHost 群聊、Orca 和 Belay。",
+      "en": "Continue after an upstream HTTP 400 ends a Codex turn. GPT 100 replies / 100 calls / 250K input. Gemini 140 replies / 140 calls / 1M input."
     },
     "hooks": "./pirten.hooks.mjs",
     "middleware": "./privacy.middleware.mjs",

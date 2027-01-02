@@ -30,7 +30,7 @@
     <details class="mac" id="meter-panel" hidden>
       <summary id="meter-summary">近期会话</summary>
       <div id="meter-rows"></div>
-      <small>按成功响应估算轮数。轮数达到上限的 70% 或单次输入峰值达到 72% 时提醒。提醒不会发消息或切换会话。长命令也可能暂时没有输出。</small>
+      <small>GPT 达到 85 轮、85 次调用或 212.5K 输入时提醒。轮数按成功响应统计，调用按本机网关请求估算，含重发。提醒不会发消息或切换会话。</small>
     </details>
     <div id="notices" aria-live="polite" hidden></div>
     <div id="pause" hidden>
@@ -193,7 +193,7 @@
               <label><input type="checkbox" name="triggers" value="other" checked>其他 400</label>
             </div>
             <label>包含压缩失败<input id="includeCompaction" type="checkbox" role="switch" checked></label>
-            <small>GPT 实验上限为 130 轮 / 140 次调用 / 400K 输入。</small>
+            <small>GPT 上限为 100 轮 / 100 次调用 / 250K 输入。Gemini 上限为 140 轮 / 140 次调用 / 1M 输入。</small>
             <h3>交接摘要</h3>
             <div class="sizes">
               <label>主会话提问<input id="userMessages" type="number" min="1" max="100" value="24"></label>
@@ -258,7 +258,7 @@
         <details>
           <summary>空闲审查什么时候停止？</summary>
           <p>每个子代理独立满足 2 次有效提问和 15 次助手回复。同一任务轮内的追问只计一次，另需工具定义和完整的工具往返。未达标时在后台继续补审，无需打开子代理窗口。</p>
-          <p>主会话和只缺工具记录的子代理在 GPT 回复超过 120 次、其他模型超过 90 次时停止补审。</p>
+          <p>主会话和只缺工具记录的子代理在 GPT 回复超过 90 次、Gemini 超过 130 次时停止补审。</p>
           <p>无法直发时，主会话可收到一条让原子代理继续的转交消息。只有原子代理的成功回复计入该子代理。每轮最多分派 3 个审查。</p>
           <p>每条提交只派一次。每次审查正常完成后重新计时。</p>
         </details>
