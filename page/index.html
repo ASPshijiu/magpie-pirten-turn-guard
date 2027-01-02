@@ -169,7 +169,6 @@
             <label>包含压缩失败<input id="includeCompaction" type="checkbox" role="switch" checked></label>
             <small>GPT 实验上限为 130 轮 / 140 次调用 / 400K 输入。</small>
             <small>Gemini 上限为 140 轮 / 140 次调用 / 1M 输入。</small>
-            <small>GPT 的 85% 预警为 111 轮 / 119 次调用 / 340K 输入。预警后继续使用原会话。</small>
             <h3>交接摘要</h3>
             <div class="sizes">
               <label>主会话提问<input id="userMessages" type="number" min="1" max="100" value="24"></label>
@@ -209,7 +208,6 @@
           <summary>什么时候会自动接续？</summary>
           <p class="mac">Mac 接续前会确认原对话仍停在同一轮。原对话恢复、取消、出现权限或安全限制时跳过。</p>
           <p>所选供应商返回 HTTP 400，且 Codex 同一轮以错误结束时，插件会尝试接续一次。默认也处理其他上游 400，报错内容可以为空。</p>
-          <p>工具调用与重发也计入累计调用。上游黄金加分区间为 GPT 75–130 轮、Gemini 85–140 轮，含两端，每场最多加分一次（+10%）。预警和加分都不会触发接续。</p>
         </details>
         <details>
           <summary>新会话会接到哪些内容？</summary>
