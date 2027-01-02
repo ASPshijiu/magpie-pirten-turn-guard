@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {appendFile,mkdir,mkdtemp,readFile,realpath,rm,writeFile} from 'node:fs/promises'
+import {appendFile,chmod,mkdir,mkdtemp,readFile,realpath,rm,stat,writeFile} from 'node:fs/promises'
 import path from 'node:path'
 import os from 'node:os'
 import {createBelaySync} from '../belay-sync.mjs'
@@ -18,6 +18,9 @@ async function setup(t) {
   const file=path.join(dir,'rollout-test-'+id+'.jsonl')
   await writeFile(file,'{}\n')
   await writeFile(log,deletion)
+  // readLog rejects group/world-writable logs; pin mode so a permissive
+  // umask (e.g. 0007 in containers) does not silently disable log reading.
+  await chmod(log,0o600)
   const session={id:sid,provider_session_id:id,provider:'codex',mode:'solo',cwd:home}
   const list=[session],changes=[],events=[]
   const record={id,cwd:home,rollout_path:file,source:'vscode',originator:'belay',archived:0,is_pinned:0}
@@ -104,4 +107,15 @@ test('Belay 与 Codex 同步开关可以独立于自动删除和目标归档保�
   assert.equal(JSON.parse(await read('package.json')).magpie.options.archiveClosedBelay,false)
   assert.match(await read('page/index.html'),/id="archiveClosedBelay"/)
   assert.match(await read('page/settings.js'),/archiveClosedBelay: belay.checked && archiveClosedBelay.checked/)
+})
+
+test('日志被宽松 umask 留成 0660 时自动修复为 0600 并继续读取，不静默禁用', {skip: process.platform === 'win32' && 'requires POSIX owner and mode checks'}, async t=>{
+  const {log,list,tick,changes,events}=await setup(t)
+  await chmod(log,0o660)
+  list.pop()
+  await appendFile(log,deletion)
+  await tick();await tick(2);await tick(3)
+  assert.equal((await stat(log)).mode & 0o777,0o600)
+  assert.deepEqual(changes,[id])
+  assert.ok(events.includes('belay-codex-archived'))
 })

@@ -664,7 +664,8 @@ for (const mode of ['enabled','off','late-enabled','disabled','resumed','differe
     await appendFile(usage,ok+ok)
     await tick(1000)
     await tick(1500)
-    for(let i=0;i<250;i++){
+    const unlinkDeadline=performance.now()+4000
+    while(performance.now()<unlinkDeadline){
       if(!await stat(saved).catch(()=>null))break
       await new Promise(resolve=>setImmediate(resolve))
     }
@@ -722,8 +723,13 @@ for (const mode of ['idle','resumed','disabled','stop','manual','changed','uncon
     const request=(session,options={})=>guard.onRequest({},{session,protocol:'responses',agent:'codex',
       options:{providers:['pirten'],archiveOriginal:true,...options}})
     const tick=async ms=>{t.mock.timers.tick(ms);await guard.poll()}
+    // Condition wait with a real-time deadline: a fixed count of
+    // setImmediate turns can expire before async file work lands under
+    // load, which made this assertion flaky (polls still 0).
     const until=async n=>{
-      for(let i=0;i<500 && polls<n;i++)await new Promise(resolve=>setImmediate(resolve))
+      const deadline=performance.now()+4000
+      while(polls<n && performance.now()<deadline)
+        await new Promise(resolve=>setImmediate(resolve))
       assert.equal(polls,n,mode)
     }
     request(id)
@@ -757,7 +763,9 @@ for (const mode of ['idle','resumed','disabled','stop','manual','changed','uncon
     assert.equal(result,mode==='idle'?'codexhost-archived':mode==='unconfirmed'?'archive-unconfirmed':'archive-skipped')
     await tick(10000)
     assert.deepEqual(mutations,['idle','unconfirmed'].includes(mode)?[id]:[])
-    for(let n=0;n<20 && (await queue.pending()).length;n++)await new Promise(resolve=>setImmediate(resolve))
+    const pendingDeadline=performance.now()+4000
+    while((await queue.pending()).length && performance.now()<pendingDeadline)
+      await new Promise(resolve=>setImmediate(resolve))
     assert.deepEqual(await queue.pending(),[])
     request(child,{enabled:false})
   })

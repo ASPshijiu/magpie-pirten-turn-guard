@@ -82,8 +82,16 @@ export function createBelaySync(home,active,{log=path.join(os.homedir(),'.belay/
   async function readLog(now) {
     const handle=await open(log,constants.O_RDONLY|constants.O_NOFOLLOW|constants.O_NONBLOCK)
     try {
-      const info=await handle.stat()
-      if (!info.isFile() || info.uid!==process.getuid() || info.mode & 0o022) return
+      let info=await handle.stat()
+      if (!info.isFile() || info.uid!==process.getuid()) return
+      // A permissive umask can leave our own daemon log group/world-writable
+      // (e.g. 0660). Repair the mode instead of silently disabling log
+      // reading; only files owned by this user reach this point.
+      if (info.mode & 0o022) {
+        await handle.chmod(0o600)
+        info=await handle.stat()
+        if (info.mode & 0o022) return
+      }
       if (inode!==info.ino || offset>info.size || info.size-offset>1024*1024) {
         inode=info.ino;offset=info.size;fragment='';refreshAt=0
       }
