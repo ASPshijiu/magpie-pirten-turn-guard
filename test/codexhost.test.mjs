@@ -264,7 +264,8 @@ test('Mac watches new Responses failures, excluding background work, other provi
   }
   await read(+date,new Set(['pirten']))
   assert.deepEqual(found,[request])
-  assert.equal(candidate(row,+date,'pirten'),undefined)
+  // Codex Desktop uses the same endpoint on Windows, without a Mac target.
+  assert.equal(candidate(row,+date,'pirten')?.id,id)
   assert.deepEqual(candidate({...row,ep:'/v1/responses'},+date,'pirten','codexhost'),request)
 })
 

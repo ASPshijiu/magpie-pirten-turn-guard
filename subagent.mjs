@@ -7,8 +7,8 @@ import { mkdir, readdir, readFile, rename, rm, stat, utimes, writeFile } from 'n
 import { createInterface } from 'node:readline'
 import path from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
-import { childNotice, findRollout, handoffTag, isLocalCodexUsage, isModelRoute, limitType, threadLines, threadSurface,
-  unsafeFailure, userText } from './handoff.mjs'
+import { childNotice, findRollout, handoffTag, isLocalCodexUsage, isModelRoute, isResponsesEndpoint, limitType,
+  supportedModelProvider, threadLines, threadSurface, unsafeFailure, userText } from './handoff.mjs'
 import { appServer, handoffStarted, openDesktopThread } from './successor.mjs'
 import { indexedThreads, parentOf, recentChildren } from './threads.mjs'
 import { continuation, defaultChildPrompt, inScope, renderTemplate } from './config.mjs'
@@ -32,7 +32,7 @@ export function childCandidate(row, now, provider, maxAge = 60_000, includeGuard
   if (mac && unsafeFailure([row?.err,row?.err_type,row?.err_code].join(' '))) return
   if (!provider || row?.kind !== 'collab_spawn' || row.err_type === 'agent_canceled' ||
       !isLocalCodexUsage(row,mac?.target ?? {includeGuard},mac?.desktop && includeGuard) || row.provider !== provider || row.status !== 400 ||
-      row.upstream_status !== 400 || !['/v1/responses', ...(mac ? ['/backend-api/codex/responses'] : [])].includes((row.ep || '').split(' → ')[0])) return
+      row.upstream_status !== 400 || !isResponsesEndpoint(row.ep)) return
   const model = row.req || (row.model && provider + '/' + row.model)
   if (!isModelRoute(model) && !(mac?.desktop && typeof model==='string' && /^[\w.-]+$/.test(model))) return
   const startedAt = Date.parse(row.t)
@@ -170,7 +170,7 @@ export async function failedChildren(home, request, index = indexedThreads) {
     const seen = await open(home, thread)
     if (!seen) continue
     if (depth && (seen.meta?.thread_source !== 'subagent' || seen.meta.id !== thread ||
-        (seen.meta.model_provider !== 'magpie' && !(request.target && seen.meta.model_provider === 'openai')) ||
+        (!supportedModelProvider(seen.meta) && !(request.target && seen.meta.model_provider === 'openai')) ||
         ((hinted || seen.meta.session_id) && seen.meta.session_id !== request.id))) continue
     if (request.hint && seen.end?.turn !== request.hint.turn) continue
     if (!request.hint) for (const child of seen.spawns) queue.push({thread: child, depth: depth + 1})
@@ -700,7 +700,7 @@ async function wakeParent(home, thread, seen, list, options, commands) {
     return server(commands, home, async app => {
       const {thread: owner} = await app.call('thread/read', {threadId: thread})
       if (owner?.id !== thread || owner.status?.type !== 'idle' || owner.canAcceptDirectInput !== true ||
-          owner.modelProvider !== 'magpie' || owner.model !== turn.model || owner.parentThreadId) return false
+          owner.modelProvider !== seen.meta.model_provider || owner.model !== turn.model || owner.parentThreadId) return false
       const entry = await pendingNotice(app)
       if (!entry?.id) return false
       await app.call('thread/queue/start', {threadId: thread, queuedSubmissionId: entry.id})
@@ -712,7 +712,8 @@ async function wakeParent(home, thread, seen, list, options, commands) {
   const last = seen.users.at(-1)?.text
   if (!handoffTag.test(last) && !childNotice.test(last) && !/^【Pirten (?:接续恢复|原会话补充)】/.test(last)) return
   const beforeResume = async app => Boolean(await pendingNotice(app)) && await writerLock(home, thread) !== 'held'
-  return options.wake(home, {thread, cwd: turn.cwd, turn: {...turn, applied: seen.applied}, beforeResume})
+  return options.wake(home, {thread, cwd: turn.cwd, modelProvider: seen.meta.model_provider,
+    turn: {...turn, applied: seen.applied}, beforeResume})
 }
 
 // See one thread's queued message through to the conversation.

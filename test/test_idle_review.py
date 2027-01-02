@@ -560,6 +560,24 @@ class IdleReview(unittest.TestCase):
             usage[-1]['agent'] = 'unknown-client'
             self.assertIsNone(analyze(thread, events, usage))
 
+    def test_openai_desktop_and_child_match_only_forwarded_responses(self):
+        for tid in (ROOT, CHILD):
+            events, usage = history(tid)
+            meta = events[0]["payload"]
+            meta.update(originator="Codex Desktop", model_provider="openai")
+            if tid == ROOT:
+                meta["source"] = "vscode"
+            for row in usage:
+                row["ep"] = "/backend-api/codex/responses → /v1/responses"
+            self.assertIsNone(analyze(tid, events, usage[:-1]))
+            target = analyze(tid, events, usage)
+            self.assertIsNotNone(target)
+            self.assertEqual(target.model_provider, "openai")
+            self.assertEqual(target.provider, "pirten")
+            self.assertEqual(target.requires_owner, tid == ROOT)
+            meta["originator"] = "codex-tui"
+            self.assertIsNone(analyze(tid, events, usage))
+
     def test_desktop_without_owner_must_not_be_resumed_for_a_review(self):
         links = self.home / "pirten-handoff" / "successors"
         links.mkdir(parents=True)

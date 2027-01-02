@@ -25,6 +25,8 @@ IDLE = 30 * 60 * 1000
 CHILD_IDLE = 30_000
 MIN_QUESTIONS = 2
 MIN_REPLIES = 15
+DESKTOP_ORIGINS = ("Codex Desktop", "codex_work_desktop", "pirten_guard")
+RESPONSES_ENDPOINTS = ("/v1/responses", "/backend-api/codex/responses")
 # Reserve room for the review itself against the assistant reply limit.
 REVIEW_HEADROOM = 10
 RETRY = 10 * 60 * 1000
@@ -59,6 +61,7 @@ class Target:
     requires_owner: bool = False
     agent_path: str | None = None
     relay: str | None = None
+    model_provider: str = "magpie"
 
     @property
     def short_child(self):
@@ -101,7 +104,7 @@ def usage_index(rows, providers=None):
                 or (providers is not None and row.get("provider") not in providers)
                 or row.get("kind") not in (None, "", "collab_spawn")
                 or row.get("upstream_status") not in (None, 200)
-                or row.get("status") != 200 or (row.get("ep") or "").split(" → ")[0] != "/v1/responses"
+                or row.get("status") != 200 or (row.get("ep") or "").split(" → ", 1)[0] not in RESPONSES_ENDPOINTS
                 or row.get("client_ip") not in (None, "", "127.0.0.1", "::1", "::ffff:127.0.0.1")
                 or (row.get("native_session") and row.get("native_session") != row.get("session"))):
             continue
@@ -141,19 +144,21 @@ def summarize(events, thread, index, observation=None, home=None):
         if typ == "session_meta":
             if parent and not seen and p.get("id") != thread and UUID.fullmatch(p.get("id") or ""):
                 continue  # An ancestor header copied into the child's fork.
-            if meta or p.get("id") != thread or p.get("model_provider") != "magpie":
+            if meta or p.get("id") != thread or p.get("model_provider") not in ("magpie", "openai"):
                 return
             src = p.get("source")
             # Some old child histories lack a client name. Their counts are
             # useful, but a partial identity must never authorize a review.
             # "pirten_guard" marks a continuation thread this plugin prepared.
             origin = p.get("originator")
-            trusted &= origin in ("codex-tui", "Codex Desktop", "codex_work_desktop", "pirten_guard")
+            if p["model_provider"] == "openai" and origin not in DESKTOP_ORIGINS:
+                return
+            trusted &= origin == "codex-tui" or origin in DESKTOP_ORIGINS
             if not trusted and observation is None:
                 return
             # A continuation opened in the terminal is delivered like any CLI thread;
             # deliver() still requires that the console process owns it.
-            cli = origin in ("codex-tui", "pirten_guard")
+            cli = p["model_provider"] == "magpie" and origin in ("codex-tui", "pirten_guard")
             if src == ("cli" if origin == "codex-tui" else "vscode") and p.get("thread_source") in (None, "user"):
                 parent = None
             elif isinstance(src, dict) and p.get("thread_source") in ("subagent", None):
@@ -280,11 +285,11 @@ def summarize(events, thread, index, observation=None, home=None):
     # A desktop handoff has the same originator as a CLI handoff. A missing
     # window record must never authorize taking a standalone writer.
     requires_owner = not parent and not cli
-    if not parent and origin == "pirten_guard":
+    if not parent and cli and origin == "pirten_guard":
         requires_owner = home is None or surface(home, thread) not in ("cli", "shared")
     return Target(thread, session, parent, started, latest[2], latest[1], latest[4], *counts[latest[1]], finished,
                   cwd, cli, permissions, direct=not (parent and meta.get("multi_agent_version") == "v2"),
-                  requires_owner=requires_owner, agent_path=agent_path)
+                  requires_owner=requires_owner, agent_path=agent_path, model_provider=meta["model_provider"])
 
 
 def workspace_policy(sandbox):
@@ -363,9 +368,10 @@ def candidates(home, since):
     db = home / "state_5.sqlite"
     with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True, timeout=2)) as conn:
         rows = conn.execute("""SELECT id, rollout_path FROM threads
-            WHERE archived=0 AND updated_at_ms>=? AND originator IN ('codex-tui','Codex Desktop','codex_work_desktop','pirten_guard')
-            AND model_provider='magpie' AND (source IN ('cli','vscode') OR thread_source='subagent')
-            ORDER BY updated_at_ms""", (since,)).fetchall()
+            WHERE archived=0 AND updated_at_ms>=? AND model_provider IN ('magpie','openai')
+            AND (originator IN (?,?,?) OR (model_provider='magpie' AND originator='codex-tui'))
+            AND (source IN ('cli','vscode') OR thread_source='subagent')
+            ORDER BY updated_at_ms""", (since, *DESKTOP_ORIGINS)).fetchall()
     for tid, name in rows:
         file = rollout_path(home, tid, name)
         if file:
@@ -376,8 +382,9 @@ def child_rows(home):
     db = home / "state_5.sqlite"
     with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True, timeout=2)) as conn:
         return conn.execute("""SELECT id, rollout_path, archived, updated_at_ms, source FROM threads
-            WHERE model_provider='magpie' AND (thread_source='subagent' OR source LIKE '%"thread_spawn"%')
-            ORDER BY updated_at_ms DESC""").fetchall()
+            WHERE (model_provider='magpie' OR (model_provider='openai' AND originator IN (?,?,?)))
+            AND (thread_source='subagent' OR source LIKE '%"thread_spawn"%')
+            ORDER BY updated_at_ms DESC""", DESKTOP_ORIGINS).fetchall()
 
 
 def indexed_parent(tid, source):
@@ -630,7 +637,7 @@ def restore_after_review(rpc, target, turn, file):
         return False
     thread = rpc.call("thread/read", {"threadId": tid})["thread"]
     if (thread.get("id") != tid or thread.get("status", {}).get("type") != "idle"
-            or thread.get("model") != target.model or thread.get("modelProvider") != "magpie"
+            or thread.get("model") != target.model or thread.get("modelProvider") != target.model_provider
             or thread.get("sessionId") != target.session or thread.get("parentThreadId") != target.parent
             or version(file) != stamp):
         return False
@@ -671,7 +678,7 @@ def direct_review(rpc, target, prompt, claim, shared=False, file=None):
         result = rpc.call("thread/resume", {"threadId": tid, "excludeTurns": True})
         thread = result["thread"]
     if (thread.get("id") != tid or thread.get("sessionId") != target.session
-            or thread.get("parentThreadId") != target.parent or thread.get("modelProvider") != "magpie"
+            or thread.get("parentThreadId") != target.parent or thread.get("modelProvider") != target.model_provider
             or thread.get("model") != target.model or thread.get("status", {}).get("type") != "idle"
             or thread.get("canAcceptDirectInput") is not True):
         return "not-writable"

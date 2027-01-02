@@ -81,6 +81,7 @@ test('only a rejected subagent request of a selected supplier starts a subagent 
     assert.equal(childCandidate({...row, ...patch}, +time, provider), undefined, JSON.stringify(patch))
   }
   assert.equal(childCandidate(row, +time + 61_000, provider), undefined)
+  assert.equal(childCandidate({...row, ep: '/backend-api/codex/responses'}, +time, provider)?.child, true)
   // The plugin's own background server names its requests after itself.
   assert.equal(childCandidate({...row, agent: 'pirten_guard'}, +time, provider), undefined)
   assert.equal(childCandidate({...row, agent: 'pirten_guard'}, +time, provider, undefined, true).child, true)
@@ -150,20 +151,30 @@ test('independent subagent scope, custom notices and recovery from the child rec
   assert.deepEqual(await recoverSubagents(home, new Set([provider]), +time, +time + 1000), [])
 })
 
-test('an idle shared parent runs the exact queued notice without a window or a second submission', async t => {
+for (const modelProvider of ['magpie', 'openai'])
+test('an idle shared parent runs the exact queued notice once via ' + modelProvider, async t => {
+  const desktop = modelProvider === 'openai'
+  const client = {model_provider: modelProvider, originator: 'codex_work_desktop'}
+  const parent = desktop ? meta(root, {...client, source:'vscode', thread_source:'user'}) : rootMeta
+  const task = desktop ? meta(child, {...client, thread_source:'subagent', session_id:root,
+    source:{subagent:{thread_spawn:{parent_thread_id:root}}}}) + started('work') + context('work') +
+    message('user', '检查支付模块') + completed('work', true) : failedThread(child)
+  const failure = desktop ? childCandidate({...row, ep:'/backend-api/codex/responses'}, +time, provider) : request
   const {home, file} = await setup(t, {
-    [root]: rootMeta + started('root') + context('root') + spawned(child) + completed('root', false, 900),
-    [child]: failedThread(child)
+    [root]: parent + started('root') + context('root') + spawned(child) + completed('root', false, 900),
+    [child]: task
   })
+  assert.deepEqual((await failedChildren(home, failure)).map(item => item.child), [child])
   await mkdir(path.join(home, 'thread-writer-locks', root + '.lock'), {recursive:true})
   const {options, added, entries} = harness({deliveryMode:'background'})
   const start = options.start, runs = []
   let busy = true
+  let ownerProvider = modelProvider
   options.start = (_cmd, _env, _timeout, shared) => {
     const app = start()
     if (!shared) return app
     return {...app, async call(method, params) {
-      if (method === 'thread/read') return {thread:{id:root, modelProvider:'magpie', model:request.model,
+      if (method === 'thread/read') return {thread:{id:root, modelProvider:ownerProvider, model:request.model,
         status:{type:busy ? 'active' : 'idle'}, canAcceptDirectInput:true}}
       if (method === 'thread/turns/list') return {data:[{id:'root',status:'completed'}]}
       if (method === 'thread/queue/start') {
@@ -174,13 +185,16 @@ test('an idle shared parent runs the exact queued notice without a window or a s
       return app.call(method, params)
     }}
   }
-  assert.equal(await continueSubagents(home, request, options), 'subagent-queued')
+  assert.equal(await continueSubagents(home, failure, options), 'subagent-queued')
   busy = false
+  ownerProvider = desktop ? 'magpie' : 'openai'
+  assert.equal(await continueSubagents(home, failure, options), 'subagent-queued')
+  ownerProvider = modelProvider
   entries.push({id:'another',clientUserMessageId:'user-input'})
-  assert.equal(await continueSubagents(home, request, options), 'subagent-queued')
+  assert.equal(await continueSubagents(home, failure, options), 'subagent-queued')
   entries.pop()
   assert.deepEqual(runs, [])
-  assert.equal(await continueSubagents(home, request, options), 'subagent-resumed')
+  assert.equal(await continueSubagents(home, failure, options), 'subagent-resumed')
   assert.deepEqual(runs, [{threadId:root,queuedSubmissionId:'q0'}])
   assert.equal(added().length, 1)
 })

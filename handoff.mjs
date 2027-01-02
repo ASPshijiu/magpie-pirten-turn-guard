@@ -30,6 +30,12 @@ const seconds = 1000
 // background calls stay out.
 export const agentKinds = new Set(['collab_spawn', 'review', 'compact'])
 
+// Magpie records the incoming endpoint first, before any upstream rewrite.
+export function isResponsesEndpoint(ep) {
+  const endpoint = typeof ep === 'string' && ep.split(' → ', 1)[0]
+  return endpoint === '/v1/responses' || endpoint === '/backend-api/codex/responses'
+}
+
 export function isLocalCodexUsage(row, target, desktop = false) {
   if (target?.includeGuard) desktop=true
   const prepared = desktop && (target==='codexhost' || target?.includeGuard) && row?.agent==='pirten_guard'
@@ -43,17 +49,24 @@ export function isCli(meta, id) {
     meta.model_provider === 'magpie' && (!meta.thread_source || meta.thread_source === 'user')
 }
 
+// Desktop can route its built-in OpenAI provider through Magpie. The actual
+// supplier still comes from the matching local usage record.
+export const desktopOrigins = new Set(['Codex Desktop', 'codex_work_desktop', 'pirten_guard'])
+export function supportedModelProvider(meta) {
+  return meta?.model_provider === 'magpie' ||
+    (meta?.model_provider === 'openai' && desktopOrigins.has(meta.originator))
+}
+
 // The window a thread belongs to. 'successor' marks a thread this plugin
 // prepared; its recorded surface says which window opens it.
 export function sessionSurface(meta, id, mac = false) {
-  if (meta?.id !== id || (meta.model_provider !== 'magpie' && !(mac && meta.model_provider === 'openai' && meta.source === 'vscode')) ||
+  if (meta?.id !== id || !supportedModelProvider(meta) ||
       (meta.thread_source && meta.thread_source !== 'user')) return
   if (isCli(meta, id)) return 'cli'
   if (meta.source === 'exec' && meta.originator === 'codex_exec') return 'exec'
   if (meta.source !== 'vscode') return
   if (!mac && meta.originator === 'codex-tui') return 'shared'
-  if (meta.originator === 'Codex Desktop' || meta.originator === 'codex_work_desktop') return 'desktop'
-  if (meta.originator === 'pirten_guard') return 'successor'
+  if (desktopOrigins.has(meta.originator)) return meta.originator === 'pirten_guard' ? 'successor' : 'desktop'
 }
 
 export const archiveDirectory = home => path.join(home, 'pirten-handoff', 'windows-archives')
@@ -69,6 +82,7 @@ export async function threadSurface(home, meta, id, mac = false) {
     try {
       const saved = JSON.parse(await readFile(surfaceFile(home, thread), 'utf8'))
       if (mac && (!sessionId.test(saved.source) || saved.source === thread)) return
+      if (!mac && meta.model_provider === 'openai' && saved.surface !== 'desktop') return
       if (['cli', 'shared', 'desktop', 'exec'].includes(saved.surface)) return saved.surface
       return
     } catch (error) {
@@ -119,7 +133,7 @@ export const isLimitError = text => Boolean(limitType(text))
 // Match the supplier that served the request and keep the model Codex asked for.
 function upstreamCandidate(row, now, provider, includeGuard = false, unread = false) {
   if (!provider || (row?.kind && row.kind !== 'compact') || row?.err_type === 'agent_canceled' || !isLocalCodexUsage(row, {includeGuard}) || row.provider !== provider ||
-      row.status !== 400 || row.upstream_status !== 400 || (row.ep || '').split(' → ')[0] !== '/v1/responses') return
+      row.status !== 400 || row.upstream_status !== 400 || !isResponsesEndpoint(row.ep)) return
   const model = row.req || (row.model && provider + '/' + row.model)
   if (!isModelRoute(model)) return
   const startedAt = Date.parse(row.t)
@@ -150,8 +164,7 @@ export function candidate(row, now, provider, target, desktop = false, options =
   const compact = mac && row.kind === 'compact' &&
     typeof row.err === 'string' && compactRefusal.test(row.err)
   if (row.kind && !compact && !(extended && row.kind==='compact')) return
-  const endpoint = typeof row.ep === 'string' ? row.ep.split(' → ')[0] : ''
-  if (endpoint !== '/v1/responses' && !(mac && endpoint === '/backend-api/codex/responses')) return
+  if (!isResponsesEndpoint(row.ep)) return
   const model = row.req || (row.model && provider + '/' + row.model)
   const bare = desktop && target==='codexhost' && typeof row.req==='string' && /^[\w.-]+$/.test(row.req)
   if (!isModelRoute(model) && !bare) return
@@ -1131,7 +1144,8 @@ export async function readHandoff(home, file, request) {
   }
   const trigger = request.trigger || limitType(error) || 'other'
   if (!mac) {
-    const result = {brief, turn, version, surface, earlyLimit, advanced, trigger}
+    const result = {brief, turn, version, surface, earlyLimit, advanced, trigger,
+      ...(surface === 'desktop' ? {modelProvider: meta.model_provider, originator: meta.originator} : {})}
     if (archive && surface === 'desktop' && !advanced && !goal.triggered && !goal.updated &&
         !pendingQuestions.size && !prior?.pendingQuestions?.length && [...runningCommands].every(id => /^\d+$/.test(id))) {
       result.archive = {sourceBytes: version.size, sourceMtime: version.mtimeMs, sourceDigest: hash.digest('hex'),

@@ -7,11 +7,10 @@ import {createInterface} from 'node:readline'
 import path from 'node:path'
 import {promisify} from 'node:util'
 import {lookupThread} from './belay-sync.mjs'
-import {branchPrompt,findRollout,handoffError,handoffFolder,sessionId,sourceSnapshot,surfaceFile} from './handoff.mjs'
+import {branchPrompt,desktopOrigins,findRollout,handoffError,handoffFolder,sessionId,sourceSnapshot,surfaceFile} from './handoff.mjs'
 import {handoffStarted,successorFor,withServer,withdrawHandoff} from './successor.mjs'
 
 const run=promisify(execFile)
-const origins=new Set(['Codex Desktop','codex_work_desktop','pirten_guard'])
 export function macCodex(exists=existsSync) {
   for (const app of ['/Applications/ChatGPT.app','/Applications/Codex.app']) {
     for (const bin of ['codex-cli/CodexCLI.app/Contents/MacOS/codex','codex']) {
@@ -42,7 +41,7 @@ async function sameLocation(a,b) {
 async function identity(thread,id,cwd,proof) {
   return thread?.id===id && await sameLocation(thread.cwd,cwd) && thread.source==='vscode' &&
     (!thread.threadSource || thread.threadSource==='user') && !thread.parentThreadId && !thread.attachedToThreadId &&
-    origins.has(thread.originator) && thread.originator===proof.originator && thread.model===proof.model &&
+    desktopOrigins.has(thread.originator) && thread.originator===proof.originator && thread.model===proof.model &&
     thread.modelProvider===proof.modelProvider && ['openai','magpie'].includes(proof.modelProvider)
 }
 

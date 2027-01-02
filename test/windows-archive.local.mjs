@@ -1,4 +1,5 @@
-// Run with Bun on Windows. Uses a temporary CODEX_HOME and an HTTP server
+// Run with Bun on Windows, optionally with --openai for Desktop's built-in provider.
+// Uses a temporary CODEX_HOME and an HTTP server
 // bound to loopback only. No access to the user's gateway, sessions or keys.
 import assert from 'node:assert/strict'
 import {randomUUID} from 'node:crypto'
@@ -15,9 +16,13 @@ import {pollDesktopArchives} from '../windows-archive.mjs'
 
 const bin = await findDesktopCodex()
 assert.ok(bin, 'Install Codex for Windows first')
+const openai = process.argv.includes('--openai')
+const modelProvider = openai ? 'openai' : 'magpie'
+const endpoint = openai ? '/backend-api/codex' : '/v1'
 const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'pirten-local-desktop-')))
 const home = path.join(root,'.codex'), cwd = path.join(root,'workspace')
 const env = {HOME:root, USERPROFILE:root, CODEX_HOME:home, TEMP:root, TMP:root,
+  ...(openai && {OPENAI_API_KEY:randomUUID()}),
   GIT_ALLOW_PROTOCOL:'file', GIT_TERMINAL_PROMPT:'0', NO_PROXY:'127.0.0.1,localhost',
   HTTP_PROXY:'http://127.0.0.1:1', HTTPS_PROXY:'http://127.0.0.1:1',
   SystemRoot:process.env.SystemRoot, Path:process.env.PATH, ComSpec:process.env.ComSpec}
@@ -25,6 +30,7 @@ const model = 'isolated/example', failure = '当前会话已达 130 轮上限，
 let old, next, reader, source, calls = 0
 const local = createServer(async (req,res) => {
   if (req.method !== 'POST' || !req.url.endsWith('/responses')) { res.writeHead(404); res.end(); return }
+  assert.equal(req.url, endpoint + '/responses')
   let body = ''
   for await (const part of req) body += part
   if (++calls === 1) {
@@ -81,18 +87,19 @@ try {
   await mkdir(home)
   await mkdir(cwd)
   await new Promise(resolve=>local.listen(0,'127.0.0.1',resolve))
-  const url = 'http://127.0.0.1:'+local.address().port+'/v1'
-  await writeFile(path.join(home,'config.toml'), 'model="'+model+'"\nmodel_provider="magpie"\n' +
-    '[model_providers.magpie]\nname="isolated"\nbase_url="'+url+'"\nwire_api="responses"\n[features]\napps=false\nplugins=false\n')
+  const url = 'http://127.0.0.1:'+local.address().port+endpoint
+  const route = openai ? 'openai_base_url="'+url+'"' :
+    'model_provider="magpie"\n[model_providers.magpie]\nname="isolated"\nbase_url="'+url+'"\nwire_api="responses"'
+  await writeFile(path.join(home,'config.toml'), 'model="'+model+'"\n'+route+'\n[features]\napps=false\nplugins=false\n')
   old = await client()
-  const result = await old.call('thread/start',{cwd,model,modelProvider:'magpie',sandbox:'danger-full-access',
+  const result = await old.call('thread/start',{cwd,model,modelProvider,sandbox:'danger-full-access',
     approvalPolicy:'never',threadSource:'user'})
   source = result.thread.id
   await old.call('turn/start',{threadId:source,input:[{type:'text',text:'local test',text_elements:[]}]})
   const failed = await completed(source)
   assert.ok(failed.payload.error?.message.includes(failure),failed.payload.error?.message)
   const usage = {t:failed.timestamp,ms:0,agent:'codex',session:source,provider:'isolated',req:model,
-    status:400,upstream_status:400,ep:'/v1/responses',err:failure}
+    status:400,upstream_status:400,ep:endpoint+'/responses',err:failure}
   const request = {...candidate(usage,Date.parse(usage.t),usage.provider),archiveOriginal:true}
   assert.equal(request.trigger,'turn')
   const server = (cmd,_,work) => withServer(cmd,env,work)
@@ -101,7 +108,8 @@ try {
       assert.ok(controls.claim())
       reader = thread
       next = await client()
-      await next.call('thread/resume',{threadId:thread})
+      const resumed = await next.call('thread/resume',{threadId:thread})
+      assert.equal(resumed.modelProvider, modelProvider)
       return 'desktop'
     },undefined,{binaries:()=>[bin]})
   assert.equal(status,'desktop')

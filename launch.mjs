@@ -729,17 +729,20 @@ function withoutRoots(value, root) {
   return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, withoutRoots(item, root)]))
 }
 
-async function sameSettings(home, thread, turn, cwd) {
+async function sameSettings(home, thread, {turn, brief, modelProvider}) {
   const file = await findRollout(home, thread)
   if (!file) return false
-  let context, applied, newer
+  const cwd = brief.cwd
+  let context, applied, newer, provider
   await rolloutRecords(file, ({type, payload}) => {
+    if (type === 'session_meta' && payload.id === thread) provider = payload.model_provider
     if (type === 'turn_context') { context = payload; newer = undefined }
     if (type === 'event_msg' && payload.type === 'thread_settings_applied' && payload.thread_id === thread) {
       applied = payload.thread_settings
       if (context) newer = applied
     }
   })
+  if (differs(provider, modelProvider) || differs(applied?.model_provider_id, modelProvider)) return false
   if (!context) return true
   const own = folded(path.join(home, 'visualizations'))
   ;[context, applied, newer, turn] = [context, applied, newer, turn].map(value => withoutRoots(value, own))
@@ -767,7 +770,7 @@ async function forward(home, handoff, job) {
 }
 
 async function forwardNow(home, handoff, job) {
-  const {request, brief, turn, surface, file, folder, key, live} = handoff
+  const {request, brief, turn, surface, modelProvider, file, folder, key, live} = handoff
   const {allowed, pause, desktop, binaries, tools, markPending} = job
   const source = brief.source
   const thread = await latestSuccessor(home, live.thread)
@@ -776,7 +779,7 @@ async function forwardNow(home, handoff, job) {
   const newest = (await earlierHandoffs(home, source, folder, turn.turn_id, {ended: request.ended, limit: true})).live
   const added = await addedMessages(file, (newest || live).turn, turn.turn_id)
   if (!added) return {status: 'already-continued'}
-  if (!await sameSettings(home, thread, turn, brief.cwd)) {
+  if (!await sameSettings(home, thread, handoff)) {
     await notify(home, source, 'forward-refused', {thread, surface, event: request.ended})
     return {status: 'app-server-profile'}
   }
@@ -822,7 +825,7 @@ async function forwardNow(home, handoff, job) {
   }
   if (!held || surface === 'shared') {
     const successor = {thread, activate: async (shared, {onTurn} = {}) => (await usingCodex(binaries(surface), codex =>
-      (tools.resume || resumeThread)(codex, home, {turn, cwd: brief.cwd, thread, onTurn}, shared))).value}
+      (tools.resume || resumeThread)(codex, home, {turn, cwd: brief.cwd, thread, modelProvider, onTurn}, shared))).value}
     const status = await resumeElsewhere(home, brief, successor, allowed, pause, request,
       {started: arrived, approvalPolicy: turn.approval_policy,
         daemon: surface === 'shared' && request.deliveryMode !== 'background', record: watch, onTurn})
@@ -944,7 +947,7 @@ export async function transfer(home, request, launch, prepare,
     await notify(home, request.id, 'early-limit', {event: request.ended})
     return 'early-limit'
   }
-  const { turn, brief, surface } = result
+  const { turn, brief, surface, modelProvider } = result
   let { version } = result
   const recovery = request.focus
   if (request.turn && request.turn !== turn.turn_id) return 'session-changed'
@@ -1169,7 +1172,7 @@ export async function transfer(home, request, launch, prepare,
           // A finished successor with other settings cannot take the message:
           // start a new one from the source as it is now.
           const next = await latestSuccessor(home, live.thread)
-          if (!await running(home, next, brief.source) && !await sameSettings(home, next, turn, brief.cwd)) {
+          if (!await running(home, next, brief.source) && !await sameSettings(home, next, result)) {
             live = undefined
             await withdrawOld(next).catch(() => {})
             for (const other of await relatedHandoffs(home, brief.source, folder)) {
@@ -1183,7 +1186,7 @@ export async function transfer(home, request, launch, prepare,
             cwd: brief.cwd, model: turn.model, provider: request.provider, branch: brief.gitBranch || '',
             turn: turn.turn_id, time: brief.stoppedAt
           })
-          input = {turn, brief, surface, key, current: allowed, prompt}
+          input = {turn, brief, surface, modelProvider, key, current: allowed, prompt}
           // Every other retry after a failure starts with the other Codex.
           const order = request.reason === 'app-server-failed' && request.retry % 2
             ? reversed(binaries(surface)) : binaries(surface)
@@ -1196,7 +1199,7 @@ export async function transfer(home, request, launch, prepare,
           } else live = undefined
         } else await supersedeAll(home, stale, brief.source, withdrawOld)
         if (live) {
-          const forwarded = await forward(home, {request, brief, turn, surface, file, folder, key, live},
+          const forwarded = await forward(home, {request, brief, turn, surface, modelProvider, file, folder, key, live},
             {allowed, pause, desktop, binaries, tools, markPending})
           keepPending = Boolean(forwarded.keep)
           await release()
@@ -1642,13 +1645,13 @@ async function continueRun(home, folder, record, thread, {binaries, now, stopped
     await notify(home, source, 'run-stopped', {thread, surface: run.surface, event: record.ended})
     return true
   }
-  const {turn, brief, surface} = read
+  const {turn, brief, surface, modelProvider} = read
   if (await sourceMovedOn(home, source, record.turn)) {
     await rm(pendingFile, {force: true})
     await clearNotice(home, source, ['resumed-background', 'forwarded'])
     return true
   }
-  if (!await sameSettings(home, thread, turn, brief.cwd)) {
+  if (!await sameSettings(home, thread, read)) {
     await rm(pendingFile, {force: true})
     if (run.followup) {
       await usingCodex(binaries(surface), codex => withdraw(codex, home, thread, source)).catch(() => {})
@@ -1678,7 +1681,7 @@ async function continueRun(home, folder, record, thread, {binaries, now, stopped
   for (const shared of servers) {
     try {
       const {value} = await usingCodex(binaries(surface), codex =>
-        resume(codex, home, {turn, cwd: brief.cwd, thread, input, clientId, onTurn: id => turns.push(id)}, shared))
+        resume(codex, home, {turn, cwd: brief.cwd, thread, modelProvider, input, clientId, onTurn: id => turns.push(id)}, shared))
       if (typeof value === 'string' && !turns.includes(value)) turns.push(value)
       await update({run: {...run, shared, resumes: (run.resumes || 0) + 1, triedAt: now(), failures: 0, turns}})
       await notify(home, source, gated ? 'needs-open' : 'resumed-background', {thread, surface, event: record.ended})

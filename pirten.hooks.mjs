@@ -94,7 +94,7 @@ export async function observedClient(home, id) {
       if (!line.trim()) continue
       const record = JSON.parse(line)
       const meta = record.payload
-      if (record.type !== 'session_meta' || meta?.id !== id || meta.model_provider !== 'magpie' ||
+      if (record.type !== 'session_meta' || meta?.id !== id ||
           (meta.thread_source && meta.thread_source !== 'user')) return
       return threadSurface(home, meta, id)
     }

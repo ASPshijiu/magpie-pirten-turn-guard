@@ -45,6 +45,23 @@ async function repo(t) {
   return home
 }
 
+test('Windows review counts a desktop openai child only with matched Magpie responses', async () => {
+  const history = structuredClone(events)
+  const meta = history[0].payload
+  Object.assign(meta, {model_provider:'openai', originator:'codex_work_desktop'})
+  const map = new Map()
+  const ep = '/backend-api/codex/responses → /v1/responses'
+  indexResponse(map, {...usage(1), ep})
+  assert.equal(await summarize(history, id, map), undefined)
+  indexResponse(map, {...usage(2), ep})
+  const target = await summarize(history, id, map)
+  assert.equal(target?.modelProvider, 'openai')
+  assert.equal(target.provider, 'pirten')
+  assert.equal(target.replies, 2)
+  meta.originator = 'codex-tui'
+  assert.equal(await summarize(history, id, map), undefined)
+})
+
 test('native review counts only correlated responses and a complete tool round trip', async () => {
   const record = {}
   const map = index()

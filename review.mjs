@@ -9,7 +9,8 @@ import { createInterface } from 'node:readline'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { isDeepStrictEqual as equal, promisify } from 'node:util'
 import * as zlib from 'node:zlib'
-import { isLocalCodexUsage, isModelRoute, sessionSurface, samePath, threadSurface } from './handoff.mjs'
+import { desktopOrigins, isLocalCodexUsage, isModelRoute, isResponsesEndpoint, sessionSurface, samePath,
+  supportedModelProvider, threadSurface } from './handoff.mjs'
 import { scanLog, usageArchives } from './logs.mjs'
 import { sandboxFor, threadId, withServer, writerHeld } from './successor.mjs'
 import { indexedThreads, parentOf } from './threads.mjs'
@@ -50,7 +51,7 @@ async function* events(file) {
 export function indexResponse(index, row) {
   if (!row?.response_id || !row.provider || row.status !== 200 || (row.kind && row.kind !== 'collab_spawn') ||
       (row.upstream_status != null && row.upstream_status !== 200) ||
-      !isLocalCodexUsage(row, {includeGuard: true}) || row.ep?.split(' → ')[0] !== '/v1/responses') return
+      !isLocalCodexUsage(row, {includeGuard: true}) || !isResponsesEndpoint(row.ep)) return
   // A group route can hide the model. Use the served model when available.
   const model = row.req || row.provider + '/' + row.model
   const replyLimit = /(?:^|\/)gpt(?:[\d._-]|$)/i.test(row.model || model) ? 130 : 100
@@ -118,7 +119,7 @@ export async function summarize(records, id, index, observation = {}, home) {
     if (type === 'session_meta') {
       // A fork can embed its ancestors' headers before the child's first task.
       if (parent && !replies.size && item.id !== id && threadId.test(item.id)) continue
-      if (meta || item.id !== id || item.model_provider !== 'magpie') return
+      if (meta || item.id !== id || !supportedModelProvider(item)) return
       parent = item.source?.subagent?.thread_spawn?.parent_thread_id
       session = item.session_id || id
       if (!threadId.test(session)) return
@@ -127,7 +128,7 @@ export async function summarize(records, id, index, observation = {}, home) {
         if (!threadId.test(parent) || parent === id || (observation.parent && observation.parent !== parent) ||
             (item.parent_thread_id && item.parent_thread_id !== parent)) return
         trusted = item.thread_source === 'subagent' &&
-          ['codex-tui', 'Codex Desktop', 'codex_work_desktop', 'pirten_guard'].includes(item.originator)
+          (item.originator === 'codex-tui' || desktopOrigins.has(item.originator))
         Object.assign(observation, {parent, session})
       } else if (session !== id || observation.parent || !sessionSurface(item, id)) return
       meta = item
@@ -232,7 +233,7 @@ export async function summarize(records, id, index, observation = {}, home) {
   const surface = !parent && (home ? await threadSurface(home, meta, id) : sessionSurface(meta, id))
   const requiresOwner = !parent && !['cli', 'shared', 'exec'].includes(surface)
   return {thread: id, session, parent, turn: started, model: latest.model, provider: latest.provider, cwd, permissions,
-    replyLimit: latest.replyLimit, agentPath,
+    modelProvider: meta.model_provider, replyLimit: latest.replyLimit, agentPath,
     requiresOwner, finished: complete, direct: !(parent && meta.multi_agent_version === 'v2'), ...counts.get(latest.provider)}
 }
 
@@ -263,7 +264,7 @@ async function rollout(home, row) {
 }
 
 function sameThread(thread, target) {
-  return thread?.id === target.thread && thread.modelProvider === 'magpie' && thread.model === target.model &&
+  return thread?.id === target.thread && thread.modelProvider === target.modelProvider && thread.model === target.model &&
     thread.sessionId === target.session && (thread.parentThreadId ?? undefined) === target.parent &&
     thread.status?.type === 'idle' && (!thread.cwd || samePath(thread.cwd, target.cwd))
 }
