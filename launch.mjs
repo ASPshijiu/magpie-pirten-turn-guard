@@ -1183,7 +1183,8 @@ export async function transfer(home, request, launch, prepare,
             cwd: brief.cwd, model: turn.model, provider: request.provider, branch: brief.gitBranch || '',
             turn: turn.turn_id, time: brief.stoppedAt
           })
-          input = {turn, brief, surface, key, current: allowed, prompt}
+          input = {turn, brief, surface, key, current: allowed, prompt,
+            ...(result.modelProvider ? {modelProvider: result.modelProvider} : {})}
           // Every other retry after a failure starts with the other Codex.
           const order = request.reason === 'app-server-failed' && request.retry % 2
             ? reversed(binaries(surface)) : binaries(surface)

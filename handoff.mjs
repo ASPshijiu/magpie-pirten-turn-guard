@@ -1135,7 +1135,8 @@ export async function readHandoff(home, file, request) {
   }
   const trigger = request.trigger || limitType(error) || 'other'
   if (!mac) {
-    const result = {brief, turn, version, surface, earlyLimit, advanced, trigger}
+    const result = {brief, turn, version, surface, earlyLimit, advanced, trigger,
+      ...(surface === 'desktop' ? {modelProvider: meta.model_provider, originator: meta.originator} : {})}
     if (archive && surface === 'desktop' && !advanced && !goal.triggered && !goal.updated &&
         !pendingQuestions.size && !prior?.pendingQuestions?.length && [...runningCommands].every(id => /^\d+$/.test(id))) {
       result.archive = {sourceBytes: version.size, sourceMtime: version.mtimeMs, sourceDigest: hash.digest('hex'),

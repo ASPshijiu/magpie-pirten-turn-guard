@@ -125,7 +125,7 @@ function defaultMode(instructions = null) {
   return {mode: 'default', settings: {model, reasoning_effort: 'xhigh', developer_instructions: instructions}}
 }
 
-function fakeServers(root, calls, patch = {}, cold = {}) {
+function fakeServers(root, calls, patch = {}, cold = {}, provider = 'magpie') {
   let servers = 0
   const queue = []
   const open = async (codex, env, work) => {
@@ -134,7 +134,7 @@ function fakeServers(root, calls, patch = {}, cold = {}) {
       async call(method, params) {
         calls.push({server, method, params})
         if (method === 'thread/start' || method === 'thread/resume') {
-          return {thread: {id: successor, source: 'vscode', originator: 'pirten_guard'}, model, modelProvider: 'magpie',
+          return {thread: {id: successor, source: 'vscode', originator: 'pirten_guard'}, model, modelProvider: provider,
             cwd: root, approvalPolicy: 'never', approvalsReviewer: 'user', reasoningEffort: 'xhigh',
             activePermissionProfile: {id: ':danger-full-access'}, sandbox: {type: 'dangerFullAccess'}, ...patch,
             ...(method === 'thread/resume' ? cold : {})}
@@ -150,7 +150,7 @@ function fakeServers(root, calls, patch = {}, cold = {}) {
           if (params.collaborationMode && mode.settings.developer_instructions === null) {
             mode.settings.developer_instructions = 'Built-in mode instructions'
           }
-          const thread_settings = {model, model_provider_id: 'magpie', approval_policy: params.approvalPolicy,
+          const thread_settings = {model, model_provider_id: provider, approval_policy: params.approvalPolicy,
             approvals_reviewer: 'user', reasoning_effort: params.effort, service_tier: params.serviceTier,
             permission_profile: {type: 'disabled'}, disabled_plugin_ids: params.disabledPluginIds, collaboration_mode: mode}
           await writeFile(rolloutFile(root, successor), record('session_meta', meta(successor)) +
@@ -443,7 +443,22 @@ test('Windows desktop handoff accepts standard openai provider threads', async t
   const root = await home(t)
   const request = await stopped(root, id, {source: 'vscode', originator: 'Codex Desktop', model_provider: 'openai'})
   const file = rolloutFile(root, id)
-  assert.equal((await readHandoff(root, file, request))?.surface, 'desktop')
+  const result = await readHandoff(root, file, request)
+  assert.equal(result?.surface, 'desktop')
+  assert.equal(result?.modelProvider, 'openai')
+})
+
+test('Windows desktop handoff keeps the openai provider for the successor', async t => {
+  const root = await home(t)
+  const request = await stopped(root, id, {source: 'vscode', originator: 'Codex Desktop', model_provider: 'openai'})
+  const result = await readHandoff(root, rolloutFile(root, id), request)
+  await mkdir(handoffFolder(root, id), {recursive: true})
+  const calls = []
+  const prepared = await successorFor(root, {
+    turn: result.turn, brief: result.brief, surface: result.surface, prompt: '继续', modelProvider: result.modelProvider,
+  }, ['codex'], fakeServers(root, calls, {}, {}, 'openai'))
+  assert.equal(prepared.thread, successor)
+  assert.equal(calls.find(call => call.method === 'thread/start')?.params.modelProvider, 'openai')
 })
 
 test('Windows accepts Codex Desktop backend-api response endpoints', () => {

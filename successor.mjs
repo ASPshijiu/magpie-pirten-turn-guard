@@ -149,8 +149,8 @@ export function sandboxFor(policy) {
 }
 
 // The settings readHandoff chose: the failed turn's, with the user's later choices.
-function threadOptions(turn, cwd, desktop) {
-  const provider = desktop?.modelProvider || 'magpie'
+function threadOptions(turn, cwd, desktop, modelProvider) {
+  const provider = modelProvider || desktop?.modelProvider || 'magpie'
   const prior = turn.applied || {}
   const policy = sandboxFor(turn.sandbox_policy)
   const model = turn.model
@@ -300,9 +300,9 @@ async function verifyEmptyThread(codex, home, thread, turn, options, open) {
   }
 }
 
-export async function prepareSuccessor(codex, home, {turn, cwd, existing, saveTarget, title, desktop}, open = withServer) {
+export async function prepareSuccessor(codex, home, {turn, cwd, existing, saveTarget, title, desktop, modelProvider}, open = withServer) {
   if (!codex) throw new Error('app-server-missing')
-  const options = threadOptions(turn, cwd, desktop)
+  const options = threadOptions(turn, cwd, desktop, modelProvider)
   const thread = await open(codex, environment(home), async server => {
     // On a retry the caller has already checked that no message is queued.
     // Never start another thread once the server supplied a usable ID.
@@ -402,7 +402,7 @@ export async function handoffStarted(home, thread, source) {
 
 // Keep the thread identity before adding input, so a cancelled or interrupted
 // preparation can always be reconciled without creating a second task.
-export async function successorFor(home, {turn, brief, prompt, surface, current, key, desktop}, codex, open = withServer) {
+export async function successorFor(home, {turn, brief, prompt, surface, current, key, desktop, modelProvider}, codex, open = withServer) {
   const source = brief.source
   const saved = path.join(handoffFolder(home, source, key), 'successor.json')
   const env = environment(home)
@@ -431,7 +431,7 @@ export async function successorFor(home, {turn, brief, prompt, surface, current,
     if (await started()) return true
     // Nobody can approve anything in a background server.
     if (!shared && turn.approval_policy !== 'never') throw new Error('needs-open')
-    const settings = resumeSettings(threadOptions(turn, brief.cwd, desktop))
+    const settings = resumeSettings(threadOptions(turn, brief.cwd, desktop, modelProvider))
     return open(codex, env, async server => {
       const {matches, foreign} = await waitingMessage(server)
       if (foreign || matches.length !== 1 || !await allowed()) return false
@@ -496,7 +496,8 @@ export async function successorFor(home, {turn, brief, prompt, surface, current,
   // prepared. Its queued message must not run under the old ones.
   async function outdated() {
     try {
-      await checkPersisted(home, thread, turn, threadOptions(turn, brief.cwd, desktop).update, desktop?.modelProvider)
+      await checkPersisted(home, thread, turn, threadOptions(turn, brief.cwd, desktop, modelProvider).update,
+        modelProvider || desktop?.modelProvider)
       return false
     } catch (error) {
       if (error.message === 'app-server-profile') return true
@@ -526,9 +527,9 @@ export async function successorFor(home, {turn, brief, prompt, surface, current,
     if (prior.submitted !== false) return {...prepared(), confirming: true}
   }
   if (!prior || prior.initializing) {
-    await prepareSuccessor(codex, home, {turn, cwd: brief.cwd, existing: thread, saveTarget, title, desktop}, open)
+    await prepareSuccessor(codex, home, {turn, cwd: brief.cwd, existing: thread, saveTarget, title, desktop, modelProvider}, open)
   } else if (!desktop || !(await inspect()).branches.length) {
-    await verifyEmptyThread(codex, home, thread, turn, threadOptions(turn, brief.cwd, desktop), open)
+    await verifyEmptyThread(codex, home, thread, turn, threadOptions(turn, brief.cwd, desktop, modelProvider), open)
   }
   await mkdir(path.dirname(surfaceFile(home, thread)), {recursive: true, mode: 0o700})
   await writeFile(surfaceFile(home, thread), JSON.stringify({surface, source, key}), {mode: 0o600})
