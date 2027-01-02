@@ -223,6 +223,33 @@ test('a child notice can wake its unattended plugin successor after the writer l
   assert.equal(added().length, 1)
 })
 
+test('Mac 只唤醒本插件的空闲接续线程，持有写锁时不启动 Windows 共享通道',async t=>{
+  const r=childCandidate(row,+time,provider,60000,false,{target:'codexhost',desktop:false})
+  const parent=meta(root,{source:'vscode',originator:'pirten_guard',cwd:'/work'})+started('root')+
+    record('turn_context',{turn_id:'root',model:r.model,cwd:'/work',approval_policy:'never',sandbox_policy:{type:'danger-full-access'}})+
+    message('user',promptFor(next,'brief.json'))+spawned(child)+completed('root',false,900)
+  const {home,file}=await setup(t,{[root]:parent,[child]:failedThread(child)})
+  await mkdir(path.dirname(surfaceFile(home,root)),{recursive:true})
+  await writeFile(surfaceFile(home,root),JSON.stringify({source:next,surface:'cli'}))
+  const lock=path.join(home,'thread-writer-locks',root+'.lock')
+  await mkdir(path.dirname(lock));await writeFile(lock,'held')
+  const {options,added,entries}=harness({mac:{desktop:false},deliveryMode:'background'})
+  const start=options.start;let shared=0,wakes=0
+  options.start=(...args)=>{if(args[3])shared++;return start()}
+  options.wake=async(dir,{beforeResume})=>{
+    wakes++
+    const app={call:async method=>({data:method==='thread/queue/list'?entries:[{id:'root',status:'completed'}]})}
+    assert.equal(await beforeResume(app),true)
+    await appendFile(file(root),message('user',entries[0].input[0].text,2500))
+    return true
+  }
+  assert.equal(await continueSubagents(home,r,options),'subagent-queued')
+  assert.equal(shared,0);assert.equal(wakes,0)
+  await rm(lock)
+  assert.equal(await continueSubagents(home,r,options),'subagent-resumed')
+  assert.equal(wakes,1);assert.equal(shared,0);assert.equal(added().length,1)
+})
+
 test('a re-tasked subagent gets no message', async t => {
   const {home, file} = await setup(t, {
     [root]: rootMeta + started('root') + spawned(child) + completed('root', false, 900) + started('later', 950),
@@ -414,6 +441,50 @@ test('a subagent re-tasked and rejected again gets one more message, not a third
   assert.equal(added().length, 2)
 })
 
+test('Mac 桌面主会话有目标、已有排队消息或用户已继续时不补派子任务',async t=>{
+  for(const reason of ['goal','queue','user']) {
+    const r=childCandidate(row,+time,provider,60000,false,{target:'codexhost',desktop:true})
+    const parent=meta(root,{source:'vscode',originator:'Codex Desktop',thread_source:'user',model_provider:'openai',cwd:'/work'})+
+      started('root')+record('turn_context',{turn_id:'root',cwd:'/work',model:r.model,sandbox_policy:{type:'danger-full-access'},approval_policy:'never'})+
+      spawned(child)+completed('root',false,800)+(reason==='user'?message('user','已自行处理',900):'')
+    const {home}=await setup(t,{[root]:parent,[child]:failedThread(child)})
+    const {options,added,entries}=harness({mac:{desktop:true},goal:reason==='goal'?{status:'active'}:null})
+    if(reason==='queue') entries.push({id:'user',clientUserMessageId:'user'})
+    assert.equal(await continueSubagents(home,r,options),'parent-changed',reason)
+    assert.equal(added().length,0)
+  }
+})
+
+test('Mac 子任务只从匹配的主会话通知，Belay 与 CodexHost 使用各自客户端且不重复发送', async t=>{
+  for(const host of ['belay','codexhost','desktop']) {
+    const agent=host==='belay'?'belay':'codex'
+    const originator={belay:'belay',codexhost:'codexhost_identity_reader',desktop:'Codex Desktop'}[host]
+    const mac={desktop:true,belay:true,children:true}
+    const r=childCandidate({...row,agent,ep:'/backend-api/codex/responses'},+time,provider,60000,false,
+      {target:host==='belay'?'belay':'codexhost',desktop:true})
+    assert.ok(r)
+    const parent=meta(root,{source:'vscode',originator,thread_source:'user',model_provider:'openai',cwd:'/work'})+
+      started('root')+record('turn_context',{turn_id:'root',cwd:'/work',model:r.model,sandbox_policy:{type:'danger-full-access'},approval_policy:'never'})+
+      spawned(child)+completed('root',false,800)
+    const {home,file}=await setup(t,{[root]:parent,[child]:failedThread(child)})
+    const calls=[]
+    const run=async args=>{
+      if(args[1]==='read')return {threadId:root,cwd:'/work',harnessId:'codex',status:'completed',turn:{turnId:'root',status:'completed'},pendingQuestions:[]}
+      assert.equal(args[1],'send');calls.push(args.at(-1));return {threadId:root,turnId:'new',harnessId:'codex'}
+    }
+    const api={workspaces:async()=>[{id:'ws',sessions:1}],sessions:async()=>[{provider_session_id:root,id:'00000000-0000-4000-8000-000000000001',
+      status:'idle',provider:'codex',mode:'solo',cwd:'/work',settings:{model:r.model,approvals:'full'},last_turn:{status:'completed'}}],
+      entries:async()=>[{turn:1,body:{type:'user',provider_turn:'root'}},{turn:1,body:{type:'turn',status:'completed'}}],
+      send:async(ws,id,text)=>{calls.push(text);return {session_id:id,id:'sent',body:{type:'user',text}}}}
+    const {options,added}=harness({mac,run,belayConnect:async()=>api,connect:async()=>({queueEmpty:async()=>true,getGoal:async()=>null})})
+    options.pause=async()=>{if(added().length)await appendFile(file(root),message('user',added()[0].params.input[0].text,2500))}
+    assert.equal(await continueSubagents(home,r,options),'subagent-resumed',host)
+    assert.equal(await continueSubagents(home,r,options),'duplicate')
+    assert.equal(added().length,host==='desktop'?1:0)
+    assert.equal(calls.length,host==='desktop'?0:1)
+    assert.match(calls[0]||added()[0].params.input[0].text,childNotice)
+  }
+})
 // Two subagents that fail further apart than one request covers.
 const later = (id, offset) => failedThread(id) + started('more', offset - 5000) + context('more') +
   completed('more', true, offset)

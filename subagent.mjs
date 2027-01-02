@@ -130,23 +130,24 @@ async function scan(home, file) {
 
 async function open(home, id) {
   if (!threadId.test(id)) return
-  const file = await findRollout(home, id)
+  const file = await findRollout(home,id,'desktop')
   if (file) return scan(home, file)
 }
 
 // Codex keeps this file locked while a process has the thread loaded. A killed
 // process leaves it behind unlocked; a normal exit removes it.
-async function writerLock(home, thread) {
+async function writerLock(home, thread, mac) {
   try {
     await readFile(path.join(home, 'thread-writer-locks', thread + '.lock'))
-    return 'left'
+    // macOS 的协作锁不阻止读取文件，不能仅凭可读就判定进程已退出。
+    return mac ? 'held' : 'left'
   } catch (error) {
     return error.code === 'ENOENT' ? 'none' : 'held'
   }
 }
 
 // The record of a killed turn stays open for good.
-const turning = async (home, seen, owner) => Boolean(seen?.running) && await writerLock(home, owner) !== 'left'
+const turning = async (home, seen, owner, mac) => Boolean(seen?.running) && await writerLock(home, owner, mac) !== 'left'
 
 // Every subagent under this root whose last turn failed with the rejected request.
 export async function failedChildren(home, request, index = indexedThreads) {
@@ -566,9 +567,9 @@ async function post(home, request, claims, options, sent, limited) {
       return 'subagent-interrupted'
     }
     // Let the turns that might still replace these subagents finish first.
-    let busy = target.wait || await turning(home, target.seen, target.thread)
+    let busy = target.wait || await turning(home, target.seen, target.thread, options.mac)
     for (const record of busy ? [] : list) {
-      if (record.parent !== root && await turning(home, await open(home, record.parent), root)) busy = true
+      if (record.parent !== root && await turning(home, await open(home, record.parent), root, options.mac)) busy = true
     }
     if (!busy) break
     if (now() >= deadline) {
@@ -608,29 +609,32 @@ async function post(home, request, claims, options, sent, limited) {
     if (surface === 'desktop' && (!options.mac.desktop || request.target !== 'codexhost')) surface = undefined
     if (!['desktop', 'codexhost', 'belay'].includes(surface)) return close(home, list, 'unsupported-surface')
   }
-  if (!surface) return close(home, list, 'unsupported-surface')
-  if (surface === 'belay' || surface === 'codexhost') {
-    if (signal?.aborted || !await allowed()) return close(home, list, 'cancelled')
-    const current = async () => !signal?.aborted && await allowed() && !changed(await open(home, target.thread))
-    // Native clients cannot look up a delivery by message ID. Record intent before sending.
+  if (!surface) return close(home,list, 'unsupported-surface')
+  if (surface==='belay' || surface==='codexhost') {
     const attempt = {thread: target.thread, clientId: 'pirten-child-' + list[0].child, notified: now()}
-    await close(home, list, 'sending', attempt)
-    let delivered = false
+    if (!await allowed() || signal?.aborted) return close(home,list,'cancelled')
+    // 原生客户端直接接收消息，先记下发送意图。丢失响应时不能猜测未送达。
+    await close(home,list,'sending',attempt)
+    const current=async()=>{
+      const latest=await open(home,target.thread)
+      return !signal?.aborted && await allowed() && !changed(latest)
+    }
+    let accepted=false
     try {
       const text = prompt(home, list, request.preferences?.childPrompt)[0].text
-      delivered = surface === 'belay'
-        ? await notifyBelayParent(target.thread, turn, text, current, options.belayConnect)
-        : await notifyHostParent(home, target.thread, turn, text, current, options.connect, options.run)
-    } catch { /* Delivery unknown. Keep the claim so a retry cannot send it twice. */ }
-    await close(home, list, delivered ? 'delivered' : 'unconfirmed')
-    return delivered ? 'subagent-resumed' : 'subagent-unconfirmed'
+      accepted=surface==='belay' ? await notifyBelayParent(target.thread,turn,text,current,options.belayConnect) :
+        await notifyHostParent(home,target.thread,turn,text,current,options.connect,options.run)
+    } catch { /* 不能确认是否送达，保留记录防止重发。 */ }
+    await close(home,list,accepted?'delivered':'unconfirmed',attempt)
+    return accepted?'subagent-resumed':'subagent-unconfirmed'
   }
   const queued = async (some, extra) => {
     await close(home, some, 'queued', {...extra, owner: process.pid})
     for (const record of some) sent.add(record.child)
   }
   try {
-    const skipped = await server(await candidates(options.codex, surface), home, async (app, codex) => {
+    let skipped
+    await server(await candidates(options.codex, surface), home, async (app, codex) => {
       // Already queued, perhaps under another failure's id. Matching the text
       // also covers a reply that was lost after the message was stored.
       let left = list.filter(record => !sent.has(record.child))
@@ -652,10 +656,12 @@ async function post(home, request, claims, options, sent, limited) {
       if (!left.length) return
       if (options.mac) {
         const threadId = target.thread
-        const pending = await app.call('thread/queue/list', {threadId, limit: 1})
-        if (pending.data?.length !== 0 || pending.nextCursor || (await app.call('thread/goal/get', {threadId})).goal !== null ||
-            changed(await open(home, threadId))) return 'parent-changed'
-        if (signal?.aborted || !await allowed()) return 'cancelled'
+        const pending = await app.call('thread/queue/list', {threadId,limit:1})
+        if (pending.data?.length!==0 || pending.nextCursor || (await app.call('thread/goal/get',{threadId})).goal!==null ||
+            changed(await open(home,threadId)) || signal?.aborted || !await allowed()) {
+          skipped = await close(home, left, 'parent-changed')
+          return
+        }
       }
       const attempt = {thread: target.thread, clientId: 'pirten-child-' + left[0].child, notified: now()}
       if (signal?.aborted || !await allowed()) return close(home, left, 'cancelled')
@@ -665,7 +671,7 @@ async function post(home, request, claims, options, sent, limited) {
         input: prompt(home, left, request.preferences?.childPrompt)})
       await queued(left, {...attempt, codex})
     }, start)
-    if (skipped) return close(home, list.filter(record => !sent.has(record.child)), skipped)
+    if (skipped) return skipped
   } catch (error) {
     // Give this job's claims up so the retry can take these failures again.
     await release(home, own(list.filter(record => !sent.has(record.child))))
@@ -683,9 +689,9 @@ const sentAs = (home, record) => [home, record.clientId, record.notified].join('
 // idle app-server. Start only the exact notice on the existing owner.
 async function wakeParent(home, thread, seen, list, options, commands) {
   const turn = seen.turn
-  if (options.mac || seen.meta?.id !== thread || seen.running || seen.aborted || !seen.end || seen.end.error ||
+  if (seen.meta?.id !== thread || seen.running || seen.aborted || !seen.end || seen.end.error ||
       !turn?.turn_id || seen.end.turn !== turn.turn_id || !turn.cwd || !isModelRoute(turn.model) ||
-      !await threadSurface(home, seen.meta, thread)) return
+      !await threadSurface(home, seen.meta, thread, !!options.mac)) return
   async function pendingNotice(app) {
     const entries = await queue(app, thread)
     if (entries.length !== 1 || entries[0].clientUserMessageId !== list[0].clientId ||
@@ -695,7 +701,9 @@ async function wakeParent(home, thread, seen, list, options, commands) {
     if (latest?.id === turn.turn_id && latest.status === 'completed' && !latest.error &&
         !options.signal?.aborted && await options.allowed()) return entries[0]
   }
-  if (await writerLock(home, thread) === 'held') {
+  if (await writerLock(home, thread, options.mac) === 'held') {
+    // Mac 由持锁客户端消费队列。只在 Windows 上尝试共享控制通道。
+    if (options.mac) return
     const proxy = (command, env) => options.start(command, env, 10_000, true)
     return server(commands, home, async app => {
       const {thread: owner} = await app.call('thread/read', {threadId: thread})
@@ -711,7 +719,7 @@ async function wakeParent(home, thread, seen, list, options, commands) {
   if (!options.wake || seen.meta.originator !== 'pirten_guard' || turn.approval_policy !== 'never') return
   const last = seen.users.at(-1)?.text
   if (!handoffTag.test(last) && !childNotice.test(last) && !/^【Pirten (?:接续恢复|原会话补充)】/.test(last)) return
-  const beforeResume = async app => Boolean(await pendingNotice(app)) && await writerLock(home, thread) !== 'held'
+  const beforeResume = async app => Boolean(await pendingNotice(app)) && await writerLock(home, thread, options.mac) !== 'held'
   return options.wake(home, {thread, cwd: turn.cwd, modelProvider: seen.meta.model_provider,
     turn: {...turn, applied: seen.applied}, beforeResume})
 }
@@ -723,7 +731,7 @@ async function follow(home, thread, list, options, justSent) {
   // Archived or deleted. A withdrawal can still reach the queue.
   if (!seen) return 'missing'
   const off = async () => signal?.aborted || !await allowed()
-  const surface = await threadSurface(home, seen.meta, thread, Boolean(options.mac))
+  const surface = await threadSurface(home, seen.meta, thread, !!options.mac)
   const commands = [list[0].codex, ...await candidates(options.codex, surface)].filter(Boolean)
   let waiting = list
   async function delivered() {
@@ -746,7 +754,7 @@ async function follow(home, thread, list, options, justSent) {
     if (await wakeParent(home, thread, seen, waiting, options, commands).catch(() => false)) {
       await poll(10)
     } else if (options.deliveryMode !== 'background' && surface === 'desktop' &&
-        (justSent || await writerLock(home, thread) !== 'held')) {
+        (justSent || await writerLock(home, thread, options.mac) !== 'held')) {
       // The desktop app runs the queue once it shows the thread. A later check
       // leaves alone a thread that is already loaded: it runs when idle.
       const link = sentAs(home, waiting[0])
@@ -770,7 +778,7 @@ async function follow(home, thread, list, options, justSent) {
     return 'cancelled'
   }
   if (seen.aborted) return 'subagent-interrupted'
-  if (await writerLock(home, thread) === 'held') {
+  if (await writerLock(home, thread, options.mac) === 'held') {
     // Codex runs the queue after each turn. If one has finished since and the
     // message is gone from the queue too, the user removed it.
     const key = sentAs(home, waiting[0])
@@ -818,6 +826,7 @@ async function deliver(home, request, claims, options) {
 export async function continueSubagents(home, request, options = {}) {
   if (!inScope(request.preferences, request)) return 'out-of-scope'
   const settings = {pause: sleep, now: Date.now, start: appServer, desktop: openDesktopThread,
+    target:request.target,desktopOnly:request.desktopOnly,
     allowed: async () => true, ...options}
   // Failures already claimed for this request. A subagent since given more work
   // no longer lists as failed, but its message may still be on the way.

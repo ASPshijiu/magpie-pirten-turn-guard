@@ -427,17 +427,23 @@ export async function successorFor(home, {turn, brief, prompt, surface, current,
     await remember(true, true)
   }
   // Both servers open the same queue by thread id, without sending text.
-  async function activate(shared = true, {onTurn} = {}) {
+  async function activate(shared = true, {onTurn, check} = {}) {
     if (await started()) return true
     // Nobody can approve anything in a background server.
     if (!shared && turn.approval_policy !== 'never') throw new Error('needs-open')
-    const settings = resumeSettings(threadOptions(turn, brief.cwd, modelProvider, desktop))
+    const options = threadOptions(turn, brief.cwd, modelProvider, desktop)
     return open(codex, env, async server => {
-      const {matches, foreign} = await waitingMessage(server)
+      // The Mac client verifies both threads and the exact queue before starting in the background.
+      if (desktop && !shared && !await check?.(server)) return false
+      const {matches, foreign} = desktop ? await queueState(server, thread, source) : await waitingMessage(server)
       if (foreign || matches.length !== 1 || !await allowed()) return false
       await remember(true, false, false, false, true)
       if (!shared) server.holdForTurn(thread, onTurn)
-      const reply = await server.call('thread/resume', {...settings, threadId: thread, excludeTurns: true})
+      const reply = await server.call('thread/resume', {...resumeSettings(options), threadId: thread, excludeTurns: true})
+      if (desktop) {
+        try { checkThread(reply, options, thread) }
+        catch (error) { await server.close?.(); throw error }
+      }
       return reply?.thread?.id === thread
     }, shared)
   }
@@ -592,10 +598,10 @@ export async function writerHeld(home, thread) {
 
 // Load an existing successor with its checked settings, so Codex runs what is
 // queued. `input` also starts a turn, to continue a run that was cut off.
-export async function resumeThread(codex, home, {turn, cwd, thread, modelProvider, input, clientId, onTurn, beforeResume}, shared, open = withServer) {
+export async function resumeThread(codex, home, {turn, cwd, thread, modelProvider, desktop, input, clientId, onTurn, beforeResume}, shared, open = withServer) {
   if (!codex) throw new Error('app-server-missing')
   if (!shared && turn.approval_policy !== 'never') throw new Error('needs-open')
-  const options = threadOptions(turn, cwd, modelProvider)
+  const options = threadOptions(turn, cwd, modelProvider, desktop)
   return open(codex, environment(home), async server => {
     if (beforeResume && !await beforeResume(server)) return false
     if (!shared) server.holdForTurn(thread, onTurn)

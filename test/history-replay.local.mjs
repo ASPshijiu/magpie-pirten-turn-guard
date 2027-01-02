@@ -640,7 +640,9 @@ test('the loaded host watches past both recorded 20-minute requests and recovers
     await mkdir(path.join(root,'page'))
     const manifest = JSON.parse(await readFile(path.join(import.meta.dirname, '../package.json'), 'utf8'))
     for (const name of manifest.files.filter(name => name.endsWith('.mjs'))) {
-      await copyFile(path.join(import.meta.dirname, '..', name), path.join(root, name))
+      const target = path.join(root, name)
+      await mkdir(path.dirname(target), {recursive:true})
+      await copyFile(path.join(import.meta.dirname, '..', name), target)
     }
     const options = {enabled:true, providers:slow.map(r => r.provider)}
     await writeFile(path.join(folder,'plugins.json'), JSON.stringify({plugins:[{spec:root, options}]}))

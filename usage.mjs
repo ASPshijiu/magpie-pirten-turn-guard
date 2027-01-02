@@ -30,7 +30,7 @@ export function pauseUsage(home) {
   return save(cursorFile(home), {paused:true,offset:0,providers:[],pending:[]})
 }
 
-// Mac 的三个入口仍使用同一个持久游标。只保留调度需要的字段，正文和拒绝原文不写入游标。
+// Mac 各客户端共用一个持久游标。只保留调度需要的字段，正文和拒绝原文不写入游标。
 function requestsFor(root,row,now,mac,tracked=false) {
   const background = isSuccessor(root,row)
   if (!mac) return [candidate(row,now,row.provider,background,tracked),
@@ -162,6 +162,26 @@ async function signature(handle, offset) {
   if (!offset) return ''
   const bytes = await readBlock(handle, Math.max(0, offset - 256), offset)
   return digestOf(bytes)
+}
+
+// 设置页独立读取用量。绝不推进自动接续的游标，也不从历史回放请求。
+export async function readMeterRows(file, cursor, reset, visit) {
+  const handle=await open(file,'r')
+  try {
+    const {size,ino,dev}=await handle.stat()
+    let pos=cursor?.offset
+    if (cursor?.ino!==ino || cursor.dev!==dev || pos>size || cursor.digest!==await signature(handle,pos)) {
+      reset()
+      pos=Math.max(0,size-32*1024*1024)
+      if (pos) {
+        const line=(await readBlock(handle,pos,Math.min(pos+blockSize,size))).indexOf(10)
+        if (line<0) throw Error('meter-line')
+        pos+=line+1
+      }
+    }
+    const offset=await scan(handle,pos,size,visit)
+    return {ino,dev,offset,digest:await signature(handle,offset)}
+  } finally { await handle.close() }
 }
 
 async function recoverRotation(file, prior, visit) {

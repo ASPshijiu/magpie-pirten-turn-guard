@@ -20,7 +20,7 @@ export function continuation(options = {}) {
     return value.trim() || fallback
   }
   return {
-    targets: select('targets', ['cli', 'shared', 'desktop', 'subagent', 'exec', 'codexhost', 'belay']),
+    targets: select('targets', ['cli', 'shared', 'desktop', 'subagent', 'exec', 'codexhost', 'belay', 'orca']),
     triggers: select('triggers', ['turn', 'context', 'other']),
     compact: options.includeCompaction !== false,
     prompt: template('handoffPrompt', defaultPrompt),

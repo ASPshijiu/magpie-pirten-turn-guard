@@ -4,7 +4,7 @@
   "private": true,
   "license": "MIT",
   "type": "module",
-  "description": "Pirten百轮守护 · 在 Windows 和 macOS 上在上游 HTTP 400 中断后接续 Codex CLI 和桌面端任务，Mac 另支持 CodexHost 和 Belay。",
+  "description": "Pirten百轮守护 · 在上游 HTTP 400 中断后接续 Windows 和 macOS 的 Codex CLI 与桌面端任务，Mac 另支持 CodexHost、Orca 和 Belay。",
   "keywords": [
     "magpie-plugin",
     "magpie",
@@ -13,6 +13,7 @@
     "windows-terminal",
     "macos",
     "codexhost",
+    "orca",
     "belay"
   ],
   "repository": {
@@ -21,32 +22,33 @@
   },
   "files": [
     "pirten.hooks.mjs",
-    "usage.mjs",
     "privacy.middleware.mjs",
     "handoff.mjs",
     "launch.mjs",
-    "successor.mjs",
-    "subagent.mjs",
-    "stop.mjs",
-    "runtime.mjs",
-    "mac-terminal.mjs",
-    "same_tab_macos.py",
-    "bin/codex-guard",
-    "same_tab.py",
-    "idle_review.py",
     "codexhost.mjs",
-    "belay.mjs",
-    "belay-sync.mjs",
-    "desktop.mjs",
-    "windows-archive.mjs",
-    "mac-guard.mjs",
-    "manual.mjs",
+    "same_tab.py",
     "page/index.html",
     "page/providers.html",
     "page/settings.js",
     "page/settings.css",
     "README.md",
+    "belay.mjs",
+    "belay-sync.mjs",
+    "successor.mjs",
+    "stop.mjs",
+    "idle_review.py",
+    "desktop.mjs",
+    "usage.mjs",
+    "runtime.mjs",
+    "subagent.mjs",
+    "mac-guard.mjs",
+    "manual.mjs",
     "LICENSE",
+    "mac-terminal.mjs",
+    "same_tab_macos.py",
+    "bin/codex-guard",
+    "codexhost-follow/manifest.json",
+    "codexhost-follow/follow.mjs",
     "config.mjs",
     "logs.mjs",
     "threads.mjs",
@@ -56,7 +58,11 @@
     "reader.html",
     "reader.js",
     "page/customize.js",
-    "page/history.js"
+    "page/history.js",
+    "group.mjs",
+    "monitor.mjs",
+    "orca.mjs",
+    "windows-archive.mjs"
   ],
   "magpie": {
     "name": "Pirten百轮守护",
@@ -87,6 +93,10 @@
       "reviewSince": 0,
       "askBranch": false,
       "continueGoal": false,
+      "groupHandoff": false,
+      "usageMonitor": true,
+      "followCodexHost": false,
+      "orca": false,
       "desktop": false,
       "archiveOriginal": false,
       "belay": false,
@@ -103,6 +113,7 @@
         "subagent",
         "exec",
         "codexhost",
+        "orca",
         "belay"
       ],
       "triggers": [
@@ -126,7 +137,7 @@
         "zh": "Pirten百轮守护",
         "zh-TW": "Pirten百輪守護"
       },
-      "file": "page/index.html"
+      "file": "page/providers.html"
     }
   },
   "scripts": {
