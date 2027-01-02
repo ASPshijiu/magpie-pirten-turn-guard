@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { appendFile, mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
-import { branchPrompt, candidate, cleanupReadBrief, digest, promptFor } from '../handoff.mjs'
+import { branchPrompt, candidate, cleanupReadBrief, expireRetainedBriefs, digest, promptFor } from '../handoff.mjs'
 import { createGuard, followUsage } from '../pirten.hooks.mjs'
 import { transfer } from '../launch.mjs'
 
@@ -137,13 +137,13 @@ test('a native goal stopped by the provider can hand off without normal user mes
   assert.doesNotMatch(JSON.stringify(brief),/internal goal metadata|tokenBudget|tokensUsed|timeUsedSeconds|完成示例检查/)
   assert.equal(data.getTicket().goal.objective,objective)
   assert.deepEqual(data.actions,[])
-  assert.match(promptFor(id,data.saved,true),/只读取.*不要执行/)
+  assert.match(promptFor(id,data.saved,true,undefined,'接续原会话'),/只读取.*不要执行/)
   const reader=path.join(data.dir,'rollout-demo-'+child+'.jsonl')
   await writeFile(reader,event('session_meta',{...data.meta,id:child})+event('turn_context',{turn_id:'delivered'})+
-    msg(promptFor(id,data.saved,true))+event('response_item',{type:'custom_tool_call_output',output:await readFile(data.saved,'utf8')})+
+    msg(promptFor(id,data.saved,true,undefined,'接续原会话'))+event('response_item',{type:'custom_tool_call_output',output:await readFile(data.saved,'utf8')})+
     event('token_usage_record',{thread_id:child,turn_id:'delivered'}))
   const receipts=[]
-  assert.equal(await cleanupReadBrief(data.home,child,'codexhost',r=>receipts.push(r)),'removed')
+  assert.equal(await cleanupReadBrief(data.home,child,'codexhost',r=>receipts.push(r),0),'removed')
   assert.equal(receipts[0].readerTurn,'delivered')
   assert.equal(await data.invoke(),'duplicate')
 })
@@ -234,10 +234,10 @@ test('a restored goal cannot open another chat on immediate failure, but can aft
   const {home,saved,dir,meta,turn,channel}=data
   const reader=path.join(dir,'rollout-demo-'+child+'.jsonl')
   const receipt=event('session_meta',{...meta,id:child})+event('turn_context',{turn_id:'delivery'})+
-    msg(promptFor(id,saved,true))+event('response_item',{type:'custom_tool_call_output',output:await readFile(saved,'utf8')})+
+    msg(promptFor(id,saved,true,undefined,'接续原会话'))+event('response_item',{type:'custom_tool_call_output',output:await readFile(saved,'utf8')})+
     event('token_usage_record',{thread_id:child,turn_id:'delivery'})
   await writeFile(reader,receipt)
-  assert.equal(await cleanupReadBrief(home,child,'codexhost'),'removed')
+  assert.equal(await cleanupReadBrief(home,child,'codexhost',undefined,0),'removed')
   const first=receipt+internal('user_goal')+goalRecord(child)+goalStart+event('turn_context',turn)+internal('goal')
   data.state.reader={status:'blocked',objective}
   const retry=()=>transfer(home,{...request,id:child,continueGoal:true},(_t,brief,_s,opts)=>{
@@ -264,7 +264,8 @@ test('Mac watches new Responses failures, excluding background work, other provi
   }
   await read(+date,new Set(['pirten']))
   assert.deepEqual(found,[request])
-  assert.equal(candidate(row,+date,'pirten'),undefined)
+  // Codex Desktop uses the same endpoint on Windows, without a Mac target.
+  assert.equal(candidate(row,+date,'pirten')?.id,id)
   assert.deepEqual(candidate({...row,ep:'/v1/responses'},+date,'pirten','codexhost'),request)
 })
 
@@ -309,9 +310,9 @@ test('a previously handed-off conversation can hand off again on compact and car
   assert.equal(await transfer(home,request,(_t,_b,_p,options)=>{options.claimTab();return 'launched'}),'launched')
   const receiver=path.join(dir,'rollout-demo-'+child+'.jsonl')
   const body=await readFile(saved,'utf8')
-  await writeFile(receiver,event('session_meta',{...meta,id:child})+msg(branchPrompt)+msg(promptFor(id,saved))+
+  await writeFile(receiver,event('session_meta',{...meta,id:child})+msg(branchPrompt)+msg(promptFor(id,saved,false,undefined,'接续原会话'))+
     event('response_item',{type:'custom_tool_call_output',output:body})+event('token_usage_record',{}))
-  assert.equal(await cleanupReadBrief(home,child,'codexhost'),'removed')
+  assert.equal(await cleanupReadBrief(home,child,'codexhost',undefined,0),'removed')
   await appendFile(receiver,event('event_msg',{type:'task_started',turn_id:'t1'})+event('turn_context',turn)+
     msg('只写计划，等我审核')+compactStop)
   const result=await transfer(home,{...compactRequest,id:child},(_turn,brief,_file,opts)=>{
@@ -363,11 +364,11 @@ test('Mac cleanup needs a full matching brief and a subsequent model response', 
   assert.equal(await transfer(home,request,()=>'launched'),'launched')
   const receiver = path.join(dir,'rollout-demo-'+child+'.jsonl')
   const body = await readFile(saved,'utf8')
-  await writeFile(receiver,event('session_meta',{...meta,id:child})+msg(branchPrompt)+msg(promptFor(id,saved))+
+  await writeFile(receiver,event('session_meta',{...meta,id:child})+msg(branchPrompt)+msg(promptFor(id,saved,false,undefined,'接续原会话'))+
     event('response_item',{type:'custom_tool_call_output',output:body}))
   assert.equal(await cleanupReadBrief(home,child,'codexhost'),'waiting')
   await appendFile(receiver,event('token_usage_record',{}))
-  assert.equal(await cleanupReadBrief(home,child,'codexhost'),'removed')
+  assert.equal(await cleanupReadBrief(home,child,'codexhost',undefined,0),'removed')
   await assert.rejects(stat(saved),{code:'ENOENT'})
   assert.equal(JSON.parse(body).cwd,cwd)
 })
@@ -442,7 +443,8 @@ test('手动补接复用只查分支的唯一 Host 会话，核实双方后只�
     await writeFile(receiver,(mode==='no-meta'?'':event('session_meta',{...meta,id:child}))+event('event_msg',{type:'task_started',turn_id:'t2'})+
       event('turn_context',{...turn,model:mode==='wrong-model'?'pirten/other':model,turn_id:'t2'})+msg(branchPrompt)+
       event('event_msg',{type:'task_complete',turn_id:'t2'})+(mode==='later-input'?msg('我自己处理'):''))
-    const refs=['codex://threads/'+id],title='Pirten 接续 · '+path.basename(cwd)+' · '+id.slice(-6)
+    const refs=['codex://threads/'+id],title=flag(data.calls.find(args=>args.includes('--task-name')),'--task-name')
+    assert.equal(title,'接续原会话')
     const target={threadId:child,harnessId:'codex',cwd,title,refs,status:'completed',turn:{turnId:'t2',status:'completed'},pendingQuestions:[]}
     const calls=[],tickets=[]
     const run=async args=>{
@@ -468,7 +470,7 @@ test('手动补接复用只查分支的唯一 Host 会话，核实双方后只�
     assert.equal(calls.length,sent?1:0,mode)
     if(!sent)continue
     assert.deepEqual(calls[0].slice(0,3),['thread','send',child])
-    assert.equal(flag(calls[0],'--message'),promptFor(id,saved))
+    assert.equal(flag(calls[0],'--message'),promptFor(id,saved,false,undefined,title))
     assert.equal(tickets.length,mode==='uncertain'?0:1)
     if(tickets.length)assert.equal(tickets[0].readerTurn,'sent')
     assert.ok(results.includes(mode==='uncertain'?'codexhost-unconfirmed':'codexhost-started'))
@@ -506,7 +508,7 @@ test('an external launch references the failed thread without requiring it to ha
   assert.equal(flag(start,'--thinking'),'max')
   assert.equal(flag(start,'--watch'),'false')
   assert.ok(flag(start,'--request-id').includes(id))
-  assert.equal(flag(start,'--task'),promptFor(id,saved))
+  assert.equal(flag(start,'--task'),promptFor(id,saved,false,undefined,'接续原会话'))
   assert.doesNotMatch(start.join(' '),/不要推送|secret tool result/)
   assert.equal(await invoke(),'duplicate')
 })
@@ -524,7 +526,7 @@ async function accepted(t, branch = false, extra = '') {
   const receiver = path.join(dir,'rollout-demo-'+child+'.jsonl')
   const body = await readFile(saved,'utf8')
   const prefix = event('session_meta',{...meta,id:child}) + (branch ? msg(branchPrompt) : '') +
-    event('turn_context',{turn_id:readerTurn}) + msg(promptFor(id,saved))
+    event('turn_context',{turn_id:readerTurn}) + msg(promptFor(id,saved,false,undefined,'接续原会话'))
   const read = event('response_item',{type:'custom_tool_call_output',output:body})
   const usage = event('token_usage_record',{thread_id:child,turn_id:readerTurn})
   return {...data,ticket,readerTurn,receiver,prefix,read,usage}
@@ -537,7 +539,7 @@ test('only the actual handoff turn can authorize archive, after the full brief a
     const clean = () => cleanupReadBrief(home,child,'codexhost',async receipt => {
       await assert.rejects(stat(saved),{code:'ENOENT'})
       receipts.push(receipt)
-    })
+    },0)
     await writeFile(receiver,prefix+usage)
     assert.equal(await clean(),'waiting')
     await appendFile(receiver,read)
@@ -548,6 +550,25 @@ test('only the actual handoff turn can authorize archive, after the full brief a
     assert.equal(await clean(),'absent')
     assert.deepEqual(receipts,[{source:id,reader:child,readerTurn:ticket.readerTurn,cwd:ticket.cwd,sourceBytes:ticket.sourceBytes}])
   }
+})
+
+test('retention sends a single receipt immediately and a second read cannot extend the deadline',async t=>{
+  const {home,receiver,prefix,read,usage,ticket,saved}=await accepted(t)
+  const receipts=[]
+  const collect=receipt=>receipts.push(receipt)
+  await writeFile(receiver,prefix+read+usage)
+  assert.equal(await cleanupReadBrief(home,child,'codexhost',collect,2,+date),'retained')
+  assert.equal(receipts.length,1)
+  assert.equal(receipts[0].readerTurn,ticket.readerTurn)
+  const body=await readFile(saved,'utf8')
+  assert.equal(await cleanupReadBrief(home,child,'codexhost',collect,24,+date+3_600_000),'retained')
+  assert.equal(receipts.length,1)
+  assert.equal(await expireRetainedBriefs(home,+date+7_199_999),0)
+  await writeFile(saved,body.replace('"cwd"', '"different"'))
+  assert.equal(await expireRetainedBriefs(home,+date+7_200_000),0)
+  await writeFile(saved,body)
+  assert.equal(await expireRetainedBriefs(home,+date+7_200_000),1)
+  await assert.rejects(readFile(saved),{code:'ENOENT'})
 })
 
 test('unconfirmed sends, unrelated usage and later turns cannot authorize an archive',async t=>{
@@ -577,7 +598,9 @@ function hostSettings(cwd, effort, patch={}, owner=id) {
     collaboration_mode:{mode:'default',settings:{model,reasoning_effort:effort,developer_instructions:null}},...patch}})
 }
 
-test('CodexHost 分支完成前只调整思考强度仍派发一次，接手回执进入归档',async t=>{
+const posix = {skip: process.platform === 'win32' && 'requires POSIX owner and mode checks'}
+
+test('CodexHost 分支完成前只调整思考强度仍派发一次，接手回执进入归档', posix, async t=>{
   const data=await hostFixture(t,{duringWait:({file,cwd})=>appendFile(file,hostSettings(cwd,'max'))})
   const {home,file,log,cwd,calls,saved,dir,meta}=data
   await writeFile(file,log+hostSettings(cwd,'persistent')+commandSessions('running 17')+stop(limit))
@@ -593,7 +616,7 @@ test('CodexHost 分支完成前只调整思考强度仍派发一次，接手回�
     event('response_item',{type:'custom_tool_call_output',output:await readFile(saved,'utf8')})+
     event('token_usage_record',{thread_id:child,turn_id:'t3'}))
   const receipts=[]
-  assert.equal(await cleanupReadBrief(home,child,'codexhost',r=>receipts.push(r)),'removed')
+  assert.equal(await cleanupReadBrief(home,child,'codexhost',r=>receipts.push(r),0),'removed')
   assert.equal(receipts[0].sourceBytes,ticket.sourceBytes)
   const {archiveQueue}=await import('../mac-guard.mjs')
   const config=path.join(home,'plugins.json')
@@ -779,7 +802,7 @@ for (const mode of ['enabled','off','late-enabled','disabled','resumed','differe
       }})
     let guard=setup()
     const request = (session,archiveOriginal) => guard.onRequest({}, {session,agent:'codex',protocol:'responses',
-      options:{providers:['pirten'],archiveOriginal,continueGoal:withGoal && !(session===child && mode==='goal-disable')}})
+      options:{providers:['pirten'],archiveOriginal,handoffRetentionHours:0,continueGoal:withGoal && !(session===child && mode==='goal-disable')}})
     const tick=async ms=>{t.mock.timers.tick(ms);await guard.poll()}
     request(id,!['off','late-enabled','goal-no-archive'].includes(mode))
     await appendFile(usage,JSON.stringify(row)+'\n')
@@ -795,14 +818,15 @@ for (const mode of ['enabled','off','late-enabled','disabled','resumed','differe
     request(child,!['off','disabled','goal-no-archive','goal-disable-archive'].includes(mode))
     const receiver = path.join(dir,'rollout-demo-'+child+'.jsonl')
     await writeFile(receiver,event('session_meta',{...meta,id:child})+
-      event('turn_context',{turn_id:'assigned'})+msg(promptFor(id,saved,withGoal))+
+      event('turn_context',{turn_id:'assigned'})+msg(promptFor(id,saved,withGoal,undefined,'接续原会话'))+
       event('response_item',{type:'custom_tool_call_output',output:await readFile(saved,'utf8')})+
       event('token_usage_record',{turn_id:'assigned',thread_id:child}))
     const ok=JSON.stringify({...row,session:child,native_session:child,status:200,upstream_status:200})+'\n'
     await appendFile(usage,ok+ok)
     await tick(1000)
     await tick(1500)
-    for(let i=0;i<250;i++){
+    const unlinkDeadline=performance.now()+4000
+    while(performance.now()<unlinkDeadline){
       if(!await stat(saved).catch(()=>null))break
       await new Promise(resolve=>setImmediate(resolve))
     }
@@ -860,8 +884,13 @@ for (const mode of ['idle','resumed','disabled','stop','manual','changed','uncon
     const request=(session,options={})=>guard.onRequest({},{session,protocol:'responses',agent:'codex',
       options:{providers:['pirten'],archiveOriginal:true,...options}})
     const tick=async ms=>{t.mock.timers.tick(ms);await guard.poll()}
+    // Condition wait with a real-time deadline: a fixed count of
+    // setImmediate turns can expire before async file work lands under
+    // load, which made this assertion flaky (polls still 0).
     const until=async n=>{
-      for(let i=0;i<500 && polls<n;i++)await new Promise(resolve=>setImmediate(resolve))
+      const deadline=performance.now()+4000
+      while(polls<n && performance.now()<deadline)
+        await new Promise(resolve=>setImmediate(resolve))
       assert.equal(polls,n,mode)
     }
     request(id)
@@ -869,7 +898,7 @@ for (const mode of ['idle','resumed','disabled','stop','manual','changed','uncon
     await tick(1000);await tick(3000);await launched.promise
     request(child)
     await writeFile(path.join(dir,'rollout-demo-'+child+'.jsonl'),event('session_meta',{...meta,id:child})+
-      event('turn_context',{turn_id:'assigned'})+msg(promptFor(id,saved))+
+      event('turn_context',{turn_id:'assigned'})+msg(promptFor(id,saved,false,undefined,'接续原会话'))+
       event('response_item',{type:'custom_tool_call_output',output:await readFile(saved,'utf8')})+
       event('token_usage_record',{turn_id:'assigned',thread_id:child}))
     const ok=JSON.stringify({...row,session:child,native_session:child,status:200,upstream_status:200})+'\n'
@@ -895,7 +924,9 @@ for (const mode of ['idle','resumed','disabled','stop','manual','changed','uncon
     assert.equal(result,mode==='idle'?'codexhost-archived':mode==='unconfirmed'?'archive-unconfirmed':'archive-skipped')
     await tick(10000)
     assert.deepEqual(mutations,['idle','unconfirmed'].includes(mode)?[id]:[])
-    for(let n=0;n<20 && (await queue.pending()).length;n++)await new Promise(resolve=>setImmediate(resolve))
+    const pendingDeadline=performance.now()+4000
+    while((await queue.pending()).length && performance.now()<pendingDeadline)
+      await new Promise(resolve=>setImmediate(resolve))
     assert.deepEqual(await queue.pending(),[])
     request(child,{enabled:false})
   })
@@ -1058,7 +1089,7 @@ test('branch query finishes before the one non-interrupting follow-up to the new
   assert.equal(flag(calls[1],'--task'),branchPrompt)
   assert.equal(calls[2][2],child)
   assert.equal(calls[3][2],child)
-  assert.equal(flag(calls[3],'--message'),promptFor(id,saved))
+  assert.equal(flag(calls[3],'--message'),promptFor(id,saved,false,undefined,'接续原会话'))
   assert.equal(calls[3].some(v => ['--interrupt','--steer','--mailbox'].includes(v)),false)
 })
 
@@ -1095,7 +1126,7 @@ test('a verified older async question travels with a later user turn without ans
     await writeFile(receiver,event('session_meta',{...meta,id:child}) + (branch?msg(branchPrompt):'') +
       event('event_msg',{type:'task_started',turn_id:'t1'}) + event('turn_context',turn) + msg(prompt) +
       event('response_item',{type:'custom_tool_call_output',output:body}) + event('token_usage_record',{}) + stop(limit))
-    assert.equal(await cleanupReadBrief(home,child,'codexhost'),'removed')
+    assert.equal(await cleanupReadBrief(home,child,'codexhost',undefined,0),'removed')
     let carried
     await transfer(home,{...request,id:child},(_turn,brief)=>{carried=brief.pendingQuestions})
     assert.deepEqual(carried,[openQuestion.request.title])
@@ -1242,14 +1273,14 @@ test('CodexHost 核实等待 finish 的临时目录命令及其返回路径',asy
   }
 })
 
-test('CodexHost 仅在最终接手方连续空闲五分钟且旧线程只剩临时目录占位时归档',async t=>{
+test('CodexHost 仅在最终接手方连续空闲五分钟且旧线程只剩临时目录占位时归档', posix, async t=>{
   const {archiveOriginal}=await import('../codexhost.mjs')
   for(const mode of ['ok','finish','chain','busy','pending','goal','stop','changed','in-use','build','unknown','interrupted','recheck','reader-job']){
     const job=await accepted(t,true,(mode==='finish'?finishHolder():holding('17',mode==='build'?'build(); ':'',mode==='in-use'))+
       commandSessions(mode==='unknown'?'running 17 18':'running 17'))
     const {home,ticket,cwd,receiver,prefix,read,usage,readerTurn,file}=job
     await writeFile(receiver,prefix+read+usage+event('event_msg',{type:'task_complete',turn_id:readerTurn}))
-    assert.equal(await cleanupReadBrief(home,child,'codexhost'),'removed')
+    assert.equal(await cleanupReadBrief(home,child,'codexhost',undefined,0),'removed')
     if(mode==='reader-job') await appendFile(receiver,event('world_state',{state:{command_sessions:{sessions:{22:{session_id:22,status:'Running',in_use:false}}}}}))
     const tail=id.slice(0,-1)+'3'
     if(mode==='chain'){
@@ -1360,7 +1391,7 @@ async function roomFixture(t){
     loseReply(){lost=true},multiple(v){multiple=v},watch:()=>watchGroups(home,options),rebinds:()=>calls.filter(a=>a[1]==='member')}
 }
 
-test('群聊两人同时撞限，按各自起点补投，收到追加指令和全体暂停后分别确认归档',async t=>{
+test('群聊两人同时撞限，按各自起点补投，收到追加指令和全体暂停后分别确认归档', posix, async t=>{
   const f=await roomFixture(t)
   assert.deepEqual(await Promise.all([f.launch(0),f.launch(1)]),['group-preparing','group-preparing'])
   f.post(102,0);f.post(103,1);f.post(104)
@@ -1375,13 +1406,13 @@ test('群聊两人同时撞限，按各自起点补投，收到追加指令和�
   assert.ok(!f.calls.some(a=>a[1]==='post'||a[1]==='send'))
 })
 
-test('群聊绑定回包遗失时按实际成员恢复，漏掉追加消息不归档，不二次补投',async t=>{
+test('群聊绑定回包遗失时按实际成员恢复，漏掉追加消息不归档，不二次补投', posix, async t=>{
   const f=await roomFixture(t);await f.launch(0);await f.acknowledge(0);f.post(102,0);f.loseReply()
   await f.watch();await f.accept(0,[100]);await f.watch();await f.watch()
   assert.equal(f.rebinds().length,1);assert.deepEqual(f.archived,[])
 })
 
-test('群聊重绑回执晚到时只复核原提交，超过两分钟保留原对话并提示',async t=>{
+test('群聊重绑回执晚到时只复核原提交，超过两分钟保留原对话并提示', posix, async t=>{
   for (const late of [false,true]) {
     const f=await roomFixture(t),reports=[]
     let now=Date.now()
@@ -1399,7 +1430,7 @@ test('群聊重绑回执晚到时只复核原提交，超过两分钟保留原�
   }
 })
 
-test('群聊接力暂停、席位变更、未确认插话时不使用本机缓存替代实际绑定',async t=>{
+test('群聊接力暂停、席位变更、未确认插话时不使用本机缓存替代实际绑定', posix, async t=>{
   const {localGroupList}=await import('../group.mjs'),f=await roomFixture(t)
   const [room]=(await f.options.run(['group','list','--thread',f.uid(1)])).rooms
   for(const [patch,member,blocked] of [[{}, {},false],[{relayPaused:true},{},true],[{},{threadId:f.uid(8)},true],[{},{steeredSeqs:[103]},true]]){
@@ -1416,7 +1447,7 @@ test('群聊禁用、私密、移出成员或同一线程跨群时不派发独�
   assert.ok(!f.calls.some(a=>a[0]==='delegate'))
 })
 
-test('群聊准备时旧成员又被唤醒并反复撞限，保留最早起点和最新失败轮次',async t=>{
+test('群聊准备时旧成员又被唤醒并反复撞限，保留最早起点和最新失败轮次', posix, async t=>{
   const f=await roomFixture(t)
   await f.launch(0);await f.again(0);await f.again(0)
   assert.equal(await f.launch(0),'duplicate')
@@ -1427,13 +1458,13 @@ test('群聊准备时旧成员又被唤醒并反复撞限，保留最早起点�
   assert.equal(f.calls.filter(a=>a[0]==='delegate').length,1)
 })
 
-test('群聊先后两次失败在守护启动前发生，仍从第一条未完成的消息补投',async t=>{
+test('群聊先后两次失败在守护启动前发生，仍从第一条未完成的消息补投', posix, async t=>{
   const f=await roomFixture(t);await f.again(0)
   await f.launch(0);await f.acknowledge(0);await f.watch()
   assert.deepEqual(f.rebinds().map(a=>flag(a,'--redeliver-from')),['100'])
 })
 
-test('群聊发现人工接手、原角色成功或有新进展、群接力暂停时停止并提示',async t=>{
+test('群聊发现人工接手、原角色成功或有新进展、群接力暂停时停止并提示', posix, async t=>{
   for(const reason of ['human','success','progress','pause']){
     const f=await roomFixture(t),reports=[]
     f.options.report=(_,status)=>reports.push(status)
@@ -1445,7 +1476,7 @@ test('群聊发现人工接手、原角色成功或有新进展、群接力暂�
   }
 })
 
-test('群聊原成员仍有后台命令时独立等待，另一个角色先完成归档',async t=>{
+test('群聊原成员仍有后台命令时独立等待，另一个角色先完成归档', posix, async t=>{
   const f=await roomFixture(t);await f.source(0,'',commandSessions('running 17'))
   for(const i of [0,1]){await f.launch(i);await f.acknowledge(i)}
   await f.watch();await f.accept(0,[100]);await f.accept(1,[101]);await f.watch();await f.watch()
@@ -1462,7 +1493,7 @@ test('群聊成员没有可信的群指令时不降级为独立会话',async t=>
   assert.ok(!f.calls.some(a=>a[0]==='delegate'))
 })
 
-test('群聊角色和技能前缀不进入摘要，实际模型和推理强度沿用原成员',async t=>{
+test('群聊角色和技能前缀不进入摘要，实际模型和推理强度沿用原成员', posix, async t=>{
   const f=await roomFixture(t),file=f.file(f.uid(1))
   const prefix='<codexhost_role slug="reviewer" name="审查">\n角色说明\n</codexhost_role>\n\n<codexhost_skills>\n工具说明\n</codexhost_skills>\n\n'
   await writeFile(file,(await readFile(file,'utf8')).replace('<codexhost_group ',JSON.stringify(prefix).slice(1,-1)+'<codexhost_group ').replace('"effort":"max"','"effort":"persistent"'))
@@ -1474,7 +1505,7 @@ test('群聊角色和技能前缀不进入摘要，实际模型和推理强度�
   assert.deepEqual(f.archived,[f.uid(1)])
 })
 
-test('群聊常驻监听收到100轮上限才接续，两次重载不重复重绑或归档',async t=>{
+test('群聊常驻监听收到100轮上限才接续，两次重载不重复重绑或归档', posix, async t=>{
   const {launchCodexHost}=await import('../codexhost.mjs')
   const f=await roomFixture(t),home=f.home,usage=path.join(home,'usage.jsonl'),source=f.uid(1)
   const at=new Date(Date.now()-5000).toISOString()

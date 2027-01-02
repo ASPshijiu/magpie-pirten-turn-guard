@@ -35,6 +35,7 @@ function list() {
 // Only replace byte-for-byte, unmodified Mac builds. Keep custom
 // installations untouched. Each rename is atomic, with the manifest last.
 const knownBuilds = new Set([
+  '42444f06ee5c42c918e30f94bd54f6d908fdbf590e4fc5c6146c3ba910b77239',
   '33a6ab6b3b937c48403193a88139327db9d7a6fc53bc3825e34a2498c712c797',
   'd0ba2f076fcc90d5e8dded97690cf21bfc44a3e076441ad944924285d1d7cc9a',
   'd0951f61199eb3e4c53c338a244f2999fb2f5bbbf35da89bc6a637e4460b310b',
@@ -80,6 +81,7 @@ async function ensureDirectory(file) {
 }
 
 const addedModules = new Set([
+  'worker-tools.mjs', 'workers.mjs', 'worker-session.mjs', 'worker-gateway.mjs', 'images.mjs',
   'belay.mjs', 'belay-sync.mjs', 'successor.mjs', 'stop.mjs',
   'idle_review.py', 'desktop.mjs', 'runtime.mjs', 'usage.mjs',
   'subagent.mjs', 'mac-guard.mjs', 'manual.mjs', 'LICENSE',
@@ -163,8 +165,8 @@ async function stage() {
 }
 
 // 仅在显式指定 --follow 时安装本地窗口扩展。保留其他扩展和用户的启用顺序。
-async function enableFollow() {
-  const dir = path.join(local, 'codexhost-follow')
+async function enableFollow(folder) {
+  const dir = path.join(folder, 'codexhost-follow')
   const files = ['follow.mjs','manifest.json']
   if ((await readdir(dir)).sort().join('/') !== files.join('/') ||
       JSON.parse(await readFile(path.join(dir,'manifest.json'),'utf8')).id !== followId) {
@@ -201,6 +203,18 @@ async function install() {
   const before = list()
   const old = before.plugins.find(p => p.spec === original)
   const previous = before.plugins.find(p => p.spec === local)
+  // 已有 GitHub 安装时，只为当前安装启用窗口扩展。
+  if (following && old && !old.off && !old.disabled && (!previous || previous.off || previous.disabled)) {
+    await enableFollow(source)
+    if (old.options?.followCodexHost !== true) {
+      plugin('options', original, JSON.stringify({...old.options, followCodexHost:true}))
+    }
+    if (!list().plugins.find(p => p.spec === original)?.options?.followCodexHost) {
+      throw new Error('跳转开关未保存。')
+    }
+    console.log('已为 GitHub 安装的 Pirten百轮守护启用 CodexHost 接续跳转。')
+    return
+  }
   const [active, inactive] = restoring ? [original, local] : [local, original]
   if (restoring && (!old || !previous)) throw new Error('未找到可恢复的原版或本地版')
   if (!restoring) {
@@ -209,7 +223,7 @@ async function install() {
       throw new Error('未找到 Codex CLI、Codex 桌面端、CodexHost、Orca 或 Belay，请先在本机安装客户端。')
     })
     await stage()
-    if (following) await enableFollow()
+    if (following) await enableFollow(local)
   }
   const enabledBefore = before.plugins.filter(p => !p.off).map(p => p.spec)
   try {
@@ -232,7 +246,7 @@ async function install() {
         !after.middleware?.[active]?.hooks.includes('onProvider')) throw new Error('切换后的插件状态不符')
     if (following && !after.plugins.find(p=>p.spec===local)?.options?.followCodexHost) throw new Error('跳转开关未保存。')
     if (following) console.log('已启用 CodexHost 原生窗口接续跳转。')
-    console.log(restoring ? '已恢复原版，保留本地版及其设置。' : '已启用 Pirten百轮守护 · CodexHost，安装目录为 ' + local)
+    console.log(restoring ? '已恢复 GitHub 安装，保留本地版及其设置。' : '已启用 Pirten百轮守护，安装目录为 ' + local)
   } catch (error) {
     if (enabledBefore.includes(inactive)) plugin('on', inactive)
     if (!enabledBefore.includes(active) && list().plugins.some(p=>p.spec===active && !p.off)) plugin('off', active)

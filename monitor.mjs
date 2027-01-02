@@ -4,18 +4,17 @@ import {open} from 'node:fs/promises'
 import path from 'node:path'
 import os from 'node:os'
 import {memberHandles} from './group.mjs'
-import {findRollout,isLocalCodexUsage,threadSurface,pirtenLimits,usageLevel} from './handoff.mjs'
+import {findRollout,isLocalCodexUsage,isResponsesEndpoint,threadSurface,pirtenLimits,usageLevel} from './handoff.mjs'
 import {readMeterRows} from './usage.mjs'
 
 const minute=60_000
 const count=n=>Number.isSafeInteger(n) && n>=0 ? n : 0
-const endpoints=new Set(['/v1/responses','/backend-api/codex/responses'])
 const progressEvents=new Set(['agent_message','agent_reasoning','user_message','item_completed','exec_command_end'])
 
 function observe(sessions,row,settings,now){
   const target=row.agent==='belay'?'belay':'codexhost'
   if (!settings.providers.has(row.provider) || row.kind || row.thread_id && row.thread_id!==row.session ||
-      !endpoints.has(row.ep?.split(' → ')[0]) || target==='belay' && !settings.belay ||
+      !isResponsesEndpoint(row.ep) || target==='belay' && !settings.belay ||
       !isLocalCodexUsage(row,target,true)) return
   const completed=row.status===200 && row.upstream_status===200 && !row.err_type &&
     (!row.stop || row.stop==='completed') && count(row.out)>0

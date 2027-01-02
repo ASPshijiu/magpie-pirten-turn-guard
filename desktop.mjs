@@ -8,11 +8,10 @@ import path from 'node:path'
 import {promisify} from 'node:util'
 import {createOrca} from './orca.mjs'
 import {lookupThread} from './belay-sync.mjs'
-import {branchPrompt,findRollout,handoffError,handoffFolder,sessionId,sourceSnapshot,surfaceFile} from './handoff.mjs'
+import {branchPrompt,desktopOrigins,findRollout,handoffError,handoffFolder,sessionId,sourceSnapshot,surfaceFile} from './handoff.mjs'
 import {handoffStarted,resumeThread,successorFor,withServer,withdrawHandoff} from './successor.mjs'
 
 const run=promisify(execFile)
-const origins=new Set(['Codex Desktop','codex_work_desktop','pirten_guard'])
 export function macCodex(exists=existsSync) {
   for (const app of ['/Applications/ChatGPT.app','/Applications/Codex.app']) {
     for (const bin of ['codex-cli/CodexCLI.app/Contents/MacOS/codex','codex']) {
@@ -43,7 +42,7 @@ async function sameLocation(a,b) {
 async function identity(thread,id,cwd,proof) {
   return thread?.id===id && await sameLocation(thread.cwd,cwd) && thread.source==='vscode' &&
     (!thread.threadSource || thread.threadSource==='user') && !thread.parentThreadId && !thread.attachedToThreadId &&
-    (origins.has(thread.originator) || thread.originator==='orca_desktop' &&
+    (desktopOrigins.has(thread.originator) || thread.originator==='orca_desktop' &&
       (proof.adopted===true || proof.orcaSource && proof.orcaReader)) &&
     thread.originator===proof.originator && thread.model===proof.model &&
     thread.modelProvider===proof.modelProvider && ['openai','magpie'].includes(proof.modelProvider)
@@ -75,7 +74,7 @@ export function createDesktop(home,{codex=macCodex(),server=withServer,open=open
     const {thread}=await rpc.call('thread/read',{threadId:id,includeTurns:false})
     if (!await identity(thread,id,cwd,proof) || !await sameLocation(thread.path,proof.sourceFile) || thread.status?.type==='active') return
     const last=(await rpc.call('thread/turns/list',{threadId:id,limit:1,sortDirection:'desc',itemsView:'notLoaded'})).data?.[0]
-    if (last?.id!==turn || last.status!=='failed' || !handoffError(last.error?.message,proof.kind,proof.model)) return
+    if (last?.id!==turn || last.status!=='failed' || !handoffError(last.error?.message,proof.kind)) return
     const queue=await rpc.call('thread/queue/list',{threadId:id,limit:1})
     if (queue.data?.length!==0 || queue.nextCursor || (await rpc.call('thread/goal/get',{threadId:id})).goal!==null) return
     return thread

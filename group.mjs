@@ -191,7 +191,7 @@ async function advancedSource(home,file,t,info,current){
         if (started || !p.turn_id || p.turn_attribution?.turn_trigger==='goal') return
         started=p.turn_id;wake=false
       } else if (p.type==='task_complete') {
-        if (!started || !wake || p.turn_id!==started || !matchesMacLimit(p.error?.message,t.group.model)) return
+        if (!started || !wake || p.turn_id!==started || !matchesMacLimit(p.error?.message)) return
         ended=Date.parse(timestamp);finalTurn=started;started=undefined
       } else if (p.type==='thread_settings_applied') {
         const settings=p.thread_settings

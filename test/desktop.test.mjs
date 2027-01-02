@@ -148,7 +148,7 @@ async function fixture(t,meta={}){
   const response=async()=>{
     const body=await readFile(saved,'utf8')
     await writeFile(dest,header(reader,'pirten_guard')+user('<environment_context>')+turn('branch')+user(branchPrompt)+turn('next')+
-      user(promptFor(id,saved))+line('response_item',{type:'function_call_output',output:body})+line('token_usage_record',{thread_id:reader,turn_id:'next'}))
+      user(promptFor(id,saved,false,undefined,'接续原会话'))+line('response_item',{type:'function_call_output',output:body})+line('token_usage_record',{thread_id:reader,turn_id:'next'}))
   }
   return {home,dir,file,log,dest,saved,response}
 }
@@ -181,7 +181,7 @@ test('Mac 原生后台终端接手后只按已登记的 CLI 来源续接和清�
   await mkdir(path.dirname(surfaceFile(home,reader)),{recursive:true})
   await writeFile(surfaceFile(home,reader),JSON.stringify({surface:'cli',source:id}))
   assert.equal(await cleanupReadBrief(home,reader,'desktop'),'unrelated')
-  assert.equal(await cleanupReadBrief(home,reader,'cli',()=>assert.fail('终端不能触发归档')),'removed')
+  assert.equal(await cleanupReadBrief(home,reader,'cli',()=>assert.fail('终端不能触发归档'),0),'removed')
   assert.equal(await readHandoff(home,dest,{...next,cli:false}),undefined)
   assert.equal((await readHandoff(home,dest,next))?.surface,'cli')
 })
@@ -339,7 +339,7 @@ test((migrated?'Orca 转到桌面后':'Mac 桌面端')+'核实来源、交接回
     desktopWriter:async()=>{assert.ok(migrated);return 'verified'}},()=>assert.fail('不应调用 CodexHost'))
   assert.equal(await invoke(),'desktop');assert.deepEqual(opened,[reader]);assert.equal(ticket.reader,reader)
   assert.equal(await invoke(),'duplicate')
-  assert.equal(await cleanupReadBrief(home,reader,'desktop',r=>{proof=r}),'removed')
+  assert.equal(await cleanupReadBrief(home,reader,'desktop',r=>{proof=r}),'retained')
   assert.equal(proof.readerTurn,'next');assert.equal(proof.desktopDigest,ticket.desktop.briefDigest)
   const config=path.join(home,'config');await writeFile(config,'{}');const queue=archiveQueue(home,config)
   const locks=path.join(home,'thread-writer-locks'),lock=path.join(locks,id+'.lock')
@@ -380,7 +380,7 @@ async function backgroundFixture(t,tries=0) {
   await mkdir(path.dirname(surfaceFile(home,reader)))
   await writeFile(surfaceFile(home,reader),JSON.stringify({source:id,surface:'desktop'}))
   await response()
-  assert.equal(await cleanupReadBrief(home,reader,'desktop'),'removed')
+  assert.equal(await cleanupReadBrief(home,reader,'desktop',undefined,0),'removed')
   const run=path.join(runs,id+'.json')
   await writeFile(run,JSON.stringify({...request,thread:reader,turn:'old',sourceDigest:result.sourceDigest,last:'next',tries,at:+date}))
   const calls=[]

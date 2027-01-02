@@ -66,7 +66,7 @@ function harness(extra = {}) {
     async close() {}
   })
   const options = {codex: ['codex'], start, pause: async () => {}, now: () => +time + 2000,
-    desktop: async () => {}, ...extra}
+    desktop: async () => {}, ...(!extra.usage && {parentAllowed: async () => true}), ...extra}
   return {calls, entries, options, added: () => calls.filter(call => call.method === 'thread/queue/add')}
 }
 
@@ -81,6 +81,7 @@ test('only a rejected subagent request of a selected supplier starts a subagent 
     assert.equal(childCandidate({...row, ...patch}, +time, provider), undefined, JSON.stringify(patch))
   }
   assert.equal(childCandidate(row, +time + 61_000, provider), undefined)
+  assert.equal(childCandidate({...row, ep: '/backend-api/codex/responses'}, +time, provider)?.child, true)
   // The plugin's own background server names its requests after itself.
   assert.equal(childCandidate({...row, agent: 'pirten_guard'}, +time, provider), undefined)
   assert.equal(childCandidate({...row, agent: 'pirten_guard'}, +time, provider, undefined, true).child, true)
@@ -129,9 +130,82 @@ test('parallel failures share one visible message on the root, sent only once', 
   assert.equal(await continueSubagents(home, request, options), 'duplicate')
 })
 
+function ownerTurn(route, turn, response, failed = false) {
+  return started(turn) + record('turn_context', {turn_id: turn, model: route, cwd: 'C:/work'}) +
+    record('token_usage_record', {thread_id: root, session_id: root, turn_id: turn, model: route, response_id: response}) +
+    spawned(child) + completed(turn, failed, 900)
+}
+
+const ownerRow = (req, provider, response_id) => ({...row, kind: undefined, req, provider, response_id,
+  status: 200, upstream_status: 200})
+
+test('a selected child cannot notify an unselected parent, even after a failed main turn or through a group', async t => {
+  for (const route of ['myag/' + model, 'group/team']) {
+    const {home} = await setup(t, {[root]: rootMeta + ownerTurn(route, 'root', 'main', true), [child]: failedThread(child)})
+    const usage = path.join(home, 'usage.jsonl')
+    const rows = [ownerRow(route, 'myag', 'main'), {...ownerRow(route, provider, 'child'), kind: 'collab_spawn'},
+      {...ownerRow(route, provider, 'main'), kind: 'compact'}]
+    await writeFile(usage, rows.map(item => JSON.stringify(item)).join('\n') + '\n')
+    const {options, calls} = harness({usage, now: () => +time + 65_000})
+    assert.equal(await continueSubagents(home, request, options), 'parent-unselected')
+    assert.equal(await status(home, child), 'parent-unselected')
+    assert.deepEqual(calls, [])
+    assert.deepEqual(await recoverSubagents(home, new Set([provider]), 0, +time + 70_000), [])
+  }
+})
+
+test('only a verified parent reply authorizes a notice and a provider switch withdraws the queued notice', async t => {
+  const route = 'group/team'
+  const {home, file} = await setup(t, {[root]: rootMeta + ownerTurn(route, 'root', 'ok'), [child]: failedThread(child)})
+  const usage = path.join(home, 'usage.jsonl')
+  const allowed = async (id = provider) => [provider, 'p2'].includes(id)
+  const {options, entries, calls} = harness({usage, allowed})
+  await writeFile(usage, JSON.stringify(ownerRow(route, 'p2', 'ok')) + '\n')
+  assert.equal(await continueSubagents(home, request, options), 'subagent-queued')
+  assert.equal(entries.length, 1)
+  await appendFile(file(root), ownerTurn(route, 'later', 'changed'))
+  await appendFile(usage, JSON.stringify(ownerRow(route, 'myag', 'changed')) + '\n')
+  assert.equal(await continueSubagents(home, request, options), 'cancelled')
+  assert.equal(entries.length, 0)
+  assert.equal(calls.filter(c => c.method === 'thread/queue/start').length, 0)
+  assert.equal(await status(home, child), 'cancelled')
+})
+
+for (const cap of [100, 140])
+test(`a ${cap}-call refusal asks the parent to continue in an independent Codex session`, async t => {
+  const route = 'p2/' + model
+  const {home} = await setup(t, {[root]: rootMeta + ownerTurn(route, 'root', 'ok'), [child]: failedThread(child)})
+  const usage = path.join(home, 'usage.jsonl')
+  await writeFile(usage, JSON.stringify(ownerRow(route, 'p2', 'ok')) + '\n')
+  const allowed = async (id = provider) => [provider, 'p2'].includes(id)
+  const {options, added} = harness({usage, allowed})
+  const err = `pirten: 本会话累计调用已达 ${cap} 次上限，跨日不清零，重发也可能计次。请新开会话继续。`
+  const failure = childCandidate({...row, err}, +time, provider)
+  assert.equal(await continueSubagents(home, failure, options), 'subagent-queued')
+  const text = added()[0].params.input[0].text
+  assert.match(text, /独立的新 Codex 会话/)
+  assert.doesNotMatch(text, cap === 100 ? /140 次/ : /100 次/)
+  assert.doesNotMatch(text, /请派新的子代理/)
+  assert.ok(text.includes(child + '.brief.json'))
+  const [recovered] = await recoverSubagents(home, new Set([provider]), 0, +time + 3000)
+  assert.equal(recovered.sharedLimit, true)
+  assert.equal(await continueSubagents(home, recovered, options), 'subagent-queued')
+  assert.equal(added().length, 1)
+})
+
+test('a child success under the same session cannot supply a missing parent receipt', async t => {
+  const {home} = await setup(t, {[root]: rootMeta + ownerTurn(request.model, 'root', 'main'), [child]: failedThread(child)})
+  const usage = path.join(home, 'usage.jsonl')
+  await writeFile(usage, JSON.stringify({...ownerRow(request.model, provider, 'main'), kind: 'collab_spawn'}) + '\n')
+  const {options, calls} = harness({usage})
+  assert.equal(await continueSubagents(home, request, options), 'parent-unselected')
+  assert.deepEqual(calls, [])
+})
+
 test('independent subagent scope, custom notices and recovery from the child record alone', async t => {
+  // Older pending requests omit the shared limit. The failed turn still has the supplier message.
   const {home} = await setup(t, {[root]:rootMeta + started('root') + spawned(child) + completed('root', false, 900),
-    [child]:failedThread(child)})
+    [child]:failedThread(child).replace(limit, '本会话累计调用已达100次上限，请新开会话继续。')})
   const {options, added} = harness()
   const skipped = {...request, preferences:continuation({targets:['cli']})}
   assert.equal(await continueSubagents(home, skipped, options), 'out-of-scope')
@@ -145,25 +219,36 @@ test('independent subagent scope, custom notices and recovery from the child rec
     '【Pirten 子代理接续】核对 ' + root + ' 的 1 项失败任务\n「Ada」见「' + brief + '」 供应商 pirten')
   const [pending] = await recoverSubagents(home, new Set([provider]), 0, +time + 1000)
   assert.equal(pending.trigger, 'turn')
+  assert.equal(pending.sharedLimit, true)
   assert.equal(await continueSubagents(home, {...pending, preferences}, options), 'subagent-queued')
   assert.equal(added().length, 1)
   assert.deepEqual(await recoverSubagents(home, new Set([provider]), +time, +time + 1000), [])
 })
 
-test('an idle shared parent runs the exact queued notice without a window or a second submission', async t => {
+for (const modelProvider of ['magpie', 'openai'])
+test('an idle shared parent runs the exact queued notice once via ' + modelProvider, async t => {
+  const desktop = modelProvider === 'openai'
+  const client = {model_provider: modelProvider, originator: 'codex_work_desktop'}
+  const parent = desktop ? meta(root, {...client, source:'vscode', thread_source:'user'}) : rootMeta
+  const task = desktop ? meta(child, {...client, thread_source:'subagent', session_id:root,
+    source:{subagent:{thread_spawn:{parent_thread_id:root}}}}) + started('work') + context('work') +
+    message('user', '检查支付模块') + completed('work', true) : failedThread(child)
+  const failure = desktop ? childCandidate({...row, ep:'/backend-api/codex/responses'}, +time, provider) : request
   const {home, file} = await setup(t, {
-    [root]: rootMeta + started('root') + context('root') + spawned(child) + completed('root', false, 900),
-    [child]: failedThread(child)
+    [root]: parent + started('root') + context('root') + spawned(child) + completed('root', false, 900),
+    [child]: task
   })
+  assert.deepEqual((await failedChildren(home, failure)).map(item => item.child), [child])
   await mkdir(path.join(home, 'thread-writer-locks', root + '.lock'), {recursive:true})
   const {options, added, entries} = harness({deliveryMode:'background'})
   const start = options.start, runs = []
   let busy = true
+  let ownerProvider = modelProvider
   options.start = (_cmd, _env, _timeout, shared) => {
     const app = start()
     if (!shared) return app
     return {...app, async call(method, params) {
-      if (method === 'thread/read') return {thread:{id:root, modelProvider:'magpie', model:request.model,
+      if (method === 'thread/read') return {thread:{id:root, modelProvider:ownerProvider, model:request.model,
         status:{type:busy ? 'active' : 'idle'}, canAcceptDirectInput:true}}
       if (method === 'thread/turns/list') return {data:[{id:'root',status:'completed'}]}
       if (method === 'thread/queue/start') {
@@ -174,13 +259,16 @@ test('an idle shared parent runs the exact queued notice without a window or a s
       return app.call(method, params)
     }}
   }
-  assert.equal(await continueSubagents(home, request, options), 'subagent-queued')
+  assert.equal(await continueSubagents(home, failure, options), 'subagent-queued')
   busy = false
+  ownerProvider = desktop ? 'magpie' : 'openai'
+  assert.equal(await continueSubagents(home, failure, options), 'subagent-queued')
+  ownerProvider = modelProvider
   entries.push({id:'another',clientUserMessageId:'user-input'})
-  assert.equal(await continueSubagents(home, request, options), 'subagent-queued')
+  assert.equal(await continueSubagents(home, failure, options), 'subagent-queued')
   entries.pop()
   assert.deepEqual(runs, [])
-  assert.equal(await continueSubagents(home, request, options), 'subagent-resumed')
+  assert.equal(await continueSubagents(home, failure, options), 'subagent-resumed')
   assert.deepEqual(runs, [{threadId:root,queuedSubmissionId:'q0'}])
   assert.equal(added().length, 1)
 })
@@ -268,6 +356,13 @@ test('the message waits for the parent turn; a pause cancels it and withdraws a 
   const second = harness({allowed: async () => false})
   assert.equal(await continueSubagents(paused.home, request, second.options), 'cancelled')
   assert.deepEqual(second.calls, [])
+
+  const checked = await setup(t, {...threads, [root]:threads[root] + completed('root', false, 900)})
+  const last = harness()
+  last.options.allowed = async () => !last.calls.some(call => call.method === 'thread/queue/list')
+  assert.equal(await continueSubagents(checked.home, request, last.options), 'cancelled')
+  assert.equal(await status(checked.home, child), 'cancelled')
+  assert.deepEqual(last.added(), [])
 })
 
 test('a root that hit its own limit gets the message on its continuation, never on itself', async t => {
@@ -375,14 +470,17 @@ test('a waiting subagent failure survives a host restart in the usage cursor', a
   }
   const first = boot()
   await first.read(+time, new Set([provider]))
-  await appendFile(usage, JSON.stringify(row) + '\n')
+  const rejected = {...row, err: '本会话累计调用已达 100 次上限，请新开会话继续。'}
+  await appendFile(usage, JSON.stringify(rejected) + '\n')
   await first.read(+time, new Set([provider]))
-  assert.deepEqual(first.seen, [request])
+  assert.deepEqual(first.seen, [childCandidate(rejected, +time, provider)])
+  assert.equal(first.seen[0].sharedLimit, true)
   // Much later, with no newer traffic, a new host still has it until it completes.
   const second = boot()
   await second.read(+time + 3600_000, new Set([provider]))
   assert.equal(second.seen.length, 1)
   assert.equal(second.seen[0].child, true)
+  assert.equal(second.seen[0].sharedLimit, true)
   second.read.complete(second.seen[0])
   await second.read(+time + 3600_000, new Set([provider]))
   const third = boot()
@@ -427,50 +525,6 @@ test('a subagent re-tasked and rejected again gets one more message, not a third
   assert.equal(added().length, 2)
 })
 
-test('Mac 桌面主会话有目标、已有排队消息或用户已继续时不补派子任务',async t=>{
-  for(const reason of ['goal','queue','user']) {
-    const r=childCandidate(row,+time,provider,60000,false,{target:'codexhost',desktop:true})
-    const parent=meta(root,{source:'vscode',originator:'Codex Desktop',thread_source:'user',model_provider:'openai',cwd:'/work'})+
-      started('root')+record('turn_context',{turn_id:'root',cwd:'/work',model:r.model,sandbox_policy:{type:'danger-full-access'},approval_policy:'never'})+
-      spawned(child)+completed('root',false,800)+(reason==='user'?message('user','已自行处理',900):'')
-    const {home}=await setup(t,{[root]:parent,[child]:failedThread(child)})
-    const {options,added,entries}=harness({mac:{desktop:true},goal:reason==='goal'?{status:'active'}:null})
-    if(reason==='queue') entries.push({id:'user',clientUserMessageId:'user'})
-    assert.equal(await continueSubagents(home,r,options),'parent-changed',reason)
-    assert.equal(added().length,0)
-  }
-})
-
-test('Mac 子任务只从匹配的主会话通知，Belay 与 CodexHost 使用各自客户端且不重复发送', async t=>{
-  for(const host of ['belay','codexhost','desktop']) {
-    const agent=host==='belay'?'belay':'codex'
-    const originator={belay:'belay',codexhost:'codexhost_identity_reader',desktop:'Codex Desktop'}[host]
-    const mac={desktop:true,belay:true,children:true}
-    const r=childCandidate({...row,agent,ep:'/backend-api/codex/responses'},+time,provider,60000,false,
-      {target:host==='belay'?'belay':'codexhost',desktop:true})
-    assert.ok(r)
-    const parent=meta(root,{source:'vscode',originator,thread_source:'user',model_provider:'openai',cwd:'/work'})+
-      started('root')+record('turn_context',{turn_id:'root',cwd:'/work',model:r.model,sandbox_policy:{type:'danger-full-access'},approval_policy:'never'})+
-      spawned(child)+completed('root',false,800)
-    const {home,file}=await setup(t,{[root]:parent,[child]:failedThread(child)})
-    const calls=[]
-    const run=async args=>{
-      if(args[1]==='read')return {threadId:root,cwd:'/work',harnessId:'codex',status:'completed',turn:{turnId:'root',status:'completed'},pendingQuestions:[]}
-      assert.equal(args[1],'send');calls.push(args.at(-1));return {threadId:root,turnId:'new',harnessId:'codex'}
-    }
-    const api={workspaces:async()=>[{id:'ws',sessions:1}],sessions:async()=>[{provider_session_id:root,id:'00000000-0000-4000-8000-000000000001',
-      status:'idle',provider:'codex',mode:'solo',cwd:'/work',settings:{model:r.model,approvals:'full'},last_turn:{status:'completed'}}],
-      entries:async()=>[{turn:1,body:{type:'user',provider_turn:'root'}},{turn:1,body:{type:'turn',status:'completed'}}],
-      send:async(ws,id,text)=>{calls.push(text);return {session_id:id,id:'sent',body:{type:'user',text}}}}
-    const {options,added}=harness({mac,run,belayConnect:async()=>api,connect:async()=>({queueEmpty:async()=>true,getGoal:async()=>null})})
-    options.pause=async()=>{if(added().length)await appendFile(file(root),message('user',added()[0].params.input[0].text,2500))}
-    assert.equal(await continueSubagents(home,r,options),'subagent-resumed',host)
-    assert.equal(await continueSubagents(home,r,options),'duplicate')
-    assert.equal(added().length,host==='desktop'?1:0)
-    assert.equal(calls.length,host==='desktop'?0:1)
-    assert.match(calls[0]||added()[0].params.input[0].text,childNotice)
-  }
-})
 // Two subagents that fail further apart than one request covers.
 const later = (id, offset) => failedThread(id) + started('more', offset - 5000) + context('more') +
   completed('more', true, offset)
@@ -893,7 +947,9 @@ test('Mac 子任务只从匹配的主会话通知，Belay 与 CodexHost 使用�
     assert.equal(await continueSubagents(home,r,options),'duplicate')
     assert.equal(added().length,host==='desktop'?1:0)
     assert.equal(calls.length,host==='desktop'?0:1)
-    assert.match(calls[0]||added()[0].params.input[0].text,childNotice)
+    const text = calls[0] || added()[0].params.input[0].text
+    assert.match(text, childNotice)
+    assert.ok(text.includes(path.join(home, 'pirten-handoff', 'children', child + '.brief.json')))
   }
 })
 

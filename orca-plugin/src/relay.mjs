@@ -9,8 +9,9 @@ import {setTimeout as pause} from 'node:timers/promises'
 import {promisify} from 'node:util'
 import {createOrca} from '../../orca.mjs'
 import {createMacDesktop,macCodex} from '../../desktop.mjs'
-import {continuation} from '../../config.mjs'
-import {cleanupReadBrief,digest,findRollout,handoffError,isModelRoute,limitType,readHandoff,sessionId,sessionSurface,unsafeFailure,pirtenLimits,usageLevel} from '../../handoff.mjs'
+import {continuation, installedPlugin, magpieConfigDir} from '../../config.mjs'
+import {cleanupReadBrief,digest,findRollout,handoffError,isModelRoute,limitType,readHandoff,selectedProviders,
+  sessionId,sessionSurface,unsafeFailure,pirtenLimits,usageLevel} from '../../handoff.mjs'
 import {transfer} from '../../launch.mjs'
 import {isStopped} from '../../stop.mjs'
 
@@ -39,19 +40,20 @@ export async function openChats(file=database){
 }
 
 async function companion(home){
-  const config=path.join(homedir(),'.config/magpie/plugins.json')
+  const config=path.join(magpieConfigDir(),'plugins.json')
   let plugin
   try {
     const {plugins}=JSON.parse((await readFile(config,'utf8')).replace(/^\uFEFF/,''))
-    plugin=plugins?.find(p=>p.spec===path.join(homedir(),'.local/share/magpie-pirten-codexhost'))
+    const enabled=plugins?.filter(p=>p && !p.off && !p.disabled)
+    plugin=installedPlugin(enabled,path.join(homedir(),'.local/share/magpie-pirten-codexhost'))
   } catch(e){if(e.code!=='ENOENT')throw e}
   const opts=plugin?.options||{}
-  const active=!!plugin && !plugin.off && !plugin.disabled && opts.enabled!==false && opts.orca===true &&
-    (opts.providers||['pirten']).includes('pirten') && (!opts.targets || opts.targets.includes('orca'))
+  const active=!!plugin && opts.enabled!==false && opts.orca===true &&
+    selectedProviders(opts).has('pirten') && continuation(opts).targets.includes('orca')
   return {active,delay:Math.min(30,Math.max(1,Number(opts.delaySeconds)||5)),paused:await isStopped(home,opts.resumeAfterStop)}
 }
 
-function failureOf(record,model) {
+function failureOf(record) {
   const p=record.payload,err=p?.error?.message
   const at=Date.parse(record.timestamp)
   if(typeof err!=='string'||!p.turn_id||!Number.isFinite(at)||unsafeFailure(err))return
@@ -65,9 +67,9 @@ function failureOf(record,model) {
     message=detail.message
   }
   const compact=handoffError(message,'compact')
-  if(!compact && !limitType(message,model))return
-  const short=!compact && !handoffError(message,undefined,model)
-  return {turn:p.turn_id,at,compact,short,reason:compact?'压缩被拒绝':limitType(message,model)==='context'?'输入达到上限':
+  if(!compact && !limitType(message))return
+  const short=!compact && !handoffError(message)
+  return {turn:p.turn_id,at,compact,short,reason:compact?'压缩被拒绝':limitType(message)==='context'?'输入达到上限':
     /(?:调用|次上限)/.test(message)?'调用达到上限':'轮数达到上限'}
 }
 
@@ -101,7 +103,7 @@ export async function readSignals(file,id,cache=new Map()) {
         const tokens=p.usage?.input_tokens
         if(Number.isSafeInteger(tokens))state.peak=Math.max(state.peak,tokens)
       } else if(record.type==='event_msg' && p.type==='task_complete') {
-        state.failure=failureOf(record,state.model)
+        state.failure=failureOf(record)
       } else if(record.type==='event_msg' && ['task_started','turn_aborted','user_message'].includes(p.type) ||
           record.type==='response_item' && p.role==='user')state.failure=undefined
     }
@@ -119,7 +121,7 @@ function validTicket(t){
     /^[a-f0-9]{64}$/.test(t.desktop.briefDigest) && Number.isSafeInteger(t.at)
 }
 
-export function createRelay({home=path.join(homedir(),'.codex'),storage,list=openChats,magpie=companion,
+export function createRelay({home=process.env.CODEX_HOME || path.join(homedir(),'.codex'),storage,list=openChats,magpie=companion,
     client=createOrca(home),desktop=createMacDesktop(home,{orcaClient:client}),now=Date.now,onChange=()=>{}}){
   const cache=new Map(),jobs=new Map(),attempted=new Set(),waiting=new Map()
   let prefs={auto:false,archive:true,after:0},rows=[],history=[],paired=false,problem='',closed=false,lastView=''

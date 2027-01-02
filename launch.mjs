@@ -7,6 +7,7 @@ import { setTimeout as sleep } from 'node:timers/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { imageText } from './images.mjs'
 import { isStopped } from './stop.mjs'
 import { defaultPrompt, inScope } from './config.mjs'
 import { createOrca } from './orca.mjs'
@@ -17,7 +18,7 @@ import { findCodex as findMacCli, openMacResume, openMacTerminal, switchMacTab }
 import { createMacDesktop, macCodex } from './desktop.mjs'
 import { queueDesktopArchive } from './windows-archive.mjs'
 
-import { branchPrompt, briefPrompt, configuredPrompt, digest, childNotice, findRollout, handoffFolder, handoffTag, isModelRoute, promptFor, readHandoff,
+import { branchPrompt, briefPrompt, digest, childNotice, findRollout, handoffFolder, handoffTag, isModelRoute, readHandoff, removeBrief,
   surfaceFile, turnKey, userText, isLimitError, desktopWriter } from './handoff.mjs'
 import { findDesktopCodex, handoffStarted, openDesktopThread, queueMessage, resumeThread, successorFor, threadId,
   withdrawHandoff, writerHeld } from './successor.mjs'
@@ -33,7 +34,14 @@ const pendingAge = 7 * 24 * 60 * 60_000
 const carryOn = '【Pirten 接续恢复】上一轮接续在插件重启时中断了。请先用工作区文件和 Git 状态核对已完成的部分，' +
   '再继续完成剩下的工作，避免重复提交、发送或部署。'
 // Messages this plugin sends. None of them is the user taking over.
-const ownMessage = text => /^【Pirten |^review [0-9a-f]{40}(?:[0-9a-f]{24})?，仓库「/.test(text) || text === branchPrompt
+const ownMessage = text => handoffTag.test(text) || /^【Pirten |^review [0-9a-f]{40}(?:[0-9a-f]{24})?，仓库「/.test(text) || text === branchPrompt
+
+function applyTemplate(request, brief, turn) {
+  const prompt = request.preferences?.prompt
+  if (!prompt || prompt === defaultPrompt || brief.goalHandoff || brief.pendingQuestions?.length) return
+  brief.customPrompt = prompt
+  brief.variables = {turn: turn.turn_id, provider: request.provider, model: turn.model, time: brief.stoppedAt}
+}
 
 async function currentBranch(cwd) {
   try {
@@ -130,7 +138,7 @@ async function abandoned(lock, unsent) {
 }
 
 function helperArgs(turn, brief, file, askBranch) {
-  const args = ['-3', '-I', '-B', helper, file, turn.model, promptFor(brief.source, file)]
+  const args = ['-3', '-I', '-B', helper, file, turn.model, briefPrompt(brief, file).replace(/[\r\n]+/g, ' ')]
   if (askBranch === true) args.push(branchPrompt)
   return args
 }
@@ -567,16 +575,15 @@ export async function threadProgress(home, thread, source, expected) {
 
 async function readProgress(file, source, expected) {
   const progress = {delivered: false, open: false}
-  let turn, model
+  let turn
   await rolloutRecords(file, ({type, timestamp, payload: p}) => {
-    if (type === 'turn_context') model = p.model
     if (type === 'event_msg' && p.type === 'task_started') {
       turn = p.turn_id
       Object.assign(progress, {open: true, aborted: false, turn})
     } else if (type === 'event_msg' && (p.type === 'task_complete' || p.type === 'turn_aborted') &&
         (!p.turn_id || p.turn_id === turn)) {
       Object.assign(progress, {open: false, aborted: p.type === 'turn_aborted', failed: Boolean(p.error),
-        limited: Boolean(p.error) && isLimitError(p.error.message, model), endedAt: Date.parse(timestamp)})
+        limited: Boolean(p.error) && isLimitError(p.error.message), endedAt: Date.parse(timestamp)})
     } else if (type === 'response_item' && p.type === 'message' && p.role === 'user') {
       const text = userText(p)
       if (expected ? messageText(p).includes(expected) : text.match(handoffTag)?.[1] === source) progress.delivered = true
@@ -739,17 +746,20 @@ function withoutRoots(value, root) {
   return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, withoutRoots(item, root)]))
 }
 
-async function sameSettings(home, thread, turn, cwd, mac = false) {
+async function sameSettings(home, thread, {turn, brief, modelProvider}, mac = false) {
   const file = await findRollout(home, thread)
   if (!file) return false
-  let context, applied, newer
+  const cwd = brief.cwd
+  let context, applied, newer, provider
   await rolloutRecords(file, ({type, payload}) => {
+    if (type === 'session_meta' && payload.id === thread) provider = payload.model_provider
     if (type === 'turn_context') { context = payload; newer = undefined }
     if (type === 'event_msg' && payload.type === 'thread_settings_applied' && payload.thread_id === thread) {
       applied = payload.thread_settings
       if (context) newer = applied
     }
   })
+  if (differs(provider, modelProvider) || differs(applied?.model_provider_id, modelProvider)) return false
   if (!context) return !mac
   const own = folded(path.join(home, 'visualizations'))
   ;[context, applied, newer, turn] = [context, applied, newer, turn].map(value => withoutRoots(value, own))
@@ -781,7 +791,7 @@ async function forward(home, handoff, job) {
 }
 
 async function forwardNow(home, handoff, job) {
-  const {request, brief, turn, surface, file, folder, key, live} = handoff
+  const {request, brief, turn, surface, modelProvider, file, folder, key, live} = handoff
   const {allowed, pause, desktop, binaries, tools, markPending} = job
   const source = brief.source
   const thread = await latestSuccessor(home, live.thread)
@@ -790,13 +800,17 @@ async function forwardNow(home, handoff, job) {
   const newest = (await earlierHandoffs(home, source, folder, turn.turn_id, {ended: request.ended, limit: true})).live
   const added = await addedMessages(file, (newest || live).turn, turn.turn_id)
   if (!added) return {status: 'already-continued'}
-  if (!await sameSettings(home, thread, turn, brief.cwd)) {
+  if (!await sameSettings(home, thread, handoff)) {
     await notify(home, source, 'forward-refused', {thread, surface, event: request.ended})
     return {status: 'app-server-profile'}
   }
-  const text = '【Pirten 原会话补充】原会话撞限后又收到以下要求（那边没有执行，编号 ' + key.slice(0, 8) + '）。请继续完成未做完的工作，并一并处理：\n\n' +
+  let text = '【Pirten 原会话补充】原会话撞限后又收到以下要求（那边没有执行，编号 ' + key.slice(0, 8) + '）。请继续完成未做完的工作，并一并处理：\n\n' +
     added.text
   const images = added.images.slice(0, request.preferences?.images ?? 6)
+  if (request.preferences?.imagesAsPaths && images.length) {
+    text += '\n' + images.map(url => imageText(url, home)).join('\n')
+    images.length = 0
+  }
   const input = [{type: 'text', text, text_elements: []}, ...images.map(url => ({type: 'image', url}))]
   const arrived = async () => (await threadProgress(home, thread, source, text)).delivered
   if (!await arrived()) {
@@ -836,7 +850,7 @@ async function forwardNow(home, handoff, job) {
   }
   if (!held || surface === 'shared') {
     const successor = {thread, activate: async (shared, {onTurn} = {}) => (await usingCodex(binaries(surface), codex =>
-      (tools.resume || resumeThread)(codex, home, {turn, cwd: brief.cwd, thread, onTurn}, shared))).value}
+      (tools.resume || resumeThread)(codex, home, {turn, cwd: brief.cwd, thread, modelProvider, onTurn}, shared))).value}
     const status = await resumeElsewhere(home, brief, successor, allowed, pause, request,
       {started: arrived, approvalPolicy: turn.approval_policy,
         daemon: surface === 'shared' && request.deliveryMode !== 'background', record: watch, onTurn})
@@ -958,7 +972,7 @@ export async function transfer(home, request, launch, prepare,
     await notify(home, request.id, 'early-limit', {event: request.ended})
     return 'early-limit'
   }
-  const { turn, brief, surface } = result
+  const { turn, brief, surface, modelProvider } = result
   let { version } = result
   const recovery = request.focus
   if (request.turn && request.turn !== turn.turn_id) return 'session-changed'
@@ -1110,6 +1124,7 @@ export async function transfer(home, request, launch, prepare,
       return earlier.waiting ? 'needs-open' : 'already-continued'
     }
     brief.gitBranch = await currentBranch(brief.cwd)
+    applyTemplate(request, brief, turn)
     async function saveBrief() {
       brief.sourceBytes = version.size
       const tmp = saved + '.' + owner + '.tmp'
@@ -1117,7 +1132,10 @@ export async function transfer(home, request, launch, prepare,
       await rename(tmp, saved)
     }
     const freshBrief = !queued || !existsSync(saved)
-    if (freshBrief) await saveBrief()
+    if (freshBrief && !queued) {
+      await result.saveImages?.(folder)
+      await saveBrief()
+    }
     async function refresh() {
       if (request.active && !request.active()) return false
       const latest = await readHandoff(home, file, request)
@@ -1183,7 +1201,7 @@ export async function transfer(home, request, launch, prepare,
           // A finished successor with other settings cannot take the message:
           // start a new one from the source as it is now.
           const next = await latestSuccessor(home, live.thread)
-          if (!await running(home, next, brief.source) && !await sameSettings(home, next, turn, brief.cwd)) {
+          if (!await running(home, next, brief.source) && !await sameSettings(home, next, result)) {
             live = undefined
             await withdrawOld(next).catch(() => {})
             for (const other of await relatedHandoffs(home, brief.source, folder)) {
@@ -1193,11 +1211,12 @@ export async function transfer(home, request, launch, prepare,
           }
         }
         if (!live) {
-          const prompt = configuredPrompt(brief.source, saved, request.preferences?.prompt, {
-            cwd: brief.cwd, model: turn.model, provider: request.provider, branch: brief.gitBranch || '',
-            turn: turn.turn_id, time: brief.stoppedAt
-          })
-          input = {turn, brief, surface, key, current: allowed, prompt}
+          if (freshBrief) {
+            await result.saveImages?.(folder)
+            await saveBrief()
+          }
+          const prompt = briefPrompt(brief, saved)
+          input = {turn, brief, surface, modelProvider, key, current: allowed, prompt}
           // Every other retry after a failure starts with the other Codex.
           const order = request.reason === 'app-server-failed' && request.retry % 2
             ? reversed(binaries(surface)) : binaries(surface)
@@ -1210,7 +1229,7 @@ export async function transfer(home, request, launch, prepare,
           } else live = undefined
         } else await supersedeAll(home, stale, brief.source, withdrawOld)
         if (live) {
-          const forwarded = await forward(home, {request, brief, turn, surface, file, folder, key, live},
+          const forwarded = await forward(home, {request, brief, turn, surface, modelProvider, file, folder, key, live},
             {allowed, pause, desktop, binaries, tools, markPending})
           keepPending = Boolean(forwarded.keep)
           await release()
@@ -1615,7 +1634,7 @@ async function checkMacRun(home, record, client, active, now) {
   const result = await readHandoff(home,source,{...record,target:'codexhost',desktop:true,desktopOnly:true})
   if (!result?.turn || result.turn.turn_id!==turn || result.sourceDigest!==record.sourceDigest ||
       result.turn.approval_policy!=='never' || result.goal.triggered || result.goal.updated ||
-      result.goal.status && result.goal.status!=='complete' || !await sameSettings(home,thread,result.turn,result.brief.cwd,true)) {
+      result.goal.status && result.goal.status!=='complete' || !await sameSettings(home,thread,result,true)) {
     return finish('run-stopped')
   }
   const current = async () => {
@@ -1655,7 +1674,7 @@ export async function watchMacRuns(home, client, active, now = Date.now()) {
 // 旧线程已经确认交接后再次撞限，只把两次失败间新增且未执行的要求排到原接手线程。
 async function forwardMac(home, file, request, result, folder, client) {
   const {turn,brief,version} = result
-  const {source,cwd} = brief
+  const {source} = brief
   const prior = await readJson(path.join(folder,'successor.json'))
   if (!prior || prior.turn===turn.turn_id || !threadId.test(prior.thread)) return 'duplicate'
   const thread = prior.thread, receipt = await readJson(path.join(folder,'launch.lock'))
@@ -1666,7 +1685,7 @@ async function forwardMac(home, file, request, result, folder, client) {
       await sourceAfter(home,source,last,true)!=='limited') return 'forward-refused'
   const progress = await threadProgress(home,thread,source)
   if (!progress.delivered || progress.open || progress.takenOver || progress.failed || progress.aborted ||
-      !await sameSettings(home,thread,turn,cwd,true)) return 'forward-refused'
+      !await sameSettings(home,thread,result,true)) return 'forward-refused'
   const added = await addedMessages(file,last,turn.turn_id,true)
   if (!added) return 'already-continued'
   const current = async () => {
@@ -1770,7 +1789,7 @@ async function transferMac(home, request, launch, adapter, desktop, pause, tools
     // for a reader that took over while this attempt was waiting.
     if (await readFile(lock, 'utf8') !== owner) return
     if (!rejected && !existsSync(unsentMarker(saved))) return
-    if (!keepBrief) await rm(saved, { force: true })
+    if (!keepBrief) await removeBrief(home, folder, brief)
     await rm(unsentMarker(saved), { force: true })
     await unlink(lock)
   }
@@ -1791,11 +1810,8 @@ async function transferMac(home, request, launch, adapter, desktop, pause, tools
   try {
     brief.gitBranch = await currentBranch(brief.cwd)
     if (orca) brief.orca={askBranch:request.askBranch===true}
-    if (request.preferences?.prompt && request.preferences.prompt !== defaultPrompt &&
-        !goal && !brief.pendingQuestions?.length && !(belay && request.deleteBelayOriginal)) {
-      brief.customPrompt = request.preferences.prompt
-      brief.variables = {turn: turn.turn_id, provider: request.provider, model: turn.model, time: brief.stoppedAt}
-    }
+    if (!(belay && request.deleteBelayOriginal)) applyTemplate(request, brief, turn)
+    await result.saveImages?.(folder)
     let briefDigest
     async function saveBrief() {
       brief.sourceBytes = version.size
@@ -1968,9 +1984,8 @@ function typed(p) {
 async function sourceAfter(home, source, turnId, strict = false) {
   const file = await findRollout(home, source)
   if (!file) return
-  let passed = false, turn, model, open = false, spoke = false, answered = false, limited = false, stopped = false
+  let passed = false, turn, open = false, spoke = false, answered = false, limited = false, stopped = false
   await rolloutRecords(file, ({type, payload: p}) => {
-    if (type === 'turn_context') model = p.model
     if (type === 'response_item' && typed(p)) spoke = true
     if (type !== 'event_msg') return
     if (p.type === 'task_started') {
@@ -1981,7 +1996,7 @@ async function sourceAfter(home, source, turnId, strict = false) {
       if (passed && (p.turn_id ?? turn) !== turnId) {
         if (p.type === 'turn_aborted') stopped ||= strict || spoke
         else if (!p.error) answered ||= spoke
-        else if (isLimitError(p.error.message, model)) limited = true
+        else if (isLimitError(p.error.message)) limited = true
       }
       if (p.turn_id === turnId) passed = true
       open = false
@@ -2034,13 +2049,13 @@ async function continueRun(home, folder, record, thread, {binaries, now, stopped
     await notify(home, source, 'run-stopped', {thread, surface: run.surface, event: record.ended})
     return true
   }
-  const {turn, brief, surface} = read
+  const {turn, brief, surface, modelProvider} = read
   if (await sourceMovedOn(home, source, record.turn)) {
     await rm(pendingFile, {force: true})
     await clearNotice(home, source, ['resumed-background', 'forwarded'])
     return true
   }
-  if (!await sameSettings(home, thread, turn, brief.cwd)) {
+  if (!await sameSettings(home, thread, read)) {
     await rm(pendingFile, {force: true})
     if (run.followup) {
       await usingCodex(binaries(surface), codex => withdraw(codex, home, thread, source)).catch(() => {})
@@ -2070,7 +2085,7 @@ async function continueRun(home, folder, record, thread, {binaries, now, stopped
   for (const shared of servers) {
     try {
       const {value} = await usingCodex(binaries(surface), codex =>
-        resume(codex, home, {turn, cwd: brief.cwd, thread, input, clientId, onTurn: id => turns.push(id)}, shared))
+        resume(codex, home, {turn, cwd: brief.cwd, thread, modelProvider, input, clientId, onTurn: id => turns.push(id)}, shared))
       if (typeof value === 'string' && !turns.includes(value)) turns.push(value)
       await update({run: {...run, shared, resumes: (run.resumes || 0) + 1, triedAt: now(), failures: 0, turns}})
       await notify(home, source, gated ? 'needs-open' : 'resumed-background', {thread, surface, event: record.ended})

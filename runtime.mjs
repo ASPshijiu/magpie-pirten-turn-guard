@@ -83,14 +83,27 @@ export async function readNotices(home, now = Date.now(), lookupArchive) {
   return found
 }
 
+const workers = new Map()
+let refreshWorkers
+export function reportWorker({id, state, counts, previous, at}) {
+  // Never publish a task handle, prompt, result or full thread ID through the page.
+  workers.delete(id)
+  if (state !== 'closed') workers.set(id, {short:id.slice(-8), state, at,
+    questions:counts?.questions, replies:counts?.replies, firstTurnReplies:counts?.firstTurnReplies,
+    confirmed:counts?.confirmed, met:counts?.met, continued:Boolean(previous)})
+  if (workers.size > 64) workers.delete(workers.keys().next().value)
+  void refreshWorkers?.()
+}
+
 export async function publish({watching, stop, client, delivery, reviewAvailable, manual, notices, meters, requestAt, responseAt,
     history, at = Date.now()}, folder = page) {
   const shown = notices?.length ? notices.slice(0, 8)
     .map(({status, thread, surface, done, at}) => ({status, thread, surface, done, at})) : undefined
-  const readings=meters?.slice(0,6).map(({suffix,provider,member,surface,rounds,calls,roundLimit,peak,contextLimit,quiet,closed,level})=>
-    ({suffix,provider,member,surface,rounds,calls,roundLimit,peak,contextLimit,quiet,closed,level}))
+  const readings=meters?.slice(0,6).map(({suffix,provider,member,surface,rounds,calls,roundLimit,callLimit,peak,contextLimit,quiet,closed,level})=>
+    ({suffix,provider,member,surface,rounds,calls,roundLimit,callLimit,peak,contextLimit,quiet,closed,level}))
   const data = Buffer.from(JSON.stringify({at, watching, stop, client, delivery, reviewAvailable, manual, notices: shown, meters:readings,
-    requestAt, responseAt, history}))
+    requestAt, responseAt, history, workers:workers.size ? [...workers.values()]
+      .filter(row => Date.now() - row.at < 86400000).sort((a,b) => b.at - a.at).slice(0,12) : undefined}))
     .toString('base64')
   const tmp = path.join(folder, 'runtime.' + randomUUID() + '.tmp')
   await writeFile(tmp, ':root{--pirten-runtime:' + data + '}\n', {mode: 0o600, flag: 'wx'})
@@ -122,6 +135,7 @@ export function startStatus(home, watching, observed, readHistory, lookupArchive
       failed = true
     } finally { writing = false }
   }
+  refreshWorkers = refresh
   void refresh()
   setInterval(refresh, 20000).unref()
   return refresh

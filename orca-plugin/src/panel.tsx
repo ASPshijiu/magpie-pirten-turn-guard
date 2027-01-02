@@ -67,7 +67,7 @@ export default function Panel(){
         <Text weight="medium">暂无符合条件的聊天</Text>
         <Text muted size="sm">在 Orca 新建 Codex 聊天，选择 pirten/ 开头的模型。保持原标签打开。</Text>
       </Stack></Card>}
-      {s.rows.length>0 && <Text muted size="xs">GPT 按 85 轮或 212.5K 输入提醒。本机只统计成功响应，累计调用含重发，85 次提醒以上游为准。</Text>}
+      {s.rows.length>0 && <Text muted size="xs">按成功响应和单次输入估算用量，达到 85% 时提醒。累计调用含重发，以供应商实际计数为准。</Text>}
       {s.history.length>0 && <Stack gap="sm">
         <Heading level={2}>本次运行</Heading>
         {s.history.map((e,i)=><Stack gap="xs" key={String(i)}>

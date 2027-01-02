@@ -2,18 +2,20 @@
   "name": "magpie-pirten-turn-guard-codexhost",
   "version": "1.8.10-codexhost.7",
   "private": true,
+  "license": "MIT",
   "type": "module",
-  "description": "Pirten百轮守护 · 支持 macOS 和 Windows 的 Codex CLI、Codex 桌面端，以及 Mac 版 CodexHost、Orca 与 Belay。",
+  "main": "./worker-tools.mjs",
+  "description": "Pirten百轮守护 · 在上游 HTTP 400 中断后接续 Windows 和 macOS 的 Codex CLI 与桌面端任务，Mac 另支持 CodexHost、Orca 和 Belay。",
   "keywords": [
-    "codexhost",
-    "orca",
-    "belay",
-    "macos",
     "magpie-plugin",
     "magpie",
     "pirten",
     "codex",
-    "windows-terminal"
+    "windows-terminal",
+    "macos",
+    "codexhost",
+    "orca",
+    "belay"
   ],
   "repository": {
     "type": "git",
@@ -61,13 +63,18 @@
     "group.mjs",
     "monitor.mjs",
     "orca.mjs",
-    "windows-archive.mjs"
+    "windows-archive.mjs",
+    "worker-tools.mjs",
+    "workers.mjs",
+    "worker-session.mjs",
+    "worker-gateway.mjs",
+    "images.mjs"
   ],
   "magpie": {
-    "name": "Pirten百轮守护 · CodexHost",
+    "name": "Pirten百轮守护",
     "summary": {
-      "zh": "GPT 上限 100 轮 / 100 次调用 / 250K 输入。Gemini 上限 140 轮 / 140 次调用 / 1M 输入。上游返回 HTTP 400 且 Codex 同轮失败后自动接续。Mac 支持 CodexHost 群聊、Orca 和 Belay。",
-      "en": "Continue after an upstream HTTP 400 ends a Codex turn. GPT 100 replies / 100 calls / 250K input. Gemini 140 replies / 140 calls / 1M input."
+      "zh": "GPT 单会话上限 100 轮 / 100 次调用 / 250K 单次输入。上游返回 HTTP 400 且 Codex 同轮失败后自动接续。",
+      "en": "Continue after an upstream HTTP 400 ends a Codex turn. GPT session limits are 100 replies / 100 calls / 250K input tokens per request."
     },
     "hooks": "./pirten.hooks.mjs",
     "middleware": "./privacy.middleware.mjs",
@@ -94,6 +101,8 @@
       "continueGoal": false,
       "groupHandoff": false,
       "usageMonitor": true,
+      "followCodexHost": false,
+      "orca": false,
       "desktop": false,
       "archiveOriginal": false,
       "belay": false,
@@ -101,6 +110,8 @@
       "archiveClosedBelay": false,
       "belayIdleMinutes": 0,
       "continueSubagents": false,
+      "workerRoot": "",
+      "workerWrite": false,
       "deliveryMode": "auto",
       "historyViewer": false,
       "targets": [
@@ -110,8 +121,8 @@
         "subagent",
         "exec",
         "codexhost",
-        "belay",
-        "orca"
+        "orca",
+        "belay"
       ],
       "triggers": [
         "turn",
@@ -126,34 +137,32 @@
       "progressMessages": 12,
       "fileCount": 80,
       "imageCount": 6,
-      "includeTools": true,
-      "followCodexHost": false,
-      "orca": false
+      "imagesAsPaths": false,
+      "handoffRetentionHours": 24,
+      "includeTools": true
     },
     "page": {
-      "title": "Pirten百轮守护 · CodexHost",
+      "title": "Pirten百轮守护",
       "titles": {
-        "zh": "Pirten百轮守护 · CodexHost",
-        "zh-TW": "Pirten百輪守護 · CodexHost"
+        "zh": "Pirten百轮守护",
+        "zh-TW": "Pirten百輪守護"
       },
       "file": "page/index.html"
     }
   },
   "scripts": {
-    "test": "npm run test:unit && npm run test:terminal",
+    "test": "npm run test:unit && npm run test:terminal && npm run test:history",
     "test:unit": "node --test test/*.test.mjs",
     "test:terminal": "node test/terminal.mjs",
-    "test:history": "node --test test/history-replay.local.mjs",
-    "test:history:mac": "node --test test/codexhost-replay.local.mjs",
-    "test:all": "npm test && node test/history.mjs",
+    "test:history": "node --test test/history-replay.local.mjs && py -3 -B test/idle-history.local.py",
     "corpus:record": "py -3 -X utf8 -B test/record-history.local.py",
     "test:corpus": "node --experimental-sqlite test/replay-corpus.local.mjs",
-    "test:idle-history": "python3 -B test/idle-history.local.py",
+    "test:all": "npm test",
+    "test:history:mac": "node --test test/codexhost-replay.local.mjs",
     "test:terminal:macos": "python3 -B test/test_same_tab_macos.py"
   },
-  "upstreamVersion": "1.17.4",
-  "license": "MIT",
   "bin": {
     "codex-guard": "./bin/codex-guard"
-  }
+  },
+  "upstreamVersion": "1.18.1"
 }

@@ -378,9 +378,6 @@ class MacOSTerminalReplay(unittest.TestCase):
             self.assertEqual(tab.composer_status(frame, MODEL, check_error=True), 0)
 
     def test_limit_requires_handoff_advice(self):
-        gemini = 'pirten/gemini-3-pro'
-        frame = (2, ["当前会话已达 140 轮上限，请在新会话中继续。", "", EMPTY], ["", gemini, "  ? for shortcuts"])
-        self.assertEqual(tab.composer_status(frame, gemini, check_error=True), 0)
         for message in ("当前会话已达 140 轮上限，请在新会话中继续。",
                         "当前会话已达 111 轮，建议在新会话中继续。", "当前会话已达 130 轮上限，请稍后重试",
                         "当前会话已达80轮上限，请稍后重试", "当前会话已达80轮上限，等待用户确认",

@@ -1900,12 +1900,14 @@ def main(saved, model, prompt, question=None):
         return BUSY
     if not UUID.fullmatch(sid) or saved.name != "brief.json" or saved.parents[1].name != "pirten-handoff":
         return BUSY
-    if not prompt.startswith("【Pirten 自动接续 " + sid + "】") or any(c in prompt for c in "\r\n\x00"):
+    if any(c in prompt for c in "\r\n\x00"):
         return BUSY
     if question is not None and question != "查询当前git分支":
         return BUSY
     brief = json.loads(saved.read_text(encoding="utf-8"))
-    if brief["source"] != sid:
+    title = brief.get("handoffTitle")
+    prefix = (title + " " if title else "") + "【Pirten 自动接续 " + sid + "】"
+    if brief["source"] != sid or not prompt.startswith(prefix):
         return BUSY
     locks = saved.parents[2] / "thread-writer-locks"
     rollout = source_rollout(saved.parents[2], sid)
@@ -1981,8 +1983,11 @@ def main(saved, model, prompt, question=None):
                 return io_failure(exc.stage, exc.code, before_input=True)
             # A draft taller than the window reads as unfocused or unknown.
             if reason == NOT_EMPTY or (reason in (NOT_FOCUSED, LAYOUT) and draft_block(screen(), verified=True)):
-                report_frame(pid, model, NOT_EMPTY)
-                return NOT_EMPTY
+                status = carry_draft(pid, locks, model, successor, still_current, sid, daemon=daemon, brief=brief,
+                                     cut_file=saved.with_name("draft.cut"))
+                if status == NOT_EMPTY:
+                    report_frame(pid, model, status)
+                return status
             if reason:
                 report_frame(pid, model, reason)
                 return reason

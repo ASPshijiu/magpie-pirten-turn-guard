@@ -93,11 +93,13 @@ async function accepted(t) {
   return {...f,archive,archives:()=>archives}
 }
 
-test('Orca 重载后按会话绑定、完整摘要及同轮回执归档 Codex 原记录，仅提交一次',async t=>{
+const posix = {skip: process.platform === 'win32' && 'requires POSIX owner and mode checks'}
+
+test('Orca 重载后按会话绑定、完整摘要及同轮回执归档 Codex 原记录，仅提交一次', posix, async t=>{
   const f=await accepted(t)
   assert.equal(await f.archive(),'orca-archived');await f.archive();assert.equal(f.archives(),1)
 })
-test('Orca 原对话被手动接管、排队或换绑时保留旧记录',async t=>{
+test('Orca 原对话被手动接管、排队或换绑时保留旧记录', posix, async t=>{
   for(const change of ['source','queue','reader']){
     const f=await accepted(t)
     if(change==='source')await appendFile(f.file,message('等等'))
@@ -108,7 +110,7 @@ test('Orca 原对话被手动接管、排队或换绑时保留旧记录',async t
 })
 
 
-test('常驻监听与手动入口共用同一失败轮次，未读摘要前重载后只执行一次归档',async t=>{
+test('常驻监听与手动入口共用同一失败轮次，未读摘要前重载后只执行一次归档', posix, async t=>{
   const {createGuard}=await import('../mac-guard.mjs')
   const {manualCandidates}=await import('../manual.mjs')
   const {continuation}=await import('../config.mjs')

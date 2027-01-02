@@ -4,15 +4,14 @@ if (onMac) document.querySelector('h1').textContent = 'Pirten百轮守护 · Mac
 const askBranch = document.querySelector('#askBranch')
 const continueSubagents = document.querySelector('#continueSubagents')
 const desktop = document.querySelector('#desktop')
-const orca = document.querySelector('#orca')
 const belay = document.querySelector('#belay')
 const deleteBelayOriginal = document.querySelector('#deleteBelayOriginal')
 const archiveClosedBelay = document.querySelector('#archiveClosedBelay')
 const belayIdleMinutes = document.querySelector('#belayIdleMinutes')
 const continueGoal = document.querySelector('#continueGoal')
-const followCodexHost = document.querySelector('#followCodexHost')
-const groupHandoff = document.querySelector('#groupHandoff')
-const usageMonitor = document.querySelector('#usageMonitor')
+// An older cached frame can load this script without the latest Mac controls.
+const macSwitches = ['orca', 'followCodexHost', 'groupHandoff', 'usageMonitor']
+  .map(key => [key, document.querySelector('#' + key)]).filter(([, input]) => input)
 const archiveOriginal = document.querySelector('#archiveOriginal')
 const fields = document.querySelector('fieldset')
 const enabled = document.querySelector('#enabled')
@@ -26,6 +25,8 @@ const manualResume = document.querySelector('#manual-resume')
 const manualInfo = document.querySelector('#manual-info')
 const protectSubagents = document.querySelector('#protect-subagents')
 const protectMagpie = document.querySelector('#protect-magpie')
+const workerRoot = document.querySelector('#workerRoot')
+const workerWrite = document.querySelector('#workerWrite')
 const idleReview = document.querySelector('#idleReview')
 const reviewRepo = document.querySelector('#reviewRepo')
 const providers = document.querySelector('#providers')
@@ -173,9 +174,10 @@ function renderMeters(live, ids) {
     const row=document.createElement('div'),name=document.createElement('strong')
     const usage=document.createElement('span'),note=document.createElement('small')
     name.textContent=(m.member && options.groupHandoff?'@'+m.member:clients[m.surface][0])+' · '+m.suffix+' · '+m.provider
-    const gemini=m.contextLimit===1000000,cap=gemini?140:100
-    const calls=Number.isSafeInteger(m.calls) && m.calls>=0?' · '+m.calls+' / '+cap+' 次调用':''
-    usage.textContent=m.rounds+' / '+cap+' 轮'+calls+' · 输入峰值 '+Number((m.peak/1000).toFixed(1))+'K / '+(gemini?'1M':'250K')
+    const rounds = m.roundLimit ?? (m.contextLimit === 1000000 ? 140 : 100)
+    const context = m.contextLimit === 1000000 ? '1M' : (m.contextLimit ?? 250000) / 1000 + 'K'
+    const calls = Number.isSafeInteger(m.calls) && m.calls >= 0 ? ' · ' + m.calls + ' / ' + (m.callLimit ?? rounds) + ' 次调用' : ''
+    usage.textContent = m.rounds + ' / ' + rounds + ' 轮' + calls + ' · 输入峰值 ' + Number((m.peak / 1000).toFixed(1)) + 'K / ' + context
     const messages=[]
     if (m.level==='limit') messages.push('估算已达上限')
     else if (m.level==='warning') messages.push('接近上限')
@@ -207,7 +209,7 @@ function renderNotices() {
     const desktop = openable.has(item.status) && item.surface === 'desktop'
     where.textContent = new Date(item.at).toLocaleString('zh-CN', {hour12: false}) +
       (terminal ? ' · 终端：codex resume ' + item.thread : ' · 会话 ' + item.thread) +
-      (desktop ? (onMac ? ' · 在原项目查找 Pirten 接续' : ' · 列表中以“【Pirten 自动接续”开头') : '')
+      (desktop ? (onMac ? ' · 在原项目查找 Pirten 接续' : ' · 可按接续编号末四位查找') : '')
     const button = document.createElement('button')
     button.type = 'button'
     button.textContent = '知道了'
@@ -285,6 +287,39 @@ function renderManual(current, paused) {
       '只显示过去 24 小时仍停在失败轮次的普通对话。接续会使用供应商额度。'
 }
 
+const workerStates = {starting:'准备中', running:'运行中', cancelling:'停止中', continuing:'接续中',
+  'review-wait':'等待补审', 'needs-input':'等待主代理答复',
+  completed:'已完成', failed:'失败', cancelled:'已取消', interrupted:'需核实'}
+let workerSnapshot
+function renderWorkers(current) {
+  if (!workerRoot || !workerWrite) return
+  const rows = current && Array.isArray(runtime.workers) ? runtime.workers : []
+  const snapshot = JSON.stringify([rows, options.workerRoot])
+  if (snapshot === workerSnapshot) return
+  workerSnapshot = snapshot
+  const active = rows.filter(row => ['starting','running','cancelling','continuing','review-wait'].includes(row.state)).length
+  const questions = rows.filter(row => row.state === 'needs-input').length
+  const summary = [active && active + ' 项进行中', questions && questions + ' 项待答复'].filter(Boolean)
+  document.querySelector('#worker-summary').textContent = summary.join(' · ') || (options.workerRoot ? '已开启' : '未开启')
+  document.querySelector('#worker-list').replaceChildren(...rows.map(row => {
+    const line = document.createElement('div')
+    const state = document.createElement('span')
+    state.textContent = row.short + ' · ' + (workerStates[row.state] || '未知') + (row.continued ? ' · 已接续' : '')
+    const counts = document.createElement('small')
+    if (Number.isInteger(row.replies)) {
+      const details = [row.questions + ' 次提问', row.replies + ' 次回复']
+      if (Number.isInteger(row.firstTurnReplies) && row.firstTurnReplies !== row.replies) {
+        details.push('首段 ' + row.firstTurnReplies + ' 次')
+      }
+      if (row.confirmed === false) details.push('记录待核实')
+      else if (row.met != null) details.push(row.met ? '已达 2/15' : '未达标')
+      counts.textContent = details.join(' · ')
+    }
+    line.replaceChildren(state, counts)
+    return line
+  }))
+}
+
 function renderStatus() {
   const active = options.enabled !== false
   const ids = selected()
@@ -293,6 +328,7 @@ function renderStatus() {
   const paused = active && options.stopOnRejection !== false &&
     runtime?.stop?.at > (Number(options.resumeAfterStop) || 0)
   pause.hidden = !paused
+  renderWorkers(current)
   renderManual(current, paused)
   renderMeters(current && active && !paused,ids)
   resumeStopped.disabled = !paused || fields.disabled
@@ -387,9 +423,9 @@ function render() {
   askBranch.disabled = !enabled.checked
   continueSubagents.checked = options.continueSubagents === true
   continueSubagents.disabled = !enabled.checked
-  if (orca) {
-    orca.checked = options.orca === true
-    orca.disabled = !enabled.checked
+  for (const [key, input] of macSwitches) {
+    input.checked = key === 'usageMonitor' ? options[key] !== false : options[key] === true
+    input.disabled = !enabled.checked
   }
   if (desktop) {
     desktop.checked = options.desktop === true
@@ -410,12 +446,6 @@ function render() {
   }
   continueGoal.checked = options.continueGoal === true
   continueGoal.disabled = !enabled.checked
-  followCodexHost.checked = options.followCodexHost === true
-  followCodexHost.disabled = !enabled.checked
-  groupHandoff.checked = options.groupHandoff === true
-  groupHandoff.disabled = !enabled.checked
-  usageMonitor.checked = options.usageMonitor !== false
-  usageMonitor.disabled = !enabled.checked
   archiveOriginal.checked = options.archiveOriginal === true
   archiveOriginal.disabled = !enabled.checked
   const tools = options.protectTools !== false
@@ -425,6 +455,11 @@ function render() {
   stopOnRejection.checked = options.stopOnRejection !== false
   if (protectSubagents) protectSubagents.checked = options.protectSubagents ?? tools
   if (protectMagpie) protectMagpie.checked = options.protectMagpie === true
+  if (workerRoot && workerWrite) {
+    workerRoot.value = options.workerRoot || ''
+    workerWrite.checked = Boolean(options.workerRoot) && options.workerWrite === true
+    workerWrite.disabled = !options.workerRoot
+  }
   if (idleReview) idleReview.checked = options.idleReview === true
   document.querySelector('#review-options').hidden = !idleReview.checked
   if (reviewRepo) reviewRepo.value = options.reviewRepo || ''
@@ -552,8 +587,8 @@ fields.addEventListener('change', event => {
       ? {archiveOriginal: archiveOriginal.checked} : {}),
     protectTools: protectTools ? protectTools.checked : options.protectTools !== false,
     ...(onMac ? {askBranch:askBranch.checked, continueSubagents:continueSubagents.checked,
-      usageMonitor: usageMonitor.checked,
-      followCodexHost: followCodexHost.checked, groupHandoff: groupHandoff.checked, orca: orca.checked, desktop: desktop.checked, continueGoal: continueGoal.checked,
+      ...Object.fromEntries(macSwitches.map(([key, input]) => [key, input.checked])),
+      desktop: desktop.checked, continueGoal: continueGoal.checked,
       belay: belay.checked, deleteBelayOriginal: belay.checked && deleteBelayOriginal.checked,
       archiveClosedBelay: belay.checked && archiveClosedBelay.checked,
       belayIdleMinutes: belay.checked && deleteBelayOriginal.checked ? Number(belayIdleMinutes.value) : 0} : {}),
@@ -564,6 +599,10 @@ fields.addEventListener('change', event => {
   if (rewriteReplies) next.rewriteReplies = rewriteReplies.checked
   if (protectSubagents) next.protectSubagents = protectSubagents.checked
   if (protectMagpie) next.protectMagpie = protectMagpie.checked
+  if (workerRoot && workerWrite && (event?.target === workerRoot || event?.target === workerWrite)) {
+    next.workerRoot = workerRoot.value.trim().replace(/^(["'])(.+)\1$/, '$2')
+    next.workerWrite = Boolean(next.workerRoot) && next.workerRoot === options.workerRoot && workerWrite.checked
+  }
   if (!onMac && idleReview && reviewRepo) {
     next.idleReview = idleReview.checked
     next.reviewRepo = reviewRepo.value.trim().replace(/^(["'])(.+)\1$/, '$2')

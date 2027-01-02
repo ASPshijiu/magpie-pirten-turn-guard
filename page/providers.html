@@ -30,7 +30,7 @@
     <details class="mac" id="meter-panel" hidden>
       <summary id="meter-summary">近期会话</summary>
       <div id="meter-rows"></div>
-      <small>GPT 达到 85 轮、85 次调用或 212.5K 输入时提醒。轮数按成功响应统计，调用按本机网关请求估算，含重发。提醒不会发消息或切换会话。</small>
+      <small>任一用量达到估算上限的 85% 时提醒。轮数按成功响应统计，调用包含重发。实际限额以供应商为准。</small>
     </details>
     <div id="notices" aria-live="polite" hidden></div>
     <div id="pause" hidden>
@@ -146,6 +146,15 @@
           <input id="continueSubagents" type="checkbox" role="switch" aria-describedby="child-note">
         </label>
         <p class="mac" id="child-note">确认子代理因供应商 HTTP 400 中断后，给主会话排一条可见消息。主会话继续工作会消耗额度。已重新派发的任务会跳过。</p>
+        <details id="workers">
+          <summary>独立子代理 <small id="worker-summary"></small></summary>
+          <label for="workerRoot">允许的项目目录</label>
+          <input type="text" id="workerRoot" autocomplete="off" spellcheck="false">
+          <small>填入绝对路径后，主代理可为这个目录及其子目录派遣任务。留空关闭派遣。</small>
+          <label><span>允许分配修改代码的任务</span><input id="workerWrite" type="checkbox" role="switch"></label>
+          <small>在 Magpie 资料库中把本插件的工具启用给 Codex。派遣和追加任务会消耗所选供应商的额度。</small>
+          <div id="worker-list" aria-live="polite"></div>
+        </details>
         <label>
           <span class="windows">接续方式</span><span class="mac">终端接续方式</span>
           <select id="delivery-mode" aria-describedby="delivery-help">
@@ -183,7 +192,7 @@
               <label class="mac"><input type="checkbox" name="targets" value="orca" checked>Orca 聊天</label>
               <label class="mac"><input type="checkbox" name="targets" value="belay" checked>Belay</label>
             </div>
-            <small>子代理单独生效，可只守护子代理。补派消息发往它所属的主会话。</small>
+            <small>可以只守护子代理。子代理和接收补派消息的主会话所用的供应商都要勾选。</small>
             <small class="windows">codex exec 仅在后台接续，原脚本的退出码和输出由原进程决定。</small>
             <small class="mac">桌面端、Belay 和子代理需同时开启上方对应开关。目标接续、待确认问题和 Belay 自动删除沿用专用文案。</small>
             <h3>触发条件</h3>
@@ -193,7 +202,7 @@
               <label><input type="checkbox" name="triggers" value="other" checked>其他 400</label>
             </div>
             <label>包含压缩失败<input id="includeCompaction" type="checkbox" role="switch" checked></label>
-            <small>GPT 上限为 100 轮 / 100 次调用 / 250K 输入。Gemini 上限为 140 轮 / 140 次调用 / 1M 输入。</small>
+            <small>GPT 单会话上限为 100 轮 / 100 次调用 / 250K 单次输入。</small>
             <h3>交接摘要</h3>
             <div class="sizes">
               <label>主会话提问<input id="userMessages" type="number" min="1" max="100" value="24"></label>
@@ -203,6 +212,11 @@
               <label>主会话图片<input id="imageCount" type="number" min="0" max="6" value="6"></label>
             </div>
             <small>提问数为 1 时只保留最新一条，更多时保留第一条和最近几条。进度、路径、图片填 0 可关闭。</small>
+            <label>图片转为本地路径<input id="imagesAsPaths" type="checkbox" role="switch"></label>
+            <small>对勾选的供应商，普通对话和接续都只发送图片的本地路径。默认关闭。</small>
+            <label>延迟删除接续文件<input id="retainHandoff" type="checkbox" role="switch" checked></label>
+            <label>保留时长（小时）<input id="handoffRetentionHours" type="number" min="1" max="720" value="24"></label>
+            <small>默认保留 24 小时，方便手动复制接续提示词。关闭后在新会话确认读取并回复后立即删除。</small>
             <label>附带最近工具和命令退出码<input id="includeTools" type="checkbox" role="switch" checked></label>
             <button type="button" id="reset-scope">恢复默认范围</button>
           </details>
@@ -240,7 +254,7 @@
           <p class="mac">Codex 自动加载项目指令和环境信息。插件在本机读取 Git 分支，默认只发一条交接提示。开启额外提问后，先发「查询当前git分支」，等回答结束再发交接提示。</p>
           <p>新会话收到原任务、最新要求、进度和 Git 分支。插件先核对模型、审批和权限，设置一致时才会交接。</p>
           <p>子代理中断后，插件等父代理空闲，再把补派任务送到主会话或它的接续会话。多名子代理同时中断时会合并通知。</p>
-          <p>交接文件暂存在 Codex 数据目录下的 <code>pirten-handoff</code> 文件夹。新会话完整读取并继续工作后，插件会自动删除这份文件。</p>
+          <p>接续消息会以「接续」加原会话标题开头，连续接续会自动编号。交接文件暂存在 Codex 数据目录下的 <code>pirten-handoff</code> 文件夹。默认在新会话完整读取并收到回复后保留 24 小时，再自动删除。</p>
         </details>
       </section>
       <section id="review-panel" class="settings-panel idle-settings" role="tabpanel" aria-labelledby="review-tab" hidden>
@@ -249,7 +263,7 @@
           <input id="idleReview" type="checkbox" role="switch">
         </label>
         <small>主会话空闲 30 分钟、子代理空闲 30 秒后开始检查。所有子代理都记录，只有勾选的供应商才会自动补审。审查消耗真实额度。</small>
-        <small>桌面主会话只通过现有连接补审。无法连接时跳过，避免后台占用会话。</small>
+        <small>桌面会话空闲时可在后台补审。你回到 Codex 操作时，插件会停止后台补审，让出会话。</small>
         <small id="review-unavailable" hidden>暂时找不到 Codex，仅记录回复次数。</small>
         <div id="review-options">
           <label for="reviewRepo">审查仓库</label>
@@ -257,8 +271,9 @@
         </div>
         <details>
           <summary>空闲审查什么时候停止？</summary>
-          <p>每个子代理独立满足 2 次有效提问和 15 次助手回复。同一任务轮内的追问只计一次，另需工具定义和完整的工具往返。未达标时在后台继续补审，无需打开子代理窗口。</p>
-          <p>主会话和只缺工具记录的子代理在 GPT 回复超过 90 次、Gemini 超过 130 次时停止补审。</p>
+          <p>主会话和每个子代理分别满足 2 次有效提问和 15 次助手回复。随任务发送的 AGENTS.md 单独算 1 次，重复发送只算一次。另需工具定义和完整的工具往返。未达标时在后台补审。</p>
+          <p>主会话和只缺工具记录的子代理在回复超过 90 次时停止补审。</p>
+          <p>主会话和子代理可能共用调用次数。供应商确认累计调用达到上限后，插件会停止该会话在这家供应商的补审。</p>
           <p>无法直发时，主会话可收到一条让原子代理继续的转交消息。只有原子代理的成功回复计入该子代理。每轮最多分派 3 个审查。</p>
           <p>每条提交只派一次。每次审查正常完成后重新计时。</p>
         </details>
