@@ -46,7 +46,10 @@ export function isCli(meta, id) {
 // The window a thread belongs to. 'successor' marks a thread this plugin
 // prepared; its recorded surface says which window opens it.
 export function sessionSurface(meta, id, mac = false) {
-  if (meta?.id !== id || (meta.model_provider !== 'magpie' && !(mac && meta.model_provider === 'openai' && meta.source === 'vscode')) ||
+  const openaiDesktop = meta?.model_provider === 'openai' && meta.source === 'vscode' &&
+    ['Codex Desktop', 'codex_work_desktop', 'pirten_guard'].includes(meta.originator)
+  if (meta?.id !== id || (meta.model_provider !== 'magpie' && !openaiDesktop &&
+      !(mac && meta.model_provider === 'openai' && meta.source === 'vscode')) ||
       (meta.thread_source && meta.thread_source !== 'user')) return
   if (isCli(meta, id)) return 'cli'
   if (meta.source === 'exec' && meta.originator === 'codex_exec') return 'exec'

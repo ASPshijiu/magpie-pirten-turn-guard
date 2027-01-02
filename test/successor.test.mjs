@@ -425,6 +425,10 @@ test('surfaces are recognised and a prepared thread chains only with its record'
   assert.equal(sessionSurface(meta(id), id), 'cli')
   assert.equal(sessionSurface(meta(id, {source: 'vscode', originator: 'codex_vscode'}), id), undefined)
   assert.equal(sessionSurface(meta(id, {thread_source: 'subagent'}), id), undefined)
+  assert.equal(sessionSurface(meta(id, {source: 'vscode', originator: 'Codex Desktop', model_provider: 'openai'}), id), 'desktop')
+  assert.equal(sessionSurface(meta(id, {source: 'vscode', originator: 'codex_work_desktop', model_provider: 'openai'}), id), 'desktop')
+  assert.equal(sessionSurface(meta(id, {source: 'vscode', originator: 'pirten_guard', model_provider: 'openai'}), id), 'successor')
+  assert.equal(sessionSurface(meta(id, {source: 'vscode', originator: 'codex-tui', model_provider: 'openai'}), id), undefined)
   assert.equal(sessionSurface(meta(id, {source: 'vscode', originator: 'pirten_guard'}), id), 'successor')
   const root = await home(t)
   const request = await stopped(root, id, {source: 'vscode', originator: 'pirten_guard'})
@@ -433,6 +437,13 @@ test('surfaces are recognised and a prepared thread chains only with its record'
   await mkdir(path.dirname(surfaceFile(root, id)), {recursive: true})
   await writeFile(surfaceFile(root, id), JSON.stringify({surface: 'cli', source: uuid(9)}))
   assert.equal((await readHandoff(root, file, request)).surface, 'cli')
+})
+
+test('Windows desktop handoff accepts standard openai provider threads', async t => {
+  const root = await home(t)
+  const request = await stopped(root, id, {source: 'vscode', originator: 'Codex Desktop', model_provider: 'openai'})
+  const file = rolloutFile(root, id)
+  assert.equal((await readHandoff(root, file, request))?.surface, 'desktop')
 })
 
 const rejected = (patch = {}) => ({...row, session: successor, native_session: successor, t: new Date(+time - 100).toISOString(),
@@ -483,7 +494,9 @@ test('rejections are judged before the same poll can schedule another continuati
 test('recorded client sources distinguish the shared TUI, independent TUI and desktop', async t => {
   const root = await home(t)
   for (const [patch, expected] of [[{}, 'cli'], [{source:'vscode'}, 'shared'],
-      [{source:'vscode', originator:'Codex Desktop'}, 'desktop'], [{thread_source:'subagent'}, undefined]]) {
+      [{source:'vscode', originator:'Codex Desktop'}, 'desktop'],
+      [{source:'vscode', originator:'Codex Desktop', model_provider:'openai'}, 'desktop'],
+      [{thread_source:'subagent'}, undefined]]) {
     await stopped(root, id, patch)
     assert.equal(await observedClient(root, id), expected)
   }
